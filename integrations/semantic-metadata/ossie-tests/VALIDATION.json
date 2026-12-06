@@ -1,0 +1,164 @@
+{
+  "schema_version": 1,
+  "verified_on": "2026-12-06",
+  "kind": "offline_compatibility_characterization",
+  "upstream_repository": "apache/ossie-converters",
+  "upstream_commit": "0180d94405ffeed669535b59641c73864f25893e",
+  "ossie_submodule": "35a2ea37e0d852a4da142344f743e5e6981d0598",
+  "python": "3.12.14",
+  "platform": "Windows x86_64",
+  "package": "apache-ossie-databricks==0.3.0.dev0",
+  "dependencies": [
+    "PyYAML==6.0.4",
+    "Pygments==2.21.0",
+    "attrs==26.1.0",
+    "colorama==0.4.6",
+    "iniconfig==2.3.1",
+    "jsonschema-specifications==2025.9.1",
+    "jsonschema==4.26.0",
+    "packaging==26.3",
+    "pluggy==1.7.0",
+    "pytest==9.2.0",
+    "referencing==0.37.0",
+    "rpds-py==2026.9.1",
+    "ruff==0.17.6",
+    "sqlglot==30.33.0",
+    "typing_extensions==4.16.0"
+  ],
+  "suites": [
+    {
+      "name": "upstream",
+      "tests": 198,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "name": "filter",
+      "tests": 37,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "name": "wheel",
+      "tests": 37,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    }
+  ],
+  "gates": [
+    {
+      "name": "ossie-sync-r2",
+      "exit_code": 0,
+      "normal_exit": true,
+      "signal": null,
+      "error": null
+    },
+    {
+      "name": "ossie-upstream-tests",
+      "exit_code": 0,
+      "normal_exit": true,
+      "signal": null,
+      "error": null
+    },
+    {
+      "name": "ossie-filter-tests",
+      "exit_code": 0,
+      "normal_exit": true,
+      "signal": null,
+      "error": null
+    },
+    {
+      "name": "ossie-upstream-lint",
+      "exit_code": 0,
+      "normal_exit": true,
+      "signal": null,
+      "error": null
+    },
+    {
+      "name": "ossie-upstream-format",
+      "exit_code": 0,
+      "normal_exit": true,
+      "signal": null,
+      "error": null
+    },
+    {
+      "name": "ossie-filter-lint",
+      "exit_code": 0,
+      "normal_exit": true,
+      "signal": null,
+      "error": null
+    },
+    {
+      "name": "ossie-wheel-build",
+      "exit_code": 0,
+      "normal_exit": true,
+      "signal": null,
+      "error": null
+    },
+    {
+      "name": "ossie-wheel-venv",
+      "exit_code": 0,
+      "normal_exit": true,
+      "signal": null,
+      "error": null
+    },
+    {
+      "name": "ossie-wheel-install-r2",
+      "exit_code": 0,
+      "normal_exit": true,
+      "signal": null,
+      "error": null
+    },
+    {
+      "name": "ossie-wheel-isolation",
+      "exit_code": 0,
+      "normal_exit": true,
+      "signal": null,
+      "error": null
+    },
+    {
+      "name": "ossie-wheel-tests",
+      "exit_code": 0,
+      "normal_exit": true,
+      "signal": null,
+      "error": null
+    }
+  ],
+  "wheel_sha256": "4d242fc3c635407c4b50947a036e8b43b44efc152030d40767e95d46ccaad725",
+  "checks": {
+    "wheel_module_isolated": true,
+    "submodule_pin_unchanged": true,
+    "harness_scenarios": 37,
+    "actual_cli_calls_per_harness_run": 18,
+    "upstream_checkout_unchanged": true,
+    "bundled_validator_verified": true
+  },
+  "observations": [
+    "Source predicates preserved for synthetic current-schema inputs; opaque extension edits do not widen the source.",
+    "wrap retains the metric-view name, not a definition snapshot: two filter definitions yield identical wrapped models.",
+    "SQLite witnesses 500 and 600 characterize only the synthetic row predicates, not live Databricks semantics.",
+    "The old Java model shape is rejected; no automatic migration was implemented."
+  ],
+  "recovered_setup_failures": [
+    "First locked sync timed out downloading build metadata; unchanged locked retry passed.",
+    "Offline wheel-environment install lacked index cache; exact-version-constrained online retry passed."
+  ],
+  "limitations": {
+    "independent_signoff": false,
+    "gms_receiver": false,
+    "static_typechecker_run": false,
+    "odap_ossie_adapter_implemented": false,
+    "full_gateway_ci": false,
+    "pilot_acceptance": false,
+    "production_changes": false,
+    "live_databricks": false,
+    "view_definition_authenticity_proven": false,
+    "upstream_python_version_matrix": false,
+    "upstream_repo_wide_interop": false,
+    "warehouse_queries": false
+  },
+  "ai_assisted": true
+}

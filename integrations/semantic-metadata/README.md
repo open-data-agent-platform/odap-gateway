@@ -97,3 +97,9 @@ acceptance, endorsement, hosted authentication or a real pilot.
 
 Source: [`lib/semantic-metadata-import.ts`](../../lib/semantic-metadata-import.ts).
 No Worker/frontend endpoint, production migration or deployment is included.
+
+## Separate Compatibility Research
+
+[Ossie Python converter boundary checks](ossie-tests/README.md) exercise the
+upstream replacement converter with synthetic inputs and real local CLI calls.
+They are not an additional supported source format for this intake adapter.
