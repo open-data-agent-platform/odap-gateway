@@ -44,4 +44,12 @@ describe("standalone PostgreSQL evidence verifier", () => {
     await writeFile(bad, text); await writeFile(bad + ".sha256", await sha256Text(text));
     await expect(invoke(bad, "tenant-a", "request", "intent", bad + ".sha256")).rejects.toMatchObject({ code: 1, stdout: "" });
   });
+  it("rejects a delayed initial receipt with a matching pin and sanitized diagnostics", async () => {
+    const data = JSON.parse(json);
+    data.receipts[0].recordedAt = new Date(Date.parse(data.claim.claimedAt) + 1).toISOString();
+    const bad = join(directory, "delayed.json"), text = canonicalControlJson(data);
+    await writeFile(bad, text); await writeFile(bad + ".sha256", await sha256Text(text));
+    await expect(invoke(bad, "tenant-a", "request", "intent", bad + ".sha256")).rejects.toMatchObject({
+      code: 1, stdout: "", stderr: expect.stringMatching(/^Unreadable or invalid evidence input\r?\n$/) });
+  });
 });

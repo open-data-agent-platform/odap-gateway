@@ -745,7 +745,10 @@ tenant/request/intent and checksum. Exit 0 means the selected records are intern
 consistent and match the supplied checksum; exit 1 rejects invalid input and exit 2
 reports invalid usage. A checksum from the same untrusted bundle cannot establish
 issuer identity. The verifier recompiles the metric bindings and checks receipt
-identity, outcome and chronology. It does not contact PostgreSQL, validate an Agent
+identity, outcome and chronology. The initial pending receipt must have exactly
+the claim timestamp because they are created by one atomic ledger statement;
+a later observation may occur after contract expiry without changing that history.
+It does not contact PostgreSQL, validate an Agent
 signature, establish issuer identity, certify provider truth or grant execution
 authority. Those limitations are explicit false flags in its output.
 

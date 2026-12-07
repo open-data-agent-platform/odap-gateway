@@ -21,6 +21,8 @@ export function postgresEvidenceCases(database: () => D1Database) {
     await claimed(); const bundle = await exported();
     expect(bundle.verification).toMatchObject({ state: "observation-required", monetaryCost: "unpriced", providerVerified: false });
     expect(JSON.parse(bundle.json).receipts).toHaveLength(1);
+    const evidence = JSON.parse(bundle.json);
+    expect(evidence.receipts[0].recordedAt).toBe(evidence.claim.claimedAt);
     expect(await database().prepare("SELECT unresolved_claims AS n FROM postgresql_resource_usage").first("n")).toBe(1);
   });
   it.each(["succeeded", "observation-required"] as const)("exports the %s observation and original pending history", async outcome => {
@@ -61,6 +63,15 @@ export function postgresEvidenceCases(database: () => D1Database) {
     await expect(pgRun(db, `INSERT INTO control_object_events(tenant_id,object_kind,object_id,actor)
       VALUES('tenant-a','receipt','pg-pending-intent','google:owner')`)).rejects.toThrow();
     expect((await exported()).verification.consistent).toBe(true);
+  });
+  it("refuses a restored claim whose time no longer matches its atomic pending receipt", async () => {
+    const { db } = await claimed();
+    const before = JSON.parse((await exported()).json);
+    // Only this disposable fixture bypasses immutability to simulate a damaged restore.
+    await pgRun(db, "DROP TRIGGER postgresql_claim_no_update");
+    const changed = new Date(Date.parse(before.claim.claimedAt) - 1).toISOString();
+    await pgRun(db, "UPDATE postgresql_read_claims SET claimed_at=? WHERE tenant_id='tenant-a' AND request_id='request'", [changed]);
+    await expect(exported()).rejects.toThrow("Invalid PostgreSQL evidence");
   });
   it("reads exactly one snapshot with no writes or provider resolution", async () => {
     const { db } = await claimed(); const queries: string[] = [];

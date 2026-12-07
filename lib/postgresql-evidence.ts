@@ -45,7 +45,8 @@ export async function verifyPostgresEvidence(json: string, scope: PostgresEviden
       (data.action as Record<string, unknown>).target !== source.target) invalid();
 
   const expected = new Map<string, { outcome: string; reason: string; at?: string }>([
-    ["pg-pending-" + scope.intentId, { outcome: "pending", reason: "postgresql_claimed_observation_required" }],
+    // The claim and its initial receipt are written in the same atomic statement.
+    ["pg-pending-" + scope.intentId, { outcome: "pending", reason: "postgresql_claimed_observation_required", at: claim.claimedAt as string }],
   ]);
   const afterClaim = (at: unknown): at is string => isControlTimestamp(at) && Date.parse(at as string) >= Date.parse(claim.claimedAt as string);
   let state = "observation-required", terminalAt: string | undefined;

@@ -49,3 +49,28 @@ it("rejects noncanonical, duplicate-key, malformed and oversized inputs", async 
     await expect(verifyPostgresEvidence(bad, scope)).rejects.toThrow();
   }
 });
+
+it.each([1, 600000])("rejects a pending receipt delayed by %i ms even with a matching pin", async delay => {
+  const data = await syntheticPostgresEvidence();
+  data.receipts[0].recordedAt = new Date(Date.parse(data.claim.claimedAt) + delay).toISOString();
+  const json = canonicalControlJson(data);
+  await expect(verifyPostgresEvidence(json, scope, await sha256Text(json))).rejects.toThrow("Invalid PostgreSQL evidence");
+});
+it("rejects moving the claim earlier while retaining the pending receipt", async () => {
+  const data = await syntheticPostgresEvidence();
+  data.claim.claimedAt = new Date(Date.parse(data.claim.claimedAt) - 1).toISOString();
+  const json = canonicalControlJson(data);
+  await expect(verifyPostgresEvidence(json, scope, await sha256Text(json))).rejects.toThrow("Invalid PostgreSQL evidence");
+});
+it("permits a later observation after contract expiry without moving the initial receipt", async () => {
+  const data = JSON.parse(await syntheticPostgresEvidenceJson());
+  const at = new Date(Date.parse(data.contract.expiresAt) + 1).toISOString();
+  data.observation = { outcome: "succeeded", recordedAt: at };
+  data.receipts.push({ ...data.receipts[0], id: "pg-observed-intent", outcome: "succeeded",
+    reason: "postgresql_read_acknowledged", recordedAt: at });
+  const json = canonicalControlJson(data);
+  expect(await verifyPostgresEvidence(json, scope, await sha256Text(json))).toMatchObject({ state: "succeeded", authorizationGranted: false });
+  data.receipts[0].recordedAt = new Date(Date.parse(data.claim.claimedAt) + 1).toISOString();
+  const delayed = canonicalControlJson(data);
+  await expect(verifyPostgresEvidence(delayed, scope, await sha256Text(delayed))).rejects.toThrow("Invalid PostgreSQL evidence");
+});
