@@ -74,3 +74,11 @@ it("permits a later observation after contract expiry without moving the initial
   const delayed = canonicalControlJson(data);
   await expect(verifyPostgresEvidence(delayed, scope, await sha256Text(delayed))).rejects.toThrow("Invalid PostgreSQL evidence");
 });
+
+it.each(["owner", "requester"])("rejects collapsing the %s into a self-approved claim even with a matching pin", async changed => {
+  const data = await syntheticPostgresEvidence();
+  if (changed === "owner") data.release.owner = data.source.ownerId = data.claim.principalId;
+  else data.contract.principalId = data.claim.principalId = data.source.ownerId;
+  const json = canonicalControlJson(data);
+  await expect(verifyPostgresEvidence(json, scope, await sha256Text(json))).rejects.toThrow("Invalid PostgreSQL evidence");
+});

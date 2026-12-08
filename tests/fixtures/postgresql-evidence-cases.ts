@@ -79,4 +79,16 @@ export function postgresEvidenceCases(database: () => D1Database) {
     const result = await exportPostgresEvidence(pgAccess(snapshot, "owner"), "request");
     expect(queries).toHaveLength(1); expect(result.digest).toMatch(/^sha256:/);
   });
+  it("refuses restored requester attribution that collapses into the approving owner", async () => {
+    const { db } = await claimed();
+    const before = JSON.parse((await exported()).json);
+    expect(before.claim.principalId).not.toBe(before.source.ownerId);
+    // Only this disposable fixture bypasses immutability to simulate a damaged restore.
+    await pgRun(db, "DROP TRIGGER postgresql_claim_no_update");
+    await pgRun(db, "DROP TRIGGER contract_immutable_update");
+    await pgRun(db, "UPDATE postgresql_read_claims SET claimed_by=? WHERE tenant_id='tenant-a' AND request_id='request'", [before.source.ownerId]);
+    await pgRun(db, "UPDATE approval_contracts SET payload=json_set(payload,'$.principalId',?) WHERE tenant_id='tenant-a' AND id=?",
+      [before.source.ownerId, before.contract.id]);
+    await expect(exported()).rejects.toThrow("Invalid PostgreSQL evidence");
+  });
 }

@@ -748,6 +748,8 @@ issuer identity. The verifier recompiles the metric bindings and checks receipt
 identity, outcome and chronology. The initial pending receipt must have exactly
 the claim timestamp because they are created by one atomic ledger statement;
 a later observation may occur after contract expiry without changing that history.
+The recorded requester must differ from the source's approving owner, matching
+the existing approval guard; a matching checksum cannot excuse self-approval.
 It does not contact PostgreSQL, validate an Agent
 signature, establish issuer identity, certify provider truth or grant execution
 authority. Those limitations are explicit false flags in its output.

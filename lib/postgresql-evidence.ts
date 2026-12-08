@@ -35,7 +35,8 @@ export async function verifyPostgresEvidence(json: string, scope: PostgresEviden
   if (release.tenantId !== scope.tenantId || contract.tenantId !== scope.tenantId || release.state !== "released" ||
       contract.state !== "authorized" || contract.semanticReleaseId !== release.id || release.sourceRevision !== source.id ||
       release.owner !== source.ownerId || contract.sourceRevision !== source.id || contract.policyRevision !== source.id ||
-      contract.target !== source.target || contract.principalId !== claim.principalId || contract.reservationId !== contract.id ||
+      contract.target !== source.target || contract.principalId !== claim.principalId || contract.principalId === source.ownerId ||
+      contract.reservationId !== contract.id ||
       contract.authority.mode !== "human" || contract.authority.reference !== scope.requestId ||
       !digest(source.connectionDigest) || !digest(claim.statementDigest) || !isControlTimestamp(claim.claimedAt) ||
       Date.parse(claim.claimedAt as string) >= Date.parse(contract.expiresAt)) invalid();
