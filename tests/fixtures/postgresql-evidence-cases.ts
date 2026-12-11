@@ -89,6 +89,36 @@ export function postgresEvidenceCases(database: () => D1Database) {
     await pgRun(db, "UPDATE postgresql_read_claims SET claimed_by=? WHERE tenant_id='tenant-a' AND request_id='request'", [before.source.ownerId]);
     await pgRun(db, "UPDATE approval_contracts SET payload=json_set(payload,'$.principalId',?) WHERE tenant_id='tenant-a' AND id=?",
       [before.source.ownerId, before.contract.id]);
-    await expect(exported()).rejects.toThrow("Invalid PostgreSQL evidence");
+    await expect(exported()).rejects.toThrow("PostgreSQL evidence unavailable");
+  });
+  it.each(["pending", "observed", "failed", "cancel"])("refuses coordinated %s receipt and creation-event actor replacement", async kind => {
+    const { db, access, row } = await claimed();
+    if (kind === "observed") await observePostgresRead(access, "request", "intent", "succeeded");
+    if (kind === "failed") await recordPostgresFailure(access, "request", "intent", row.statement_digest, "42501");
+    if (kind === "cancel") await cancelPostgresRead(pgAccess(db, "owner"), "request");
+    expect((await exported()).verification.consistent).toBe(true);
+    // Simulate a damaged restore only in this disposable database.
+    await pgRun(db, "DROP TRIGGER receipt_immutable_update");
+    await pgRun(db, "DROP TRIGGER control_event_no_update");
+    const id = "pg-" + kind + "-intent", replacement = kind === "cancel" ? "google:reader" : "google:owner";
+    await pgRun(db, "UPDATE evidence_receipts SET created_by=? WHERE tenant_id='tenant-a' AND id=?", [replacement, id]);
+    await pgRun(db, "UPDATE control_object_events SET actor=? WHERE tenant_id='tenant-a' AND object_kind='receipt' AND object_id=?", [replacement, id]);
+    await expect(exported()).rejects.toThrow();
+  });
+  it("refuses an orphan cancellation receipt rather than filtering it out", async () => {
+    const { db } = await claimed();
+    await cancelPostgresRead(pgAccess(db, "owner"), "request");
+    expect((await exported()).verification.consistent).toBe(true);
+    await pgRun(db, "DROP TRIGGER postgresql_cancel_no_delete");
+    await pgRun(db, "DELETE FROM postgresql_cancellation_requests WHERE tenant_id='tenant-a' AND request_id='request'");
+    await expect(exported()).rejects.toThrow();
+  });
+  it.each(["reader", "owner"])("preserves historical %s cancellation attribution after requester deactivation", async principal => {
+    const { db } = await claimed();
+    await cancelPostgresRead(pgAccess(db, principal), "request");
+    const before = await exported();
+    expect(JSON.parse(before.json).cancellation.requestedBy).toBe("google:" + principal);
+    await pgRun(db, "UPDATE control_memberships SET active=0 WHERE tenant_id='tenant-a' AND principal_id='google:reader'");
+    expect(await exported()).toEqual(before);
   });
 }
