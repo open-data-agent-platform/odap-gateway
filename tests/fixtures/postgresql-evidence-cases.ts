@@ -156,4 +156,25 @@ export function postgresEvidenceCases(database: () => D1Database) {
     }
     await expect(exported()).rejects.toThrow();
   });
+  const timeCases = ["pending", "observed", "failed", "cancel"].flatMap(kind =>
+    ["earlier", "later", "invalid"].map(change => ({ kind, change })));
+  it.each(timeCases)("refuses coordinated $kind receipt/event time replacement ($change)", async ({ kind, change }) => {
+    const { db, access, row } = await claimed();
+    if (kind === "observed") await observePostgresRead(access, "request", "intent", "succeeded");
+    if (kind === "failed") await recordPostgresFailure(access, "request", "intent", row.statement_digest, "42501");
+    if (kind === "cancel") await cancelPostgresRead(pgAccess(db, "owner"), "request");
+    const before = await exported(), id = "pg-" + kind + "-intent";
+    expect(before.verification.consistent).toBe(true);
+    const original = JSON.parse(before.json).receipts.find((receipt: { id: string }) => receipt.id === id).recordedAt;
+    const replacement = change === "invalid" ? "not-a-timestamp" :
+      new Date(Date.parse(original) + (change === "earlier" ? -1 : 1)).toISOString();
+    // Only this disposable restore bypasses immutable storage; payload history stays intact.
+    await pgRun(db, "DROP TRIGGER receipt_immutable_update");
+    await pgRun(db, "DROP TRIGGER control_event_no_update");
+    await pgRun(db, "UPDATE evidence_receipts SET created_at=? WHERE tenant_id='tenant-a' AND id=?", [replacement, id]);
+    await pgRun(db, "UPDATE control_object_events SET recorded_at=? WHERE tenant_id='tenant-a' AND object_kind='receipt' AND object_id=?", [replacement, id]);
+    expect(await db.prepare("SELECT created_at FROM evidence_receipts WHERE tenant_id='tenant-a' AND id=?")
+      .bind(id).first("created_at")).toBe(replacement);
+    await expect(exported()).rejects.toThrow();
+  });
 }

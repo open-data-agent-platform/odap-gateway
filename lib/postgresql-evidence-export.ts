@@ -35,6 +35,7 @@ export async function exportPostgresEvidence(access: ControlAccess, requestId: s
       AND NOT EXISTS(SELECT 1 FROM evidence_receipts actor WHERE actor.tenant_id=q.tenant_id
         AND actor.id IN ('pg-pending-'||c.intent_id,'pg-observed-'||c.intent_id,'pg-failed-'||c.intent_id,'pg-cancel-'||c.intent_id)
         AND (actor.created_by IS NOT CASE WHEN actor.id='pg-cancel-'||c.intent_id THEN k.requested_by ELSE c.claimed_by END
+          OR actor.created_at IS NOT json_extract(actor.payload,'$.recordedAt')
           OR (SELECT CASE WHEN count(*)=1 THEN max(x.actor=actor.created_by AND x.recorded_at=actor.created_at) ELSE 0 END
             FROM control_object_events x WHERE x.tenant_id=actor.tenant_id AND x.object_kind='receipt' AND x.object_id=actor.id) IS NOT 1))`)
     .bind(postgresEvidenceProfile, access.tenantId, requestId, access.principalId).first<{ intent_id: string; evidence: string }>();
