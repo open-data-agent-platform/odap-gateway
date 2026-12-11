@@ -18,9 +18,7 @@ export async function exportPostgresEvidence(access: ControlAccess, requestId: s
     'cancellation',CASE WHEN k.intent_id IS NULL THEN NULL ELSE json_object('requestedBy',k.requested_by,'recordedAt',k.requested_at) END,
     'receipts',json((SELECT json_group_array(json(e.payload)) FROM evidence_receipts e
       WHERE e.tenant_id=q.tenant_id AND e.id IN ('pg-pending-'||c.intent_id,'pg-observed-'||c.intent_id,
-        'pg-failed-'||c.intent_id,'pg-cancel-'||c.intent_id)
-      AND (SELECT CASE WHEN count(*)=1 THEN max(x.actor=e.created_by AND x.recorded_at=e.created_at) ELSE 0 END
-        FROM control_object_events x WHERE x.tenant_id=e.tenant_id AND x.object_kind='receipt' AND x.object_id=e.id)))
+        'pg-failed-'||c.intent_id,'pg-cancel-'||c.intent_id)))
     ) AS evidence
     FROM postgresql_read_requests q JOIN postgresql_source_versions s ON s.tenant_id=q.tenant_id AND s.id=q.source_id
     JOIN control_memberships m ON m.tenant_id=s.tenant_id AND m.principal_id=s.owner_id AND m.active=1 AND m.role='owner'
@@ -36,7 +34,9 @@ export async function exportPostgresEvidence(access: ControlAccess, requestId: s
     WHERE q.tenant_id=? AND q.id=? AND m.principal_id=?
       AND NOT EXISTS(SELECT 1 FROM evidence_receipts actor WHERE actor.tenant_id=q.tenant_id
         AND actor.id IN ('pg-pending-'||c.intent_id,'pg-observed-'||c.intent_id,'pg-failed-'||c.intent_id,'pg-cancel-'||c.intent_id)
-        AND actor.created_by IS NOT CASE WHEN actor.id='pg-cancel-'||c.intent_id THEN k.requested_by ELSE c.claimed_by END)`)
+        AND (actor.created_by IS NOT CASE WHEN actor.id='pg-cancel-'||c.intent_id THEN k.requested_by ELSE c.claimed_by END
+          OR (SELECT CASE WHEN count(*)=1 THEN max(x.actor=actor.created_by AND x.recorded_at=actor.created_at) ELSE 0 END
+            FROM control_object_events x WHERE x.tenant_id=actor.tenant_id AND x.object_kind='receipt' AND x.object_id=actor.id) IS NOT 1))`)
     .bind(postgresEvidenceProfile, access.tenantId, requestId, access.principalId).first<{ intent_id: string; evidence: string }>();
   if (!row) throw new Error("PostgreSQL evidence unavailable");
   if (typeof row.evidence !== "string" || row.evidence.length > postgresEvidenceMaxBytes ||

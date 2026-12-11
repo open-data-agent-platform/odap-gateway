@@ -737,6 +737,8 @@ and its unique creation event against the original claim actor, or the recorded
 cancellation requester for a cancellation receipt. Coordinated receipt/event actor
 replacement is rejected. These are historical bindings, not a requirement that
 the original actor remain active; the exporting owner still needs current access.
+Missing, duplicate or mismatched creation events reject the entire snapshot;
+the exporter never drops those receipts to make the remaining evidence pass.
 Creation-event metadata is not included in this portable profile, so the detached
 verifier does not independently repeat those database checks or authenticate actors.
 

@@ -121,4 +121,39 @@ export function postgresEvidenceCases(database: () => D1Database) {
     await pgRun(db, "UPDATE control_memberships SET active=0 WHERE tenant_id='tenant-a' AND principal_id='google:reader'");
     expect(await exported()).toEqual(before);
   });
+  const eventCases = [
+    { kind: "pending", orphan: false }, { kind: "observed", orphan: false },
+    { kind: "failed", orphan: false }, { kind: "cancel", orphan: false },
+    { kind: "observed", orphan: true }, { kind: "failed", orphan: true },
+  ].flatMap(history => ["missing", "duplicate", "actor", "time"].map(event => ({ ...history, event })));
+  it.each(eventCases)("refuses $kind receipt with $event creation event (orphan=$orphan)", async ({ kind, orphan, event }) => {
+    const { db, access, row } = await claimed();
+    if (kind === "observed") await observePostgresRead(access, "request", "intent", "succeeded");
+    if (kind === "failed") await recordPostgresFailure(access, "request", "intent", row.statement_digest, "42501");
+    if (kind === "cancel") await cancelPostgresRead(pgAccess(db, "owner"), "request");
+    expect((await exported()).verification.consistent).toBe(true);
+    // Damage only this disposable restore, retaining the original receipt.
+    if (orphan) {
+      const table = kind === "observed" ? "postgresql_read_observations" : "postgresql_terminal_failures";
+      const trigger = kind === "observed" ? "postgresql_observation_no_delete" : "postgresql_terminal_no_delete";
+      await pgRun(db, `DROP TRIGGER ${trigger}`);
+      await pgRun(db, `DELETE FROM ${table} WHERE tenant_id='tenant-a' AND request_id='request'`);
+    }
+    const id = "pg-" + kind + "-intent";
+    if (event === "missing") {
+      await pgRun(db, "DROP TRIGGER control_event_no_delete");
+      await pgRun(db, "DELETE FROM control_object_events WHERE tenant_id='tenant-a' AND object_kind='receipt' AND object_id=?", [id]);
+    } else if (event === "duplicate") {
+      await pgRun(db, "DROP TRIGGER control_event_append_guard");
+      await pgRun(db, `INSERT INTO control_object_events(tenant_id,object_kind,object_id,actor,recorded_at)
+        SELECT tenant_id,object_kind,object_id,actor,recorded_at FROM control_object_events
+        WHERE tenant_id='tenant-a' AND object_kind='receipt' AND object_id=?`, [id]);
+    } else {
+      await pgRun(db, "DROP TRIGGER control_event_no_update");
+      const column = event === "actor" ? "actor" : "recorded_at";
+      const value = event === "actor" ? "google:other-owner" : "2000-01-01T00:00:00.000Z";
+      await pgRun(db, `UPDATE control_object_events SET ${column}=? WHERE tenant_id='tenant-a' AND object_kind='receipt' AND object_id=?`, [value, id]);
+    }
+    await expect(exported()).rejects.toThrow();
+  });
 }
