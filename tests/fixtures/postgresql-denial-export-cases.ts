@@ -77,4 +77,24 @@ export function postgresDenialExportCases(database: () => D1Database) {
     await pgRun(db, "UPDATE control_object_events SET actor='google:owner' WHERE object_kind='receipt'");
     await expect(exported(attemptId)).rejects.toThrow();
   });
+  it.each(["creation", "denial"].flatMap(changed => [1, 600000].map(offset => ({ changed, offset }))))(
+    "refuses coordinated $changed time replacement by $offset ms in a restore", async ({ changed, offset }) => {
+      const attemptId = await denied(), before = await exported(attemptId), db = database();
+      expect(await verifyPostgresDenialEvidence(before.json, { tenantId: "tenant-a", attemptId }, before.digest))
+        .toMatchObject({ consistent: true, authorizationGranted: false });
+      const data = JSON.parse(before.json), receiptId = data.receipt.id;
+      const at = new Date(Date.parse(data.denial.recordedAt) + (changed === "creation" ? offset : -offset)).toISOString();
+      // Only this disposable restore bypasses immutable storage.
+      await pgRun(db, "DROP TRIGGER receipt_immutable_update");
+      if (changed === "creation") {
+        await pgRun(db, "DROP TRIGGER control_event_no_update");
+        await pgRun(db, "UPDATE evidence_receipts SET created_at=? WHERE tenant_id='tenant-a' AND id=?", [at, receiptId]);
+        await pgRun(db, "UPDATE control_object_events SET recorded_at=? WHERE tenant_id='tenant-a' AND object_kind='receipt' AND object_id=?", [at, receiptId]);
+      } else {
+        await pgRun(db, "DROP TRIGGER missing_release_denial_no_update");
+        await pgRun(db, "UPDATE missing_release_denials SET recorded_at=? WHERE tenant_id='tenant-a' AND attempt_id=?", [at, attemptId]);
+        await pgRun(db, "UPDATE evidence_receipts SET payload=json_set(payload,'$.recordedAt',?) WHERE tenant_id='tenant-a' AND id=?", [at, receiptId]);
+      }
+      await expect(exported(attemptId)).rejects.toThrow("Invalid PostgreSQL denial evidence");
+    });
 }

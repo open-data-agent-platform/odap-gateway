@@ -27,6 +27,15 @@ it.each(Object.entries(mutations))("rejects %s with even a matching outer checks
   const data = syntheticPostgresDenial(); mutate(data); const json = canonicalControlJson(data);
   await expect(verifyPostgresDenialEvidence(json, scope, await sha256Text(json))).rejects.toThrow();
 });
+it.each(["creation", "denial"].flatMap(changed => [1, 600000].map(offset => ({ changed, offset }))))(
+  "rejects coordinated $changed time replacement by $offset ms with a matching pin", async ({ changed, offset }) => {
+    const data = syntheticPostgresDenial();
+    const at = new Date(Date.parse(data.denial.recordedAt) + (changed === "creation" ? offset : -offset)).toISOString();
+    if (changed === "creation") data.receiptCreatedAt = data.creationEvent.recordedAt = at;
+    else data.denial.recordedAt = data.receipt.recordedAt = at;
+    const json = canonicalControlJson(data);
+    await expect(verifyPostgresDenialEvidence(json, scope, await sha256Text(json))).rejects.toThrow("Invalid PostgreSQL denial evidence");
+  });
 it.each(["tenantId", "attemptId"])("requires externally selected %s", async key => {
   await expect(verifyPostgresDenialEvidence(syntheticPostgresDenialJson(), { ...scope, [key]: "other" })).rejects.toThrow("scope mismatch");
 });

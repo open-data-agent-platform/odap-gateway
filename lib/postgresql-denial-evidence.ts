@@ -27,7 +27,7 @@ export async function verifyPostgresDenialEvidence(json: string, scope: Postgres
       typeof denial.actionDigest !== "string" || !/^sha256:[a-f0-9]{64}$/.test(denial.actionDigest) ||
       !isControlTimestamp(denial.recordedAt) || !isControlTimestamp(data.receiptCreatedAt) ||
       !isControlTimestamp(creationEvent.recordedAt) || creationEvent.actor !== denial.principalId ||
-      creationEvent.recordedAt !== data.receiptCreatedAt || Date.parse(data.receiptCreatedAt as string) < Date.parse(denial.recordedAt as string) ||
+      creationEvent.recordedAt !== data.receiptCreatedAt || data.receiptCreatedAt !== denial.recordedAt ||
       receipt.tenantId !== scope.tenantId || receipt.intentId !== scope.attemptId ||
       receipt.id !== "denied_preapproval_" + scope.attemptId || receipt.outcome !== "denied" ||
       receipt.contractId !== null || receipt.semanticReleaseId !== null || receipt.recordedAt !== denial.recordedAt ||

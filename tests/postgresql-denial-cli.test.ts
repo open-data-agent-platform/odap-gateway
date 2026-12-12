@@ -37,6 +37,16 @@ describe("detached PostgreSQL denial verifier", () => {
     await writeFile(bad, text); await writeFile(bad + ".sha256", await sha256Text(text));
     await expect(invoke(bad, scope.tenantId, scope.attemptId, bad + ".sha256")).rejects.toMatchObject({ code: 1, stdout: "" });
   });
+  it.each(["creation", "denial"].flatMap(changed => [1, 600000].map(offset => ({ changed, offset }))))(
+    "rejects coordinated $changed time replacement by $offset ms with a matching pin", async ({ changed, offset }) => {
+      const data = JSON.parse(json);
+      const at = new Date(Date.parse(data.denial.recordedAt) + (changed === "creation" ? offset : -offset)).toISOString();
+      if (changed === "creation") data.receiptCreatedAt = data.creationEvent.recordedAt = at;
+      else data.denial.recordedAt = data.receipt.recordedAt = at;
+      const bad = join(directory, `time-${changed}-${offset}.json`), text = canonicalControlJson(data);
+      await writeFile(bad, text); await writeFile(bad + ".sha256", await sha256Text(text));
+      await expect(invoke(bad, scope.tenantId, scope.attemptId, bad + ".sha256")).rejects.toMatchObject({ code: 1, stdout: "" });
+    });
   it("does not echo private paths, malformed bytes, BOM or oversized files", async () => {
     const bad = join(directory, "private-name.json");
     for (const bytes of [Buffer.from("private-value"), Buffer.from([0xff]), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(json)]),

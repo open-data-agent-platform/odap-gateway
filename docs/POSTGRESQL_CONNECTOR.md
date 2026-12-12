@@ -709,6 +709,8 @@ npm run evidence:verify-postgresql-denial -- denial.json TENANT ATTEMPT expected
 The detached denial verifier requires an independently retained pin and exact
 tenant/attempt scope. It accepts at most 16 KiB of canonical UTF-8 JSON and checks
 the receipt's null contract/release links, recorded denial, actor and timestamps.
+The denial, receipt and creation event are recorded in one atomic statement;
+their recorded and storage timestamps must match exactly, not merely be ordered.
 Malformed, contradictory, noncanonical or pin-mismatched records are refused.
 Exit codes are 0 (consistent with the pin), 1 (invalid input), and 2 (usage).
 The local profile `odap.gateway.local.postgresql-denial-evidence.v1` does not
