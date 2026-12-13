@@ -500,6 +500,25 @@ Drift in just the compiled-body digest is detected despite equal claim counts.
 Keep the restored copy isolated; reconcile against independent job evidence
 through an authorized observation process, never by resubmitting the job.
 
+### Compare eight recovery records together
+
+For two trusted, quiescent standalone Gateway snapshots (schema 0034 or
+later), run:
+
+```sh
+python -B scripts/check-restore-gateway.py --restored restored.sqlite --reference later-ledger.sqlite --tenant tenant-id
+```
+
+Membership and dispatch claim comparisons cover **all tenants**. Stops,
+costs, delegations, retirements, withdrawals and cancellation requests use
+the selected tenant. Exit 0 means all eight comparisons matched and budget
+counters were consistent. Exit 1 means a difference or inconsistent counters.
+Exit 2 means incomplete verification, including a missing table, timeout,
+unusable input or changing file. Check the individual tools for details.
+The summary omits identifiers and does not check the separate audit sink,
+PostgreSQL records, provider state or the freshness of the reference.
+Matching snapshots do not authorize serving, retries, execution or settlement.
+
 ### Retain pre-dispatch stops during recovery
 
 Matching memberships and dispatch claims can still omit an owner's later stop.
