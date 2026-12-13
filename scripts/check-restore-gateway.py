@@ -19,6 +19,7 @@ CHECKS = {
     "withdrawals": "withdrawalComparison",
     "cancellations": "requestComparison",
     "corrections": "correctionComparison",
+    "denials": "denialComparison",
 }
 
 

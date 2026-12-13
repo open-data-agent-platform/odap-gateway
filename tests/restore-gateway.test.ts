@@ -7,6 +7,7 @@ import { expect, it } from "vitest";
 import { jobDatabase, jobSqlite } from "./fixtures/job-sqlite";
 import { stopBeforeDispatch } from "../lib/pre-dispatch-stop";
 import { persistControlObject } from "../lib/control-storage";
+import { recordMissingReleaseDenial } from "../lib/preapproval-denial";
 import { appendReceiptReasonCorrection } from "../lib/receipt-reason-correction";
 
 const exec = promisify(execFile);
@@ -22,7 +23,7 @@ async function compare(restored: string, reference: string, code: number) {
   const report = JSON.parse(result.stdout);
   expect(report).toMatchObject({ complete: code !== 2, servingAuthorized: false,
     executionAuthorized: false, retryAuthorized: false, settlementAuthorized: false });
-  expect(Object.keys(report.checks)).toHaveLength(9);
+  expect(Object.keys(report.checks)).toHaveLength(10);
   return report.checks;
 }
 
@@ -32,7 +33,7 @@ it("keeps differences visible even when another comparison is unavailable", asyn
     const a = join(dir, "a.sqlite"), b = join(dir, "b.sqlite");
     await jobSqlite(a, "setup-v34");
     await jobSqlite(a, "run", "VACUUM INTO ?", [b]);
-    expect(Object.values(await compare(a, b, 0))).toEqual(Array(9).fill("equal"));
+    expect(Object.values(await compare(a, b, 0))).toEqual(Array(10).fill("equal"));
     await stopBeforeDispatch({ db: jobDatabase(() => b), tenantId: "t", principalId: "owner" }, "i");
     expect((await compare(a, b, 1)).stops).toBe("different");
     await jobSqlite(a, "run", "DROP TABLE bigquery_cancellation_requests");
@@ -56,11 +57,36 @@ it("detects a lost annotation even when the original receipt and accounting matc
     });
     const { corrections, ...other } = await compare(a, b, 1);
     expect(corrections).toBe("different");
-    expect(Object.values(other)).toEqual(Array(8).fill("equal"));
+    expect(Object.values(other)).toEqual(Array(9).fill("equal"));
     await jobSqlite(a, "run", "DROP TABLE receipt_reason_corrections");
     expect((await compare(a, b, 2)).corrections).toBe("unavailable");
   } finally { await rm(dir, { recursive: true, force: true }); }
 }, 60000);
+
+it("detects missing or changed pre-approval refusals without counting exact retries", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "gateway-denials-"));
+  try {
+    const a = join(dir, "a.sqlite"), b = join(dir, "b.sqlite");
+    await jobSqlite(b, "setup-v34");
+    await jobSqlite(b, "run", "VACUUM INTO ?", [a]);
+    const deny = (file: string, agent: string) => recordMissingReleaseDenial(
+      { db: jobDatabase(() => file), tenantId: "t", principalId: "owner" }, "attempt", agent, "missing",
+      { target: "orders", metricId: "revenue", parameters: {} });
+    await deny(b, "agent");
+    const { denials, ...other } = await compare(a, b, 1);
+    expect(denials).toBe("different");
+    expect(Object.values(other)).toEqual(Array(9).fill("equal"));
+    await deny(a, "other");
+    expect((await compare(a, b, 1)).denials).toBe("different");
+    await copyFile(b, a);
+    await deny(b, "agent");
+    expect((await compare(a, b, 0)).denials).toBe("equal");
+    await jobSqlite(a, "run", "DROP TRIGGER missing_release_denial_no_delete");
+    await jobSqlite(a, "run", "DELETE FROM missing_release_denials");
+    await copyFile(a, b);
+    expect((await compare(a, b, 2)).denials).toBe("unavailable");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}, 90000);
 
 it("reports inconsistent counters even for identical copies", async () => {
   const dir = await mkdtemp(join(tmpdir(), "gateway-counters-"));

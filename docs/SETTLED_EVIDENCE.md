@@ -528,7 +528,7 @@ Drift in just the compiled-body digest is detected despite equal claim counts.
 Keep the restored copy isolated; reconcile against independent job evidence
 through an authorized observation process, never by resubmitting the job.
 
-### Compare nine recovery records together
+### Compare ten recovery records together
 
 For two trusted, quiescent standalone Gateway snapshots (schema 0034 or
 later), run:
@@ -538,16 +538,25 @@ python -B scripts/check-restore-gateway.py --restored restored.sqlite --referenc
 ```
 
 Membership and dispatch claim comparisons cover **all tenants**. Stops,
-costs, delegations, retirements, withdrawals, cancellation requests and
-receipt corrections use the selected tenant. Older reports without a
+costs, delegations, retirements, withdrawals, cancellation requests,
+receipt corrections and missing-release denials use the selected tenant. Older reports without a
 `checks.corrections` entry do not establish that annotations survived.
-Exit 0 means all nine comparisons matched and budget
+Reports without `checks.denials` do not cover pre-approval refusals.
+Exit 0 means all ten comparisons matched and budget
 counters were consistent. Exit 1 means a difference or inconsistent counters.
 Exit 2 means incomplete verification, including a missing table, timeout,
 unusable input or changing file. Check the individual tools for details.
 The summary omits identifiers and does not check the separate audit sink,
 PostgreSQL records, provider state or the freshness of the reference.
 Matching snapshots do not authorize serving, retries, execution or settlement.
+
+For refusal details run `scripts/check-restore-denials.py` with the same
+arguments. It counts restored-only, reference-only and changed attempts
+without printing identifiers. Each decision must have its original denial
+receipt and matching creation event. Orphaned records in the reserved
+`denied_preapproval_` namespace or more than 10,000 decisions per tenant
+make the check unavailable. This checks recorded history, not whether a
+release remains absent today or whether every request was recorded.
 
 ### Retain pre-dispatch stops during recovery
 
