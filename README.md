@@ -26,6 +26,7 @@ reproducible verification and the remaining production boundaries.
 - **Demo SQL drafting** - local rules use a bundled sample schema, not a general-purpose model or live tenant catalog.
 - **Structured metric previews** - compile against eligible, tenant-scoped Semantic Releases. Compilation is not a warehouse dry-run, cost estimate or execution grant.
 - **Governed objects** - authenticated APIs and review interfaces manage Semantic Releases, Approval Contracts and Evidence Receipts. Legacy approve/block records do not issue contracts or dispatch jobs.
+  The [Gateway 0.1 tooling schema](schemas/gateway-control-0.1.schema.json) mirrors the local JSON shape checks for these three objects. Use the root for any one object or select `#/$defs/SemanticRelease`, `#/$defs/ApprovalContract` or `#/$defs/EvidenceReceipt` within the document. A valid shape does not establish eligibility, cross-object consistency, issuer identity or ODAP conformance.
 - **Evidence and recovery** - local adapter tests cover budget admission, handoff, terminal observation, settlement and export verification. Independent integration and pilot evidence are still required.
 - **Role-based access** - configured OAuth identities, current administrator authority and tenant membership checks protect their respective routes. Deployment alone does not configure login or enroll an administrator.
 

@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Gateway local control object shapes 0.1",
+  "description": "Informative mirror of Gateway JSON input checks. Not an ODAP standard, signature check or authorization decision.",
+  "oneOf": [
+    { "$ref": "#/$defs/SemanticRelease" },
+    { "$ref": "#/$defs/ApprovalContract" },
+    { "$ref": "#/$defs/EvidenceReceipt" }
+  ],
+  "$defs": {
+    "text": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "timestamp": {
+      "type": "string",
+      "minLength": 24,
+      "maxLength": 24,
+      "pattern": "^(?:[0-9]{4}-(?:(?:01|03|05|07|08|10|12)-(?:0[1-9]|[12][0-9]|3[01])|(?:04|06|09|11)-(?:0[1-9]|[12][0-9]|30)|02-(?:0[1-9]|1[0-9]|2[0-8]))|(?:[0-9]{2}(?:0[48]|[2468][048]|[13579][26])|(?:[02468][048]|[13579][26])00)-02-29)T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\\.[0-9]{3}Z$"
+    },
+    "SemanticRelease": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "id",
+        "tenantId",
+        "definitionDigest",
+        "sourceRevision",
+        "owner",
+        "state"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": "0.1"
+        },
+        "id": { "$ref": "#/$defs/text" },
+        "tenantId": { "$ref": "#/$defs/text" },
+        "definitionDigest": { "$ref": "#/$defs/text" },
+        "sourceRevision": { "$ref": "#/$defs/text" },
+        "owner": { "$ref": "#/$defs/text" },
+        "state": {
+          "enum": [
+            "released",
+            "deprecated",
+            "revoked"
+          ]
+        }
+      }
+    },
+    "ApprovalContract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "id",
+        "tenantId",
+        "semanticReleaseId",
+        "principalId",
+        "agentId",
+        "actionDigest",
+        "policyRevision",
+        "sourceRevision",
+        "target",
+        "reservationId",
+        "actionType",
+        "authority",
+        "expiresAt",
+        "state"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": "0.1"
+        },
+        "id": { "$ref": "#/$defs/text" },
+        "tenantId": { "$ref": "#/$defs/text" },
+        "semanticReleaseId": { "$ref": "#/$defs/text" },
+        "principalId": { "$ref": "#/$defs/text" },
+        "agentId": { "$ref": "#/$defs/text" },
+        "actionDigest": { "$ref": "#/$defs/text" },
+        "policyRevision": { "$ref": "#/$defs/text" },
+        "sourceRevision": { "$ref": "#/$defs/text" },
+        "target": { "$ref": "#/$defs/text" },
+        "reservationId": { "$ref": "#/$defs/text" },
+        "actionType": {
+          "const": "data.read"
+        },
+        "authority": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "reference"
+          ],
+          "properties": {
+            "mode": {
+              "enum": [
+                "human",
+                "policy"
+              ]
+            },
+            "reference": { "$ref": "#/$defs/text" }
+          }
+        },
+        "expiresAt": { "$ref": "#/$defs/timestamp" },
+        "state": {
+          "enum": [
+            "authorized",
+            "consumed",
+            "revoked"
+          ]
+        }
+      }
+    },
+    "EvidenceReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "id",
+        "tenantId",
+        "intentId",
+        "contractId",
+        "semanticReleaseId",
+        "outcome",
+        "reason",
+        "recordedAt"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": "0.1"
+        },
+        "id": { "$ref": "#/$defs/text" },
+        "tenantId": { "$ref": "#/$defs/text" },
+        "intentId": { "$ref": "#/$defs/text" },
+        "contractId": {
+          "anyOf": [
+            { "$ref": "#/$defs/text" },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "semanticReleaseId": {
+          "anyOf": [
+            { "$ref": "#/$defs/text" },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outcome": {
+          "enum": [
+            "denied",
+            "pending",
+            "succeeded",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "reason": { "$ref": "#/$defs/text" },
+        "recordedAt": { "$ref": "#/$defs/timestamp" }
+      },
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "denied"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "contractId": { "$ref": "#/$defs/text" },
+          "semanticReleaseId": { "$ref": "#/$defs/text" }
+        }
+      }
+    }
+  }
+}

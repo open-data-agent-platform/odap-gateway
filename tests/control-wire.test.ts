@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import Ajv2020 from "ajv/dist/2020";
+import schema from "../schemas/gateway-control-0.1.schema.json";
 import { isApprovalContract, isEvidenceReceipt, isSemanticRelease, evaluateUntrustedExecution } from "../lib/control-objects";
 
 const header = { schemaVersion: "0.1", id: "id", tenantId: "tenant" };
@@ -10,6 +12,59 @@ const contract = { ...header, semanticReleaseId: "id", principalId: "u", agentId
 const context = { tenantId: "tenant", principalId: "u", agentId: "a", actionDigest: "q",
   policyRevision: "p", sourceRevision: "s1", target: "demo.orders", reservationId: "r",
   now: Date.parse("2026-11-05T00:00:00Z"), permissionGranted: true, reservationActive: true };
+
+describe("Gateway 0.1 tooling schema and runtime parity", () => {
+  const validate = new Ajv2020({ strict: true }).compile(schema);
+  const receipt = { ...header, intentId: "i", reason: "recorded", recordedAt: contract.expiresAt,
+    outcome: "pending", contractId: contract.id, semanticReleaseId: release.id };
+  function check(value: unknown) {
+    const expected = isSemanticRelease(value) || isApprovalContract(value) || isEvidenceReceipt(value);
+    expect(validate(value), JSON.stringify(value)).toBe(expected);
+  }
+  it("agrees on required fields, versions, unexpected data and invalid values", () => {
+    for (const item of [release, contract, receipt]) {
+      expect(validate(item)).toBe(true);
+      check({ ...item, unknown: true });
+      check({ ...item, schemaVersion: "0.2" });
+      for (const key of Object.keys(item)) {
+        check(Object.fromEntries(Object.entries(item).filter(([name]) => name !== key)));
+        for (const value of [null, false, 0, [], {}, "", " \t", "\uFEFF", " x "]) check({ ...item, [key]: value });
+      }
+    }
+    for (const authority of [{}, { ...contract.authority, extra: 1 }, { mode: "policy", reference: " " },
+      { mode: "unknown", reference: "r" }]) check({ ...contract, authority });
+  });
+  it("distinguishes shape from eligibility across all release, contract and authority states", () => {
+    for (const state of ["released", "deprecated", "revoked"]) {
+      for (const status of ["authorized", "consumed", "revoked"]) {
+        for (const mode of ["human", "policy"]) {
+          const r = { ...release, state }, c = { ...contract, state: status, authority: { mode, reference: "r" } };
+          expect(validate(r) && validate(c)).toBe(true);
+          expect(evaluateUntrustedExecution(r, c, context).allowed).toBe(state === "released" && status === "authorized");
+        }
+      }
+    }
+  });
+  it("checks receipt references independently for every outcome", () => {
+    for (const outcome of ["denied", "pending", "succeeded", "failed", "cancelled", "unknown"]) {
+      for (const contractId of [null, "c", " "]) for (const semanticReleaseId of [null, "r", " "]) {
+        check({ ...receipt, outcome, contractId, semanticReleaseId });
+      }
+    }
+  });
+  it("checks UTC calendar boundaries without relying on optional format validation", () => {
+    for (const year of ["0000", "1900", "2000", "2024", "2025", "2100", "2400", "9999"]) {
+      for (let month = 0; month <= 13; month++) for (const day of ["00", "01", "28", "29", "30", "31", "32"]) {
+        const at = `${year}-${String(month).padStart(2, "0")}-${day}T23:59:59.999Z`;
+        check({ ...contract, expiresAt: at });
+        check({ ...receipt, recordedAt: at });
+      }
+    }
+    for (const time of ["24:00:00.000Z", "00:60:00.000Z", "00:00:60.000Z", "00:00:00Z", "00:00:00.000Z\n"]) {
+      check({ ...receipt, recordedAt: "2000-01-01T" + time });
+    }
+  });
+});
 
 describe("untrusted control object boundary", () => {
   it("accepts valid JSON objects and rejects unknown fields and versions", () => {
