@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildDetachedVerifier } from "./fixtures/detached-verifier";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
+import { intentJobIdentity } from "../lib/bigquery-job-identity";
 
 const bundle = resolve("tests/fixtures/settled-job.json");
 const pin = resolve("tests/pins/settled-job.sha256");
@@ -17,6 +18,50 @@ describe("detached file verifier", () => {
     invoke = await buildDetachedVerifier(dir);
   }, 30_000);
   afterAll(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  it("checks an ordered inventory with exact totals and no partial success", async () => {
+    const list = join(dir, "inventory.jsonl"), paths: string[] = [], lines: string[] = [];
+    for (const intentId of ["one", "two"]) {
+      const data = JSON.parse(await readFile(bundle, "utf8"));
+      for (const row of [data.intent, data.job, data.pending, data.observation, data.final, data.bill, data.settlement])
+        row.intentId = intentId;
+      const identity = await intentJobIdentity({ tenantId: "t", intentId, projectId: data.job.projectId,
+        location: data.job.location, actionDigest: data.contract.actionDigest });
+      data.job.jobId = identity.jobReference.jobId;
+      data.job.actionTag = identity.labels.odap_action;
+      data.pending.id = data.job.pendingReceiptId = "pending_" + data.job.jobId;
+      data.final.id = data.bill.receiptId = data.settlement.receiptId = "final_" + data.job.jobId;
+      data.bill.actualMicroUsd = data.settlement.actualMicroUsd = intentId === "one" ? Number.MAX_SAFE_INTEGER : 2;
+      const json = canonicalControlJson(data), path = join(dir, intentId + ".json");
+      await writeFile(path, json);
+      paths.push(path);
+      lines.push(JSON.stringify([intentId, await sha256Text(json), null]));
+    }
+    await writeFile(list, lines.join("\r\n") + "\r\n");
+    const check = (...files: string[]) => invoke("--inventory", list, "t", ...files);
+    const result = await check(...paths);
+    expect(JSON.parse(result.stdout)).toEqual({ scope: "listed-settlements-only", verified: 2,
+      outcomes: { cancelled: 2, failed: 0, succeeded: 0 }, totalMicroUsd: "9007199254740993",
+      issuerAuthenticated: false, archiveCompletenessVerified: false });
+    for (const files of [[paths[0]], [...paths, bundle], [paths[0], paths[0]], [...paths].reverse()])
+      await expect(check(...files)).rejects.toMatchObject({ code: 1, stdout: "" });
+    await writeFile(list, [lines[0], lines[0]].join("\n"));
+    await expect(check(paths[0], paths[0])).rejects.toMatchObject({ code: 1, stdout: "" });
+  });
+
+  it("requires an independent scope and digest for every inventory entry", async () => {
+    const list = join(dir, "private-list"), digest = (await readFile(pin, "utf8")).trim();
+    for (const row of [[], ["i", digest], ["i", digest, "gateway"], ["i", digest, " "],
+      ["i", "sha256:" + "0".repeat(64), null], ["wrong", digest, null], ["i", digest, null, null]]) {
+      await writeFile(list, JSON.stringify(row));
+      await expect(invoke("--inventory", list, "t", bundle)).rejects.toMatchObject({ code: 1, stdout: "",
+        stderr: expect.not.stringMatching(/private-list|sha256:/) });
+    }
+    await writeFile(list, JSON.stringify(["i", digest, null]));
+    await expect(invoke("--inventory", list, "other", bundle)).rejects.toMatchObject({ code: 1, stdout: "" });
+    for (const count of [0, 101])
+      await expect(invoke("--inventory", list, "t", ...Array(count).fill(bundle))).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
 
   it("reads the synthetic file and separate pin outside the checkout", async () => {
     const { stdout, stderr } = await invoke(bundle, "t", "i", pin);

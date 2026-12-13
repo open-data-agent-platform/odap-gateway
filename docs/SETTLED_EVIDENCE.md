@@ -272,6 +272,22 @@ timestamps and compares it to the committed file. Updating that snapshot
 does **not** update the pin. Review changes before deliberately replacing a
 test pin. Never use a tenant export as a fixture.
 
+### Check a retained set
+
+Run `npm run --silent evidence:verify -- --inventory pins.jsonl TENANT first.json second.json`
+after building the verifier. Supply 1 to 100 bundle paths in inventory order.
+Keep the inventory separately from the archive. It is UTF-8 JSON Lines (64 KiB
+maximum), one array per file: `["intent-id","sha256:<64 lowercase hex digits>",null]`.
+Replace null with the expected audience string for delegated evidence. Each
+intent may appear only once. The inventory never supplies filesystem paths.
+
+Missing, extra, reordered or repeated inputs, mismatched scopes and invalid
+bundles fail the entire check without a partial report. Success reports outcome
+counts and the exact sum of recorded micro-USD as a decimal string, even above
+the JavaScript safe integer limit. This checks only the listed settlements.
+It cannot detect an omission from the retained inventory itself, authenticate
+the issuer, establish retention duration or reconcile a provider invoice.
+
 ## Cancellation with a nonzero bill
 
 The end-to-end case in `tests/bigquery-terminal-observations.test.ts` starts
