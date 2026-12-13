@@ -15,6 +15,49 @@ describe("standalone PostgreSQL evidence verifier", () => {
     invoke = await buildDetachedVerifier(directory, "verify-postgresql-evidence");
   }, 30000);
   afterAll(async () => { if (directory) await rm(directory, { recursive: true, force: true }); });
+  it("compares pinned histories without treating receipt order as chronology", async () => {
+    const data = JSON.parse(json);
+    const save = async (name: string) => {
+      const path = join(directory, name + ".json"), body = canonicalControlJson(data);
+      await writeFile(path, body);
+      await writeFile(path + ".sha256", await sha256Text(body));
+      return [path, path + ".sha256"] as const;
+    };
+    type Pair = readonly [string, string];
+    const compare = (current: Pair, previous: Pair) =>
+      invoke(current[0], "tenant-a", "request", "intent", current[1], "--previous", ...previous);
+    const mismatch = { code: 1, stdout: "", stderr: expect.stringMatching(/^Evidence history mismatch\r?\n$/) };
+    const initial: Pair = [file, pin];
+    data.source.roleName = "reader_b";
+    const changed = await save("other-role");
+    await expect(compare(changed, initial)).rejects.toMatchObject(mismatch);
+    data.source.roleName = "reader_a";
+    const recordedAt = "2026-01-01T00:00:01.000Z";
+    data.observation = { outcome: "succeeded", recordedAt };
+    data.receipts.push({ ...data.receipts[0], id: "pg-observed-intent", recordedAt,
+      outcome: "succeeded", reason: "postgresql_read_acknowledged" });
+    const success = await save("success");
+    expect(JSON.parse((await compare(success, initial)).stdout)).toMatchObject({
+      history: "extended", previousDigest: await sha256Text(json), authorizationGranted: false });
+    data.receipts.reverse();
+    expect(JSON.parse((await compare(await save("reordered"), success)).stdout).history).toBe("unchanged");
+    await expect(compare(initial, success)).rejects.toMatchObject(mismatch);
+    await expect(compare(success, [file, success[1]])).rejects.toMatchObject({
+      code: 1, stdout: "", stderr: expect.stringContaining("checksum mismatch") });
+    data.cancellation = { requestedBy: data.claim.principalId, recordedAt };
+    data.receipts.push({ ...data.receipts[1], id: "pg-cancel-intent", recordedAt, reason: "postgresql_cancellation_requested" });
+    await expect(compare(await save("after-terminal"), success)).rejects.toMatchObject(mismatch);
+    data.observation.outcome = "observation-required";
+    data.receipts[0].outcome = "pending";
+    data.receipts[0].reason = "postgresql_execution_unconfirmed";
+    const cancel = data.receipts.pop();
+    data.cancellation = null;
+    const uncertain = await save("uncertain");
+    cancel.recordedAt = data.claim.claimedAt;
+    data.cancellation = { requestedBy: data.claim.principalId, recordedAt: cancel.recordedAt };
+    data.receipts.push(cancel);
+    await expect(compare(await save("backdated"), uncertain)).rejects.toMatchObject(mismatch);
+  }, 30000);
   it("runs detached with an independently retained checksum", async () => {
     const result = await invoke(file, "tenant-a", "request", "intent", pin);
     expect(result.stderr).toBe(""); expect(JSON.parse(result.stdout)).toMatchObject({ consistent: true,

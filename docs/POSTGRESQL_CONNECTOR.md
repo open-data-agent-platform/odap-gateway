@@ -756,7 +756,17 @@ Build and verify a detached export with an independently retained digest:
 ```sh
 npm run evidence:build
 npm run evidence:verify-postgresql -- bundle.json TENANT REQUEST INTENT expected.sha256
+npm run evidence:verify-postgresql -- bundle.json TENANT REQUEST INTENT expected.sha256 --previous earlier.json earlier.sha256
 ```
+
+For recovery checks, use the second command with an earlier export and its own
+independently retained digest. Both exports must verify for the same scope.
+The CLI reports `history: unchanged` or `history: extended` and the previous
+digest. Receipt order does not matter. Existing records must be preserved;
+new receipts cannot predate the latest retained receipt or follow a terminal
+success or failure. A mismatch exits 1 without printing either bundle.
+This compares the two supplied histories only. It cannot detect records absent
+from both, prove when either snapshot was collected, or authorize a retry.
 
 The `expected.sha256` file contains the independently retained `sha256:` digest.
 The CLI accepts at most 256 KiB of canonical UTF-8 JSON and requires the expected
