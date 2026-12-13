@@ -83,6 +83,27 @@ describe("offline PostgreSQL accounting restore", () => {
     } finally { store.close(); }
   }, 30000);
   afterAll(async () => { if (dir) await rm(dir, { recursive: true, force: true }); });
+  it("includes PostgreSQL in the Gateway summary without hiding incomplete recovery", async () => {
+    async function summary(name: string, code: number, tenant = "tenant-a") {
+      const result = await exec(python, ["-B", "scripts/check-restore-gateway.py", "--tenant", tenant,
+        "--restored", file(name), "--reference", file("published"), "--include-postgresql"])
+        .then(r => ({ ...r, code: 0 }), (e: { code: number; stdout: string; stderr: string }) => e);
+      expect(result.code, result.stderr).toBe(code);
+      expect(result.stderr).toBe("");
+      expect(result.stdout).not.toMatch(/tenant-a|google:|sha256:|private-|fixture|revision-1/);
+      const report = JSON.parse(result.stdout);
+      expect(report).toMatchObject({ complete: code !== 2, servingAuthorized: false,
+        executionAuthorized: false, retryAuthorized: false, settlementAuthorized: false });
+      expect(Object.keys(report.checks)).toHaveLength(13);
+      return report.checks;
+    }
+    expect(await summary("pending", 1)).toMatchObject({ postgresql: "different", objects: "equal" });
+    expect((await summary("pending", 0, "tenant-b")).postgresql).toBe("equal");
+    await copyFile(file("done"), file("summary-gap"));
+    const db = new DatabaseSync(file("summary-gap"));
+    try { db.exec("DROP TABLE postgresql_source_heads"); } finally { db.close(); }
+    expect(await summary("summary-gap", 2)).toMatchObject({ postgresql: "unavailable", objects: "different" });
+  }, 60000);
   it("reconciles claim, cancellation, uncertain, failure and success receipts", async () => {
     expect(await compare("claimed", "done", 1, "tenant-a", false, false, false, true)).toMatchObject({
       scope: "postgresql-attempt-accounting-and-controls-and-requests-and-receipts",

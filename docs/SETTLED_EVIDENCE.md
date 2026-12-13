@@ -544,13 +544,22 @@ receipt corrections and missing-release denials use the selected tenant. Older r
 Reports without `checks.denials` do not cover pre-approval refusals.
 Reports without `checks.objects` do not compare the full release, contract
 and receipt inventory. Reports without `checks.reviews` do not cover unpublished
-reviews or BigQuery catalog heads. Exit 0 means all twelve comparisons matched and budget
+reviews or BigQuery catalog heads. Exit 0 means all selected comparisons matched and budget
 counters were consistent. Exit 1 means a difference or inconsistent counters.
 Exit 2 means incomplete verification, including a missing table, timeout,
 unusable input or changing file. Check the individual tools for details.
 The summary omits identifiers and does not check the separate audit sink,
-PostgreSQL records, provider state or the freshness of the reference.
+provider state or the freshness of the reference.
 Matching snapshots do not authorize serving, retries, execution or settlement.
+
+The default twelve checks omit PostgreSQL-specific history. For snapshots with
+migration 0039 or later, add `--include-postgresql` to require a thirteenth
+check for the selected tenant. `checks.postgresql` covers attempt accounting,
+stops and cancellations, source versions and heads, requests, approvals,
+delegations and original execution receipts with creation events. A missing
+required table or incomplete receipt chain yields `unavailable` and exit 2;
+other checks remain visible. For counts, run `scripts/check-restore-postgresql.py`
+with the same paths and tenant plus `--include-catalog --include-receipts`.
 
 Run `scripts/check-restore-reviews.py` with the same arguments to separate
 tenant revision, validation, approval, promotion and BigQuery source head

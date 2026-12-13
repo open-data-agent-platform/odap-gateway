@@ -35,19 +35,24 @@ def fingerprint(path):
     return digest.digest()
 
 
-def compare(name, paths, tenant):
+def compare(name, paths, tenant, result_key):
     script = Path(__file__).with_name("check-restore-" + name + ".py")
     command = [sys.executable, "-B", script, "--restored", paths[0], "--reference", paths[1]]
     if name not in ("memberships", "dispatch"):
         command.append("--tenant=" + tenant)
+    if name == "postgresql":
+        command.extend(["--include-catalog", "--include-receipts"])
     try:
         result = subprocess.run(command, capture_output=True, timeout=120)
         if result.returncode not in (0, 1) or result.stderr:
             return "unavailable"
         report = json.loads(result.stdout)
-        if not isinstance(report, dict) or report.get(CHECKS[name]) not in ("equal", "different"):
+        if not isinstance(report, dict) or report.get(result_key) not in ("equal", "different"):
             return "unavailable"
-        state = report[CHECKS[name]]
+        if name == "postgresql" and report.get("scope") != (
+                "postgresql-attempt-accounting-and-controls-and-catalog-and-requests-and-receipts"):
+            return "unavailable"
+        state = report[result_key]
         # Equal snapshots can still share an accounting inconsistency.
         if name == "costs":
             if type(report.get("countersConsistent")) is not bool:
@@ -64,11 +69,16 @@ def main():
     parser.add_argument("--restored", required=True, type=Path)
     parser.add_argument("--reference", required=True, type=Path)
     parser.add_argument("--tenant", required=True)
+    parser.add_argument("--include-postgresql", action="store_true",
+                        help="include tenant PostgreSQL accounting, controls, catalog, requests and receipts (0039+)")
     args = parser.parse_args()
     try:
         paths = distinct_snapshots(args.restored, args.reference)
         before = tuple(map(fingerprint, paths))
-        checks = {name: compare(name, paths, args.tenant) for name in CHECKS}
+        selected = CHECKS.copy()
+        if args.include_postgresql:
+            selected["postgresql"] = "comparison"
+        checks = {name: compare(name, paths, args.tenant, key) for name, key in selected.items()}
         if before != tuple(map(fingerprint, paths)):
             raise ValueError("snapshot changed")
     except (OSError, ValueError, RuntimeError):
