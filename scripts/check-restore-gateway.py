@@ -71,11 +71,15 @@ def main():
     parser.add_argument("--tenant", required=True)
     parser.add_argument("--include-postgresql", action="store_true",
                         help="include tenant PostgreSQL accounting, controls, catalog, requests and receipts (0039+)")
+    parser.add_argument("--include-audit", action="store_true",
+                        help="include tenant outbox events and consumer checkpoints, not delivery sinks")
     args = parser.parse_args()
     try:
         paths = distinct_snapshots(args.restored, args.reference)
         before = tuple(map(fingerprint, paths))
         selected = CHECKS.copy()
+        if args.include_audit:
+            selected["audit"] = "auditComparison"
         if args.include_postgresql:
             selected["postgresql"] = "comparison"
         checks = {name: compare(name, paths, args.tenant, key) for name, key in selected.items()}

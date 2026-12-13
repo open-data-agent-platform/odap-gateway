@@ -16,9 +16,9 @@ import { appendReceiptReasonCorrection } from "../lib/receipt-reason-correction"
 const exec = promisify(execFile);
 const python = process.env.ODAP_TEST_PYTHON || (process.platform === "win32" ? "python" : "python3");
 
-async function compare(restored: string, reference: string, code: number) {
+async function compare(restored: string, reference: string, code: number, audit = false) {
   const result = await exec(python, ["-B", "scripts/check-restore-gateway.py", "--restored", restored,
-    "--reference", reference, "--tenant", "t"]).then(r => ({ ...r, code: 0 }),
+    "--reference", reference, "--tenant", "t", ...(audit ? ["--include-audit"] : [])]).then(r => ({ ...r, code: 0 }),
     (e: { stdout: string; stderr: string; code: number }) => e);
   expect(result.code).toBe(code);
   expect(result.stderr).toBe("");
@@ -26,9 +26,53 @@ async function compare(restored: string, reference: string, code: number) {
   const report = JSON.parse(result.stdout);
   expect(report).toMatchObject({ complete: code !== 2, servingAuthorized: false,
     executionAuthorized: false, retryAuthorized: false, settlementAuthorized: false });
-  expect(Object.keys(report.checks)).toHaveLength(12);
+  expect(Object.keys(report.checks)).toHaveLength(audit ? 13 : 12);
   return report.checks;
 }
+
+it("detects audit rollback with unchanged objects and rejects a dangling checkpoint", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "gateway-audit-"));
+  try {
+    const a = join(dir, "a.sqlite"), b = join(dir, "b.sqlite");
+    await jobSqlite(a, "setup-v34");
+    await jobSqlite(a, "run", `INSERT INTO control_audit_checkpoints
+      SELECT 't','private-reader',min(sequence),'owner' FROM control_object_events WHERE tenant_id='t'`);
+    await copyFile(a, b);
+    await jobSqlite(b, "run", `UPDATE control_audit_checkpoints SET sequence=(
+      SELECT min(sequence) FROM control_object_events WHERE tenant_id='t' AND sequence>control_audit_checkpoints.sequence)`);
+    const { audit, ...rest } = await compare(a, b, 1, true);
+    expect(audit).toBe("different");
+    expect(Object.values(rest)).toEqual(Array(12).fill("equal"));
+    const detail = async (left = a, right = b, code = 1) => {
+      const result = await exec(python, ["-B", "scripts/check-restore-audit.py", "--restored", left,
+        "--reference", right, "--tenant", "t"]).then(r => ({ ...r, code: 0 }),
+        (e: { code: number; stdout: string; stderr: string }) => e);
+      expect(result.code).toBe(code);
+      expect(result.stderr).toBe("");
+      expect(result.stdout).not.toMatch(/private-reader|owner|sqlite/);
+      return JSON.parse(result.stdout);
+    };
+    expect(await detail()).toMatchObject({ checkpoints: { behind: 1, ahead: 0 }, events: { changed: 0 } });
+    expect((await detail(b, a)).checkpoints.ahead).toBe(1);
+    await jobSqlite(a, "run", `UPDATE control_audit_checkpoints SET sequence=(
+      SELECT min(sequence) FROM control_object_events WHERE tenant_id='t' AND sequence>control_audit_checkpoints.sequence)`);
+    expect(await detail(a, b, 0)).toMatchObject({ auditComparison: "equal", sinkVerified: false,
+      replayAuthorized: false, checkpoints: { matching: 1 } });
+    await jobSqlite(a, "run", "DROP TRIGGER control_audit_checkpoint_advance");
+    await jobSqlite(a, "run", "UPDATE control_audit_checkpoints SET acknowledged_by='private-reader'");
+    await jobSqlite(b, "run", `INSERT INTO control_audit_checkpoints
+      SELECT 't','another',min(sequence),'owner' FROM control_object_events WHERE tenant_id='t'`);
+    expect((await detail()).checkpoints).toMatchObject({ changedActor: 1, referenceOnly: 1 });
+    await jobSqlite(a, "run", "DROP TRIGGER control_event_no_update");
+    await jobSqlite(a, "run", "UPDATE control_object_events SET actor='private-reader' WHERE sequence=(SELECT sequence FROM control_audit_checkpoints)");
+    expect((await detail()).events.changed).toBe(1);
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const db = new DatabaseSync(a);
+    try { db.exec("PRAGMA foreign_keys=OFF; UPDATE control_audit_checkpoints SET sequence=-1"); }
+    finally { db.close(); }
+    expect((await compare(a, b, 2, true)).audit).toBe("unavailable");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}, 60000);
 
 it("keeps differences visible even when another comparison is unavailable", async () => {
   const dir = await mkdtemp(join(tmpdir(), "gateway-restore-"));

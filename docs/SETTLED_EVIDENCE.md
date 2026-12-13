@@ -552,8 +552,19 @@ The summary omits identifiers and does not check the separate audit sink,
 provider state or the freshness of the reference.
 Matching snapshots do not authorize serving, retries, execution or settlement.
 
-The default twelve checks omit PostgreSQL-specific history. For snapshots with
-migration 0039 or later, add `--include-postgresql` to require a thirteenth
+Add `--include-audit` to compare the selected tenant's source event log and
+every consumer checkpoint under `checks.audit`. For counts, run
+`scripts/check-restore-audit.py` with the same paths and tenant. Positions
+are relative to the reference: `behind` and `ahead` count consumers, not
+events. `changedActor` counts different acknowledgers at the same sequence.
+Missing consumers and event differences are counted separately. Gaps between
+tenant events are normal; a checkpoint without a corresponding tenant event
+makes the comparison unavailable. This does not verify delivery or authorize
+replay. Use `scripts/check-restore-audit-prefix.py` for a separate sink.
+
+The default twelve checks omit both audit checkpoint and PostgreSQL-specific
+history. For snapshots with migration 0039 or later, add `--include-postgresql`
+independently or alongside `--include-audit` to require an additional
 check for the selected tenant. `checks.postgresql` covers attempt accounting,
 stops and cancellations, source versions and heads, requests, approvals,
 delegations and original execution receipts with creation events. A missing
