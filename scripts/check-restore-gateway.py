@@ -20,6 +20,7 @@ CHECKS = {
     "cancellations": "requestComparison",
     "corrections": "correctionComparison",
     "denials": "denialComparison",
+    "objects": "objectComparison",
 }
 
 

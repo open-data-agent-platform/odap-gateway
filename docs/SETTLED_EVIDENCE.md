@@ -528,7 +528,7 @@ Drift in just the compiled-body digest is detected despite equal claim counts.
 Keep the restored copy isolated; reconcile against independent job evidence
 through an authorized observation process, never by resubmitting the job.
 
-### Compare ten recovery records together
+### Compare Gateway recovery records together
 
 For two trusted, quiescent standalone Gateway snapshots (schema 0034 or
 later), run:
@@ -542,13 +542,22 @@ costs, delegations, retirements, withdrawals, cancellation requests,
 receipt corrections and missing-release denials use the selected tenant. Older reports without a
 `checks.corrections` entry do not establish that annotations survived.
 Reports without `checks.denials` do not cover pre-approval refusals.
-Exit 0 means all ten comparisons matched and budget
+Reports without `checks.objects` do not compare the full release, contract
+and receipt inventory. Exit 0 means all eleven comparisons matched and budget
 counters were consistent. Exit 1 means a difference or inconsistent counters.
 Exit 2 means incomplete verification, including a missing table, timeout,
 unusable input or changing file. Check the individual tools for details.
 The summary omits identifiers and does not check the separate audit sink,
 PostgreSQL records, provider state or the freshness of the reference.
 Matching snapshots do not authorize serving, retries, execution or settlement.
+
+Run `scripts/check-restore-objects.py` with the same arguments for counts
+by object kind in the selected tenant, including unused releases and contracts.
+It compares stored payload bytes, parent links and creation events (including
+sequence). A formatting change alone can count as a change. Missing parents,
+missing or duplicate creation events, orphan events or more than 100,000
+combined creation events make the check unavailable. This comparison does
+not validate business rules or prove that either snapshot is complete.
 
 For refusal details run `scripts/check-restore-denials.py` with the same
 arguments. It counts restored-only, reference-only and changed attempts

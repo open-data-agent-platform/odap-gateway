@@ -23,7 +23,7 @@ async function compare(restored: string, reference: string, code: number) {
   const report = JSON.parse(result.stdout);
   expect(report).toMatchObject({ complete: code !== 2, servingAuthorized: false,
     executionAuthorized: false, retryAuthorized: false, settlementAuthorized: false });
-  expect(Object.keys(report.checks)).toHaveLength(10);
+  expect(Object.keys(report.checks)).toHaveLength(11);
   return report.checks;
 }
 
@@ -33,7 +33,7 @@ it("keeps differences visible even when another comparison is unavailable", asyn
     const a = join(dir, "a.sqlite"), b = join(dir, "b.sqlite");
     await jobSqlite(a, "setup-v34");
     await jobSqlite(a, "run", "VACUUM INTO ?", [b]);
-    expect(Object.values(await compare(a, b, 0))).toEqual(Array(10).fill("equal"));
+    expect(Object.values(await compare(a, b, 0))).toEqual(Array(11).fill("equal"));
     await stopBeforeDispatch({ db: jobDatabase(() => b), tenantId: "t", principalId: "owner" }, "i");
     expect((await compare(a, b, 1)).stops).toBe("different");
     await jobSqlite(a, "run", "DROP TABLE bigquery_cancellation_requests");
@@ -57,7 +57,7 @@ it("detects a lost annotation even when the original receipt and accounting matc
     });
     const { corrections, ...other } = await compare(a, b, 1);
     expect(corrections).toBe("different");
-    expect(Object.values(other)).toEqual(Array(9).fill("equal"));
+    expect(Object.values(other)).toEqual(Array(10).fill("equal"));
     await jobSqlite(a, "run", "DROP TABLE receipt_reason_corrections");
     expect((await compare(a, b, 2)).corrections).toBe("unavailable");
   } finally { await rm(dir, { recursive: true, force: true }); }
@@ -73,7 +73,8 @@ it("detects missing or changed pre-approval refusals without counting exact retr
       { db: jobDatabase(() => file), tenantId: "t", principalId: "owner" }, "attempt", agent, "missing",
       { target: "orders", metricId: "revenue", parameters: {} });
     await deny(b, "agent");
-    const { denials, ...other } = await compare(a, b, 1);
+    const { denials, objects, ...other } = await compare(a, b, 1);
+    expect(objects).toBe("different");
     expect(denials).toBe("different");
     expect(Object.values(other)).toEqual(Array(9).fill("equal"));
     await deny(a, "other");
@@ -87,6 +88,39 @@ it("detects missing or changed pre-approval refusals without counting exact retr
     expect((await compare(a, b, 2)).denials).toBe("unavailable");
   } finally { await rm(dir, { recursive: true, force: true }); }
 }, 90000);
+
+it("detects a missing release before it has contracts, claims or retirements", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "gateway-releases-"));
+  try {
+    const a = join(dir, "a.sqlite"), b = join(dir, "b.sqlite");
+    await jobSqlite(b, "setup-v34");
+    await jobSqlite(b, "run", "VACUUM INTO ?", [a]);
+    await jobSqlite(b, "run", `INSERT INTO semantic_releases(tenant_id,id,payload,created_by)
+      SELECT tenant_id,'new-release',json_set(payload,'$.id','new-release'),created_by
+      FROM semantic_releases WHERE tenant_id='t' AND id='r'`);
+    expect((await compare(a, b, 1)).objects).toBe("different");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}, 30000);
+
+it("distinguishes changed contract payloads from ambiguous creation events", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "gateway-contracts-"));
+  try {
+    const a = join(dir, "a.sqlite"), b = join(dir, "b.sqlite");
+    await jobSqlite(b, "setup-v34");
+    await jobSqlite(b, "run", "VACUUM INTO ?", [a]);
+    const args = ["-B", "scripts/check-restore-objects.py", "--restored", a, "--reference", b, "--tenant", "t"];
+    await jobSqlite(b, "run", "DROP TRIGGER contract_immutable_update");
+    await jobSqlite(b, "run", "UPDATE approval_contracts SET payload=json_set(payload,'$.policyRevision','private-revision')");
+    const changed = await exec(python, args).catch(e => e);
+    expect(changed.code).toBe(1);
+    expect(changed.stdout).not.toContain("private-revision");
+    expect(JSON.parse(changed.stdout)).toMatchObject({ contract: { changed: 1 }, release: { changed: 0 } });
+    await jobSqlite(b, "run", `INSERT INTO control_object_events(tenant_id,object_kind,object_id,actor,recorded_at)
+      SELECT tenant_id,object_kind,object_id,actor,recorded_at FROM control_object_events WHERE object_kind='contract'`);
+    await copyFile(b, a);
+    await expect(exec(python, args)).rejects.toMatchObject({ code: 2, stdout: "" });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}, 30000);
 
 it("reports inconsistent counters even for identical copies", async () => {
   const dir = await mkdtemp(join(tmpdir(), "gateway-counters-"));
