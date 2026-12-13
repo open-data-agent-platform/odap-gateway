@@ -14,7 +14,9 @@ const messages = {
 };
 type Attempt = { draft: RequestDraft; state: keyof typeof messages };
 
-export function ReviewContractRequest({ tenantId, releaseId, action }: { tenantId: string; releaseId: string; action: MetricAction | null }) {
+export function ReviewContractRequest({ tenantId, releaseId, action, onEdit }: {
+  tenantId: string; releaseId: string; action: MetricAction | null; onEdit?: () => void;
+}) {
   const [agent, setAgent] = useState("");
   const [attempt, setAttempt] = useState<Attempt | null>(null);
   const active = useRef<AbortController | null>(null);
@@ -60,5 +62,7 @@ export function ReviewContractRequest({ tenantId, releaseId, action }: { tenantI
           <dt>Parameters</dt><dd className="whitespace-pre-wrap font-mono">{JSON.stringify(attempt.draft.action.parameters)}</dd></dl>
       </details>
     </div>}
+    {onEdit && !unresolved && attempt?.state !== "pending" &&
+      <button type="button" className="focus-ring text-sky-300 underline" onClick={onEdit}>Edit metric inputs</button>}
   </form>;
 }

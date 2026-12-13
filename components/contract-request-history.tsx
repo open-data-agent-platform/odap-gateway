@@ -1,6 +1,7 @@
 "use client";
 
 import { FileClock } from "lucide-react";
+import { ReaderMetricRequest } from "./reader-metric-request";
 import { Fragment } from "react";
 import { inspectOwnProposal } from "../lib/request-inspection";
 import { ControlObjectLookup } from "./control-object-lookup";
@@ -12,6 +13,7 @@ export function ContractRequestHistory() {
     <h1 className="flex items-center gap-3 text-2xl font-semibold">
       <FileClock className="h-6 w-6 text-sky-400" aria-hidden="true" />My contract request
     </h1>
+    <ReaderMetricRequest />
     <ControlObjectLookup kind="Request" load={inspectOwnProposal}>{r => {
       const scope = r.grantReference && { tenantId: r.tenantId, requestId: r.id, grantId: r.grantReference.grantId,
         agentId: r.requestedAgentId, releaseId: r.releaseId, actionDigest: r.actionDigest, expiresAt: r.grantReference.expiresAt };

@@ -1,7 +1,7 @@
 import { gatewayPath } from "./gateway-path";
 import type { Inspection } from "./review-inspection";
 
-type Filter = { name: string; type: "INT64" | "BOOL" | "STRING" };
+export type Filter = { name: string; type: "INT64" | "BOOL" | "STRING" };
 type Model = { tenantId: string; releaseId: string; metricId: string; target: string; filters: Filter[] };
 const record = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const id = /^[A-Za-z0-9_-]{1,128}$/;
@@ -22,6 +22,16 @@ export function previewModel(review: Inspection): Model | null {
     filters.push({ name, type: f.type });
   }
   return { tenantId: review.tenantId, releaseId: review.releaseId, metricId: review.metricId, target: d.target, filters };
+}
+
+// Reader-supplied logical inputs are not a release definition or a review.
+export function readerPreview(model: Model, values: string[]) {
+  const { tenantId, releaseId, metricId, target, filters } = model;
+  if (!id.test(tenantId) || !id.test(releaseId) || !metricId.trim() || !target.trim() ||
+      filters.length > 16 || filters.length !== values.length ||
+      filters.some(f => !/^[A-Za-z_][A-Za-z_0-9]{0,127}$/.test(f.name))) return null;
+  const inputs = new Map(filters.map((f, i) => [f.name, values[i]]));
+  return inputs.size === filters.length ? previewAction(model, inputs) : null;
 }
 
 export function previewAction(model: Model, values: ReadonlyMap<string, string>) {

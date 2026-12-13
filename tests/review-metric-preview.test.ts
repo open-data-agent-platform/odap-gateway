@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { checkMetricPreview, previewAction, previewModel } from "../lib/review-metric-preview";
+import { checkMetricPreview, previewAction, previewModel, readerPreview } from "../lib/review-metric-preview";
 import type { Inspection } from "../lib/review-inspection";
 import metric from "./fixtures/revenue-metric.json";
 
@@ -12,6 +12,18 @@ const inputs = new Map([["year", "0"], ["paid", "false"], ["region", "SELECT 'te
 const action = previewAction(model, inputs)!;
 
 describe("structured preview client", () => {
+  it("binds reader inputs by name and rejects ambiguous or incomplete parameters", () => {
+    const values = [...inputs.values()];
+    expect(readerPreview(model, values)).toEqual(action);
+    expect(readerPreview(model, ["0", "true"])).toBeNull();
+    expect(readerPreview(model, ["0.5", "true", "EU"])).toBeNull();
+    expect(readerPreview(model, ["0", "", "EU"])).toBeNull();
+    expect(readerPreview({ ...model, filters: [] }, [])?.parameters).toEqual({});
+    expect(readerPreview({ ...model, filters: [model.filters[0], model.filters[0]] }, ["1", "2"])).toBeNull();
+    for (const patch of [{ tenantId: "../t" }, { releaseId: "" }, { target: " " }, { metricId: "" }]) {
+      expect(readerPreview({ ...model, ...patch }, values)).toBeNull();
+    }
+  });
   it("uses logical fields only, preserves typed false and zero, and never treats a string as SQL", () => {
     expect(action).toEqual({ profile: "odap.metric-read.v1", target: metric.target, metricId: metric.metricId,
       parameters: { year: 0, paid: false, region: "SELECT 'test'" } });
