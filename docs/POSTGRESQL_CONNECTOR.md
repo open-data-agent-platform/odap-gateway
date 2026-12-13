@@ -215,6 +215,15 @@ execution receipt checks. It reports no identifiers. Each retained request
 counts once as unclaimed, unresolved, failed or successful. An uncertain
 observation followed by a terminal failure counts only as a failure.
 
+`unclaimedByApproval` splits requests without a dispatch claim into `approved`
+and `notApproved` by the presence of a retained approval. Within each group,
+`requesterStopped` and `ownerStopped` count explicit stops by actor. A stop
+takes precedence over delegation revocation, regardless of event order.
+`revokedOnly` counts revoked delegations without a stop. All others count as
+`noStopOrRevocation`. The eight counts sum to `unclaimed`; stops on claimed
+requests are excluded. These are historical records, not a check of expiry,
+current eligibility, cancellation or abandonment.
+
 `firstSuccessMs` runs from the tenant's earliest retained request to the
 earliest recorded successful observation, or is null without a success.
 It is neither onboarding time nor query latency. `activeWeeks` counts distinct

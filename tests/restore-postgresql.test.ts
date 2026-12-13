@@ -98,6 +98,28 @@ describe("offline PostgreSQL accounting restore", () => {
       providerVerified: false, pilotAcceptance: false });
     expect(await usage("done", "tenant-b")).toMatchObject({ requests: 0, activeWeeks: 0, firstSuccessMs: null });
   });
+  it("partitions unclaimed usage by approval and recorded stop actor without counting late stops", async () => {
+    const empty = { noStopOrRevocation: 0, requesterStopped: 0, ownerStopped: 0, revokedOnly: 0 };
+    expect((await usage("late-stop")).unclaimedByApproval).toEqual({ approved: empty, notApproved: empty });
+    expect((await usage("early-stop", "tenant-b")).unclaimedByApproval).toEqual({ approved: empty, notApproved: empty });
+    await copyFile(file("early-stop"), file("mixed"));
+    const store = openPostgresSqliteControl(file("mixed"));
+    try {
+      for (const requestId of ["waiting", "withdrawn", "declined"]) {
+        await requestPostgresRead(pgAccess(store.db), { requestId, releaseId: "release", action: pgAction });
+      }
+      await stopPostgresRead(pgAccess(store.db), "withdrawn");
+      await stopPostgresRead(pgAccess(store.db, "owner"), "declined");
+      await approvePostgresFixture(store.db, "unused");
+    } finally { store.close(); }
+    const db = new DatabaseSync(file("mixed"));
+    try { db.prepare("VACUUM INTO ?").run(file("mixed-copy")); } finally { db.close(); }
+    expect(await usage("mixed-copy")).toMatchObject({ requests: 7, unclaimed: 5, unclaimedByApproval: {
+      approved: { ...empty, noStopOrRevocation: 1, requesterStopped: 1 },
+      notApproved: { ...empty, noStopOrRevocation: 1, requesterStopped: 1, ownerStopped: 1 }
+    } });
+  });
+
   it("counts repeat weekly usage across UTC Mondays only with matching receipts", async () => {
     await copyFile(file("published"), file("weeks"));
     const store = openPostgresSqliteControl(file("weeks"));
@@ -234,8 +256,14 @@ describe("offline PostgreSQL accounting restore", () => {
         db.prepare("VACUUM INTO ?").run(file("consent"));
         await revokePostgresDelegation(pgAccess(store.db), pgAgentOrigin, delegationId);
         db.prepare("VACUUM INTO ?").run(file("revoked"));
+        await stopPostgresRead(pgAccess(store.db), "agent-request");
+        db.prepare("VACUUM INTO ?").run(file("revoked-stopped"));
       } finally { db.close(); }
     } finally { store.close(); }
+    expect(await usage("consent")).toMatchObject({ unclaimedByApproval: { approved: { noStopOrRevocation: 1 } } });
+    expect(await usage("revoked")).toMatchObject({ unclaimedByApproval: { approved: { revokedOnly: 1 } } });
+    expect(await usage("revoked-stopped")).toMatchObject({ unclaimed: 1,
+      unclaimedByApproval: { approved: { revokedOnly: 0, requesterStopped: 1 } } });
     expect(await compare("consent", "revoked", 1, "tenant-a", false, false, true)).toMatchObject({
       differences: { delegations: { changed: 1 }, approvals: { changed: 0 }, requests: { changed: 0 } } });
   });

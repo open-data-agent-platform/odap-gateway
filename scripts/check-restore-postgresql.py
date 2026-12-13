@@ -319,6 +319,25 @@ def inventory(path, tenant, include_controls, include_catalog, include_requests,
     return dict(budgets=budgets, claims=history, **controls), counts
 
 
+def unclaimed_by_approval(history):
+    groups = {stage: dict(noStopOrRevocation=0, requesterStopped=0, ownerStopped=0, revokedOnly=0)
+              for stage in ("approved", "notApproved")}
+    for key, request in history["requests"].items():
+        if key in history["claims"]:
+            continue
+        group = groups["approved" if key in history["approvals"] else "notApproved"]
+        stop = history["stops"].get(key)
+        delegation = history["delegations"].get(key)
+        # An explicit stop takes precedence over a revoked delegation for the same request.
+        if stop:
+            group["requesterStopped" if stop[1] == request[0] else "ownerStopped"] += 1
+        elif delegation and delegation[-1] is not None:
+            group["revokedOnly"] += 1
+        else:
+            group["noStopOrRevocation"] += 1
+    return groups
+
+
 def usage_metrics(path, tenant):
     history, counts = inventory(path, tenant, include_controls=True, include_catalog=True,
                                 include_requests=True, include_receipts=True)
@@ -340,6 +359,7 @@ def usage_metrics(path, tenant):
         start = min(timestamp(request[5]) for request in requests.values())
         elapsed = (min(successes) - start) // timedelta(milliseconds=1)
     return dict(requests=len(requests), unclaimed=len(requests) - counts["attempts"],
+                unclaimedByApproval=unclaimed_by_approval(history),
                 successes=len(successes), failures=failures, unresolved=counts["unresolved"],
                 firstSuccessMs=elapsed, activeWeeks=len(active_weeks),
                 successfulRequesters=len(requester_weeks),
