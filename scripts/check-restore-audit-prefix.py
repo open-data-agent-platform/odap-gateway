@@ -31,7 +31,8 @@ def sink_rows(db, tenant, consumer, checkpoint, report):
         previous = seq
         if seq > checkpoint:
             report["sinkBeyondCheckpoint"] += 1
-            continue
+            if "ahead" not in report:
+                continue
         if not isinstance(raw, str):
             raise ValueError("invalid payload")
         event = json.loads(raw, object_pairs_hook=unique_fields)
@@ -54,7 +55,7 @@ def source_rows(db, tenant, consumer, checkpoint):
                         objectKind=kind, objectId=obj, actor=actor, recordedAt=time)
 
 
-def compare(source, sink, tenant, consumer):
+def compare(source, sink, tenant, consumer, check_ahead=False):
     checkpoints = source.execute("""SELECT p.sequence FROM control_audit_checkpoints p
         WHERE p.tenant_id=? COLLATE BINARY AND p.consumer_id=? COLLATE BINARY
         AND EXISTS (SELECT 1 FROM control_tenants t WHERE t.id=p.tenant_id)
@@ -66,18 +67,31 @@ def compare(source, sink, tenant, consumer):
     checkpoint = checkpoints[0][0]
     report = dict(matching=0, missingAtSink=0, unexpectedAtSink=0, changed=0,
                   sinkBeyondCheckpoint=0, resumeAuthorized=False)
-    expected = source_rows(source, tenant, consumer, checkpoint)
+    limit = checkpoint
+    if check_ahead:
+        report["ahead"] = dict(matching=0, missingAtSink=0, unexpectedAtSink=0, changed=0)
+        # Later source rows may still be queued. Only compare through the last
+        # retained sink key; sink_rows validates every key before reporting.
+        last = sink.execute("""SELECT MAX(CAST(seq AS INTEGER)) FROM accepted
+            WHERE tenant=? COLLATE BINARY AND consumer=? COLLATE BINARY""",
+                            (tenant, consumer)).fetchone()[0]
+        if last is not None:
+            limit = max(checkpoint, last)
+    expected = source_rows(source, tenant, consumer, limit)
     observed = sink_rows(sink, tenant, consumer, checkpoint, report)
     left, right = next(expected, None), next(observed, None)
     while left is not None or right is not None:
         if right is None or (left is not None and left[0] < right[0]):
-            report["missingAtSink"] += 1
+            counts = report if left[0] <= checkpoint else report["ahead"]
+            counts["missingAtSink"] += 1
             left = next(expected, None)
         elif left is None or right[0] < left[0]:
-            report["unexpectedAtSink"] += 1
+            counts = report if right[0] <= checkpoint else report["ahead"]
+            counts["unexpectedAtSink"] += 1
             right = next(observed, None)
         else:
-            report["matching" if left[1] == right[1] else "changed"] += 1
+            counts = report if left[0] <= checkpoint else report["ahead"]
+            counts["matching" if left[1] == right[1] else "changed"] += 1
             left, right = next(expected, None), next(observed, None)
     return report
 
@@ -88,6 +102,8 @@ def main():
     parser.add_argument("--sink", required=True, type=Path)
     parser.add_argument("--tenant", required=True)
     parser.add_argument("--consumer", required=True)
+    parser.add_argument("--check-ahead", action="store_true",
+                        help="Also compare events through the last retained sink sequence")
     args = parser.parse_args()
     try:
         if not args.tenant or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", args.consumer):
@@ -95,13 +111,15 @@ def main():
         restored, retained = distinct_snapshots(args.restored, args.sink)
         with open_snapshot(restored, "control_tenants", "control_audit_checkpoints", "control_object_events") as src:
             with open_snapshot(retained, "accepted") as sink:
-                report = compare(src, sink, args.tenant, args.consumer)
+                report = compare(src, sink, args.tenant, args.consumer, args.check_ahead)
     except (OSError, ValueError, RuntimeError, sqlite3.Error):
         print("No comparison: unusable snapshots, scope, checkpoint or event.", file=sys.stderr)
         return 2
-    differs = any(report[k] for k in ("missingAtSink", "unexpectedAtSink", "changed"))
+    discrepancies = ("missingAtSink", "unexpectedAtSink", "changed")
+    differs = any(report[k] for k in discrepancies)
+    ahead_differs = args.check_ahead and any(report["ahead"][k] for k in discrepancies)
     print(json.dumps(dict(report, acknowledgedPrefix="different" if differs else "equal")))
-    return int(differs)
+    return int(differs or ahead_differs)
 
 
 if __name__ == "__main__":

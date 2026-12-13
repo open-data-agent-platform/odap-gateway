@@ -25,9 +25,10 @@ async function newSink(name: string) {
   await jobSqlite(sink,"run",`CREATE TABLE accepted(tenant TEXT,consumer TEXT,seq TEXT,payload TEXT,attempts INTEGER,
     PRIMARY KEY(tenant,consumer,seq))`);
 }
-async function checkPrefix(expectedExit: number, restored = source, retained = sink, tenant = "a", consumer = "archive") {
+async function checkPrefix(expectedExit: number, restored = source, retained = sink, tenant = "a", consumer = "archive", ahead = false) {
   const python = process.env.ODAP_TEST_PYTHON || (process.platform === "win32" ? "python" : "python3");
   const args = ["-B","scripts/check-restore-audit-prefix.py","--restored",restored,"--sink",retained,"--tenant",tenant,"--consumer",consumer];
+  if (ahead) args.push("--check-ahead");
   const result = await exec(python,args).then(r => ({...r,code:0}), (e: {code:number;stdout:string;stderr:string}) => e);
   expect(result.code).toBe(expectedExit);
   if (expectedExit === 2) {
@@ -121,6 +122,36 @@ describe("tenant audit stream checkpoint", () => {
     await jobSqlite(sink,"run","UPDATE accepted SET seq='9223372036854775808' WHERE json_extract(payload,'$.objectId')='two'");
     await checkPrefix(2);
   },20000);
+
+  it("checks the unacknowledged sink commit but ignores newer queued events", async () => {
+    await newSink("crash-ahead.db");
+    expect((await consume("restart")).stdout).toBe("acknowledged");
+    await expect(consume("crash")).rejects.toMatchObject({code:73});
+    await receipt(a,"queued");
+    const check = (code: number) => checkPrefix(code,source,sink,"a","archive",true);
+    await jobSqlite(sink,"run","INSERT INTO accepted VALUES('a','other','9223372036854775807','invalid',1)");
+    expect(await check(0)).toEqual({ acknowledgedPrefix:"equal",matching:1,missingAtSink:0,unexpectedAtSink:0,
+      changed:0,sinkBeyondCheckpoint:1,resumeAuthorized:false,ahead:{matching:1,missingAtSink:0,unexpectedAtSink:0,changed:0} });
+    await jobSqlite(sink,"run",`UPDATE accepted SET payload=json_set(payload,'$.actor','changed')
+      WHERE consumer='archive' AND json_extract(payload,'$.objectId')='two'`);
+    expect(await check(1)).toMatchObject({acknowledgedPrefix:"equal",ahead:{matching:0,changed:1}});
+    await jobSqlite(sink,"run","UPDATE accepted SET payload='invalid' WHERE consumer='archive' AND CAST(seq AS INTEGER)>?",
+      [(await cursor()).seq]);
+    await check(2);
+    expect(await checkPrefix(0)).not.toHaveProperty("ahead");
+  },30000);
+
+  it("distinguishes a gap from a sink-only event beyond a restored cursor", async () => {
+    await newSink("gap-ahead.db");
+    expect((await consume("restart")).stdout).toBe("acknowledged");
+    const restored = join(dir,"older.db");
+    await copyFile(source,restored);
+    await sql("INSERT INTO control_object_events(sequence,tenant_id,object_kind,object_id,actor) VALUES (9007199254740993,'a','fixture','high','owner')");
+    for (let i=0;i<2;i++) expect((await consume("restart")).stdout).toBe("acknowledged");
+    await jobSqlite(sink,"run","DELETE FROM accepted WHERE json_extract(payload,'$.objectId')='two'");
+    expect(await checkPrefix(1,restored,sink,"a","archive",true)).toMatchObject({acknowledgedPrefix:"equal",
+      matching:1,sinkBeyondCheckpoint:1,ahead:{missingAtSink:1,unexpectedAtSink:1,matching:0,changed:0}});
+  },30000);
 
   it("isolates consumers and tenants and never checkpoints a failed or mismatched acceptance", async () => {
     await expect(deliver(a,"archive",async () => { throw new Error("Sink refused"); })).rejects.toThrow("Sink refused");

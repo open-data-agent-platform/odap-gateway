@@ -63,6 +63,21 @@ why it is ahead.
 | 1 | Prefix differs. Counts distinguish missing, unexpected and changed events. Keep both copies for investigation. |
 | 2 | No comparison: e.g. absent checkpoint, unusable input, malformed key or unreadable event. No success report. |
 
+### Inspect events beyond the checkpoint
+
+Append `--check-ahead` to the same command to compare the range after the
+checkpoint through the highest retained sequence for this tenant and consumer.
+The additional `ahead` object reports `matching`, `missingAtSink`,
+`unexpectedAtSink` and `changed` separately from the acknowledged prefix.
+Newer source events are excluded because they may still be queued. If there
+are no retained keys beyond the checkpoint, all four extra counts are zero.
+
+With this option, a difference in either range returns exit 1, even if
+`acknowledgedPrefix` is `equal`. An unreadable event in the extra range now
+returns exit 2. Matching extra events can be consistent with a lost
+acknowledgment, but cannot establish its cause or rule out loss after the
+last retained key. Without this option the exit codes above are unchanged.
+
 The CLI opens both snapshots read-only and neither replays an event nor moves
 a cursor. It emits no identifiers or payloads. A match cannot establish
 independent custody, source lineage, or the absence of events lost from
