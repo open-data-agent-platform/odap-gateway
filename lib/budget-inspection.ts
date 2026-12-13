@@ -61,6 +61,8 @@ function validReport(value: unknown, tenant: string, budget: string): value is B
     report.countersConsistent === counters && report.attributionConsistent === attribution && report.consistent === (counters && attribution);
 }
 
+export { validReport as validBudgetReport };
+
 // Decimal strings stay exact even when aggregate amounts exceed safe JS integers.
 export function formatMicroUsd(value: string) {
   if (!signedDecimal.test(value)) throw new Error("Invalid micro-USD amount");

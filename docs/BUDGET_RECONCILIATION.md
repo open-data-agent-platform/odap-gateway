@@ -104,6 +104,25 @@ pending lookup. A late response cannot restore a cleared report. No report or
 scope is stored in browser persistence or URL parameters. Production OAuth and
 schema approval requirements are unchanged.
 
+## Offline comparison
+
+Capture the successful REST response body and the decoded MCP tool's
+`content[0].text` during the same quiet interval. Use compact UTF-8 JSON
+(optional final newline, up to 16 KiB each), without headers or credentials.
+
+~~~sh
+npm run evidence:build
+node dist/evidence/scripts/compare-budget.js tenant-id budget-id rest.json mcp.json --require-settled
+~~~
+
+Exit 0 means the supplied reports match and are internally consistent.
+Exit 1 flags differences or inconsistencies, even when both clients show
+the same ledger error. The optional final flag also requires at least one
+recorded component and no pending components on either side, including
+zero-value holds. Exit 2 means invalid input or scope; no partial report
+is emitted. Digests include any final newline. Equal reports do not prove
+capture time, independent clients, provider charges or complete workflow cost.
+
 ## Local MCP Read
 
 The local [read-only MCP handler](../lib/coverage-mcp.ts) lists
