@@ -18,6 +18,7 @@ CHECKS = {
     "retirements": "retirementComparison",
     "withdrawals": "withdrawalComparison",
     "cancellations": "requestComparison",
+    "corrections": "correctionComparison",
 }
 
 

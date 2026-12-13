@@ -179,7 +179,8 @@ wholly removed history. A detached verifier sees no corrections in the
 existing portable profile.
 
 For trusted, offline standalone snapshots with migration 0030 applied, compare
-the tenant's full correction history separately from the eight recovery checks:
+the tenant's full correction history alone for detailed counts. The combined
+Gateway recovery command also checks this history by default:
 
 ~~~sh
 python -B scripts/check-restore-corrections.py --restored restored.sqlite --reference later.sqlite --tenant tenant-id
@@ -513,7 +514,7 @@ Drift in just the compiled-body digest is detected despite equal claim counts.
 Keep the restored copy isolated; reconcile against independent job evidence
 through an authorized observation process, never by resubmitting the job.
 
-### Compare eight recovery records together
+### Compare nine recovery records together
 
 For two trusted, quiescent standalone Gateway snapshots (schema 0034 or
 later), run:
@@ -523,8 +524,10 @@ python -B scripts/check-restore-gateway.py --restored restored.sqlite --referenc
 ```
 
 Membership and dispatch claim comparisons cover **all tenants**. Stops,
-costs, delegations, retirements, withdrawals and cancellation requests use
-the selected tenant. Exit 0 means all eight comparisons matched and budget
+costs, delegations, retirements, withdrawals, cancellation requests and
+receipt corrections use the selected tenant. Older reports without a
+`checks.corrections` entry do not establish that annotations survived.
+Exit 0 means all nine comparisons matched and budget
 counters were consistent. Exit 1 means a difference or inconsistent counters.
 Exit 2 means incomplete verification, including a missing table, timeout,
 unusable input or changing file. Check the individual tools for details.
