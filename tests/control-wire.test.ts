@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import Ajv2020 from "ajv/dist/2020";
 import schema from "../schemas/gateway-control-0.1.schema.json";
@@ -21,6 +22,28 @@ describe("Gateway 0.1 tooling schema and runtime parity", () => {
     const expected = isSemanticRelease(value) || isApprovalContract(value) || isEvidenceReceipt(value);
     expect(validate(value), JSON.stringify(value)).toBe(expected);
   }
+  it("matches runtime trimming in Python and JavaScript across Unicode", () => {
+    // Python JSON Schema uses Python regex semantics, not ECMAScript whitespace.
+    const python = process.env.ODAP_TEST_PYTHON || (process.platform === "win32" ? "python" : "python3");
+    const rejected = execFileSync(python, ["-B", "-c", `
+import json, re, sys
+pattern = re.compile(json.load(sys.stdin.buffer)["$defs"]["text"]["pattern"])
+print(json.dumps([n for n in range(0x110000) if not pattern.search(chr(n))]))
+`], { input: JSON.stringify(schema), encoding: "utf8", timeout: 10000 });
+    const expected: number[] = [];
+    const pattern = new RegExp(schema.$defs.text.pattern, "u");
+    const jsRejected: number[] = [];
+    for (let n = 0; n <= 0x10ffff; n++) {
+      const value = String.fromCodePoint(n);
+      if (!value.trim()) expected.push(n);
+      if (!pattern.test(value)) jsRejected.push(n);
+    }
+    expect(JSON.parse(rejected)).toEqual(expected);
+    expect(jsRejected).toEqual(expected);
+    for (const item of [release, contract, receipt]) {
+      for (const id of ["\u0085", "\u001c", "\ufeff\u3000", "\ufeffx\u3000"]) check({ ...item, id });
+    }
+  }, 15000);
   it("agrees on required fields, versions, unexpected data and invalid values", () => {
     for (const item of [release, contract, receipt]) {
       expect(validate(item)).toBe(true);
