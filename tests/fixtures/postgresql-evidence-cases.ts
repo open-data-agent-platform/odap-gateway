@@ -79,6 +79,16 @@ export function postgresEvidenceCases(database: () => D1Database) {
     const result = await exportPostgresEvidence(pgAccess(snapshot, "owner"), "request");
     expect(queries).toHaveLength(1); expect(result.digest).toMatch(/^sha256:/);
   });
+  it.each(["requester_id", "statement_digest", "action_digest"])("rejects restored request drift in %s", async column => {
+    const { db, access } = await claimed();
+    expect(await observePostgresRead(access, "request", "intent", "succeeded")).toBe(true);
+    expect((await exported()).verification.state).toBe("succeeded");
+    // Simulate an inconsistent restore in the disposable fixture only.
+    await pgRun(db, "DROP TRIGGER postgresql_request_no_update");
+    const replacement = column === "requester_id" ? "google:other-reader" : "sha256:" + "b".repeat(64);
+    await pgRun(db, `UPDATE postgresql_read_requests SET ${column}=? WHERE tenant_id='tenant-a' AND id='request'`, [replacement]);
+    await expect(exported()).rejects.toThrow("PostgreSQL evidence unavailable");
+  });
   it("refuses restored requester attribution that collapses into the approving owner", async () => {
     const { db } = await claimed();
     const before = JSON.parse((await exported()).json);

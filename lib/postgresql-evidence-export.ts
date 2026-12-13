@@ -32,6 +32,9 @@ export async function exportPostgresEvidence(access: ControlAccess, requestId: s
     LEFT JOIN postgresql_terminal_failures f ON f.tenant_id=c.tenant_id AND f.request_id=c.request_id AND f.intent_id=c.intent_id
     LEFT JOIN postgresql_cancellation_requests k ON k.tenant_id=c.tenant_id AND k.request_id=c.request_id AND k.intent_id=c.intent_id
     WHERE q.tenant_id=? AND q.id=? AND m.principal_id=?
+      AND q.requester_id=c.claimed_by
+      AND q.statement_digest=c.statement_digest
+      AND q.action_digest=json_extract(a.payload,'$.actionDigest')
       AND NOT EXISTS(SELECT 1 FROM evidence_receipts actor WHERE actor.tenant_id=q.tenant_id
         AND actor.id IN ('pg-pending-'||c.intent_id,'pg-observed-'||c.intent_id,'pg-failed-'||c.intent_id,'pg-cancel-'||c.intent_id)
         AND (actor.created_by IS NOT CASE WHEN actor.id='pg-cancel-'||c.intent_id THEN k.requested_by ELSE c.claimed_by END

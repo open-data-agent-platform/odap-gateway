@@ -734,7 +734,12 @@ and action filters may still contain sensitive business metadata: treat the bund
 as tenant-confidential and do not publish it by default. It is a selected-record
 snapshot, not a complete audit export or a ledger backup.
 
-Before exporting, the single ledger snapshot checks each receipt's stored creator
+The export snapshot compares the original requester and statement digest with
+the claim, and the original action digest with the approval contract. Any
+mismatch rejects the entire export. The detached verifier checks the exported
+action and compiled statement but cannot inspect the original request row.
+
+The same snapshot checks each receipt's stored creator
 and its unique creation event against the original claim actor, or the recorded
 cancellation requester for a cancellation receipt. Coordinated receipt/event actor
 replacement is rejected. These are historical bindings, not a requirement that
