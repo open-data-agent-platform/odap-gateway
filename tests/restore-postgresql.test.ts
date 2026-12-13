@@ -83,6 +83,59 @@ describe("offline PostgreSQL accounting restore", () => {
     } finally { store.close(); }
   }, 30000);
   afterAll(async () => { if (dir) await rm(dir, { recursive: true, force: true }); });
+  async function usage(name: string, tenant = "tenant-a") {
+    const result = await exec(python, ["-B", "scripts/check-restore-postgresql.py",
+      "--metrics-snapshot", file(name), "--tenant", tenant]);
+    expect(result.stderr).toBe("");
+    expect(result.stdout).not.toMatch(/tenant-a|google:|sha256:|private-|fixture|revision-1/);
+    return JSON.parse(result.stdout);
+  }
+  it("separates recorded usage from failed, unresolved and never claimed requests", async () => {
+    expect(await usage("uncertain")).toMatchObject({ successes: 0, unresolved: 1, firstSuccessMs: null });
+    expect(await usage("failed")).toMatchObject({ failures: 1, unresolved: 0, activeWeeks: 0, firstSuccessMs: null });
+    expect(await usage("early-stop")).toMatchObject({ requests: 3, unclaimed: 1, successes: 1, failures: 1,
+      firstSuccessMs: expect.any(Number), activeWeeks: 1, successfulRequesters: 1, repeatWeeklyRequesters: 0,
+      providerVerified: false, pilotAcceptance: false });
+    expect(await usage("done", "tenant-b")).toMatchObject({ requests: 0, activeWeeks: 0, firstSuccessMs: null });
+  });
+  it("counts repeat weekly usage across UTC Mondays only with matching receipts", async () => {
+    await copyFile(file("published"), file("weeks"));
+    const store = openPostgresSqliteControl(file("weeks"));
+    try {
+      const access = pgAccess(store.db);
+      for (const key of ["one", "two"]) {
+        await approvePostgresFixture(store.db, key);
+        const { row } = await preparePostgresDispatch(access, key);
+        expect(await claimPostgresRead(access, row, "private-" + key)).toBe(true);
+        expect(await observePostgresRead(access, key, "private-" + key, "succeeded")).toBe(true);
+      }
+    } finally { store.close(); }
+    const db = new DatabaseSync(file("weeks"));
+    try {
+      await expect(usage("weeks")).rejects.toMatchObject({ code: 2, stdout: "" });
+      const snapshot = (name: string) => {
+        db.prepare("VACUUM INTO ?").run(file(name));
+        return usage(name);
+      };
+      const first = db.prepare("SELECT min(requested_at) AS at FROM postgresql_read_requests").get()?.at as string;
+      db.exec("DROP TRIGGER postgresql_observation_no_update; DROP TRIGGER receipt_immutable_update; DROP TRIGGER control_event_no_update");
+      const setTime = (key: string, at: string) => {
+        const id = "pg-observed-private-" + key;
+        db.prepare("UPDATE postgresql_read_observations SET observed_at=? WHERE request_id=?").run(at, key);
+        db.prepare("UPDATE evidence_receipts SET created_at=?,payload=json_set(payload,'$.recordedAt',?) WHERE id=?").run(at, at, id);
+        db.prepare("UPDATE control_object_events SET recorded_at=? WHERE object_kind='receipt' AND object_id=?").run(at, id);
+      };
+      const sunday = "2090-01-01T23:59:59.999Z";
+      setTime("one", sunday);
+      setTime("two", sunday);
+      expect(await snapshot("same-week")).toMatchObject({ successes: 2, activeWeeks: 1, repeatWeeklyRequesters: 0 });
+      setTime("two", "2090-01-02T00:00:00.000Z");
+      expect(await snapshot("next-week")).toMatchObject({ firstSuccessMs: Date.parse(sunday) - Date.parse(first),
+        activeWeeks: 2, successfulRequesters: 1, repeatWeeklyRequesters: 1 });
+      db.exec("UPDATE evidence_receipts SET created_by='private-wrong' WHERE id='pg-observed-private-two'");
+      await expect(snapshot("invalid-week")).rejects.toMatchObject({ code: 2, stdout: "" });
+    } finally { db.close(); }
+  });
   it("includes PostgreSQL in the Gateway summary without hiding incomplete recovery", async () => {
     async function summary(name: string, code: number, tenant = "tenant-a") {
       const result = await exec(python, ["-B", "scripts/check-restore-gateway.py", "--tenant", tenant,

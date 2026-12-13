@@ -1,7 +1,7 @@
 """Compare PostgreSQL attempt and concurrency accounting in detached SQLite backups."""
 import argparse
 import hashlib
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import re
@@ -23,7 +23,7 @@ def identifier(value):
 def timestamp(value):
     require(isinstance(value, str) and re.fullmatch(
         r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", value, re.ASCII))
-    datetime.fromisoformat(value[:-1] + "+00:00")
+    return datetime.fromisoformat(value[:-1] + "+00:00")
 
 
 TABLES = {
@@ -319,6 +319,34 @@ def inventory(path, tenant, include_controls, include_catalog, include_requests,
     return dict(budgets=budgets, claims=history, **controls), counts
 
 
+def usage_metrics(path, tenant):
+    history, counts = inventory(path, tenant, include_controls=True, include_catalog=True,
+                                include_requests=True, include_receipts=True)
+    requests = history["requests"]
+    active_weeks, requester_weeks = set(), {}
+    successes, failures = [], 0
+    for key, (_, observation, failure) in history["claims"].items():
+        if failure:
+            failures += 1
+        elif observation and observation[0] == "succeeded":
+            at = timestamp(observation[1])
+            successes.append(at)
+            week = at.isocalendar()[:2]
+            active_weeks.add(week)
+            requester_weeks.setdefault(requests[key][0], set()).add(week)
+
+    elapsed = None
+    if successes:
+        start = min(timestamp(request[5]) for request in requests.values())
+        elapsed = (min(successes) - start) // timedelta(milliseconds=1)
+    return dict(requests=len(requests), unclaimed=len(requests) - counts["attempts"],
+                successes=len(successes), failures=failures, unresolved=counts["unresolved"],
+                firstSuccessMs=elapsed, activeWeeks=len(active_weeks),
+                successfulRequesters=len(requester_weeks),
+                repeatWeeklyRequesters=sum(len(weeks) >= 2 for weeks in requester_weeks.values()),
+                providerVerified=False, pilotAcceptance=False, retryAuthorized=False, servingAuthorized=False)
+
+
 def changes(restored, reference):
     return dict(referenceOnly=len(reference.keys() - restored.keys()),
                 restoredOnly=len(restored.keys() - reference.keys()),
@@ -327,8 +355,10 @@ def changes(restored, reference):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--restored", required=True, type=Path)
-    parser.add_argument("--reference", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--restored", type=Path)
+    mode.add_argument("--metrics-snapshot", type=Path, help="measure retained successful reads and weekly reuse")
+    parser.add_argument("--reference", type=Path)
     parser.add_argument("--tenant", required=True)
     parser.add_argument("--include-controls", action="store_true",
                         help="also compare historical stops and cancellation requests (schema 0039+)")
@@ -339,10 +369,17 @@ def main():
     parser.add_argument("--include-receipts", action="store_true",
                         help="also verify execution receipts and creation events (includes controls and requests)")
     args = parser.parse_args()
+    if bool(args.restored) != bool(args.reference):
+        parser.error("--restored and --reference must be supplied together")
+    if args.metrics_snapshot and (args.include_controls or args.include_catalog or args.include_requests or args.include_receipts):
+        parser.error("--metrics-snapshot always checks all PostgreSQL history; omit comparison flags")
     if args.include_receipts:
         args.include_controls = args.include_requests = True
     try:
         identifier(args.tenant)
+        if args.metrics_snapshot:
+            print(json.dumps(usage_metrics(args.metrics_snapshot.resolve(strict=True), args.tenant)))
+            return 0
         a, b = distinct_snapshots(args.restored, args.reference)
         options = (args.tenant, args.include_controls, args.include_catalog, args.include_requests, args.include_receipts)
         left, restored = inventory(a, *options)

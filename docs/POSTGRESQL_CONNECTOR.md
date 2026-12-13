@@ -202,6 +202,28 @@ No mode authenticates backups or establishes provider
 state. Reconcile discrepancies against retained evidence;
 never retry a read or reopen service based on this comparison alone.
 
+### Measure retained PostgreSQL usage
+
+For one detached, trusted control snapshot (0039 or later), run:
+
+```sh
+python -B scripts/check-restore-postgresql.py --metrics-snapshot control.sqlite --tenant tenant-id
+```
+
+This read-only mode requires the catalog, request, approval, control and
+execution receipt checks. It reports no identifiers. Each retained request
+counts once as unclaimed, unresolved, failed or successful. An uncertain
+observation followed by a terminal failure counts only as a failure.
+
+`firstSuccessMs` runs from the tenant's earliest retained request to the
+earliest recorded successful observation, or is null without a success.
+It is neither onboarding time nor query latency. `activeWeeks` counts distinct
+UTC ISO weeks (Monday start) with successes. `repeatWeeklyRequesters` counts
+requester principals with successes in at least two distinct weeks, not
+necessarily consecutive, out of `successfulRequesters`. Delegated reads count
+toward the requester, not a separate agent. These figures do not establish
+unique people, complete retention, live provider results or pilot acceptance.
+
 ### Loopback HTTP service
 
 ```js
