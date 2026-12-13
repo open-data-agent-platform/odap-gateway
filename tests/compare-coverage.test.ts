@@ -33,6 +33,37 @@ describe("detached REST and MCP coverage counts", () => {
   const header = (a = admitted, b = admitted) => JSON.stringify([digest(a), digest(b)]);
   const row = (kind: string, id = "a") => JSON.stringify([id.repeat(64), kind]);
   const settled = body({ recordedAttempts: 2, admitted: 1, missingReleaseRefusals: 1, attributedSettlements: 1 });
+  async function windowCheck(start: string[], end: string[], rows: string[], pins = [...start, ...end]) {
+    const files = await Promise.all([...start, ...end].map(async (text, index) => {
+      const path = join(directory, index + ".json");
+      await writeFile(path, text);
+      return path;
+    }));
+    const path = join(directory, "window.jsonl");
+    await writeFile(path, [JSON.stringify(pins.map(digest)), ...rows].join("\n"));
+    return invoke(files[2], files[3], "--baseline", files[0], files[1], "--traffic", path);
+  }
+  it("counts new attempts, not settlements of existing admissions", async () => {
+    const start = [admitted, admitted + "\n"], end = [settled, settled];
+    const rows = [row("missingReleaseRefusals")];
+    const result = await windowCheck(start, end, rows);
+    expect(JSON.parse(result.stdout)).toMatchObject({ scope: "windowed-traffic", countsMatch: true,
+      traffic: { baseline: { restDigest: digest(start[0]), mcpDigest: digest(start[1]) },
+        restDelta: { admitted: 0, missingReleaseRefusals: 0 }, requiresReview: false } });
+    for (const pins of [end, [start[1], start[0], ...end]])
+      await expect(windowCheck([admitted, admitted + "\n"], end, rows, pins)).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
+  it("requires agreement at opening and rejects counter regressions even with equal totals", async () => {
+    for (const start of [[admitted, refused], [refused, refused]])
+      await expect(windowCheck(start, [admitted, admitted], [row("admitted")])).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
+  it("keeps closing client discrepancies and traffic review visible in a window", async () => {
+    const result = await windowCheck([admitted, admitted], [settled, admitted],
+      [row("missingReleaseRefusals"), row("unclassified", "b")]).catch(e => e);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({ countsMatch: false, traffic: { requiresReview: true,
+      restDelta: { missingReleaseRefusals: 0 }, mcpDelta: { missingReleaseRefusals: 1 } } });
+  });
   it("distinguishes matching counts from complete attribution", async () => {
     const gaps = ["pendingOutcome", "pendingBilling", "unattributedSettlements", "missingEvidence"];
     const data = body({ recordedAttempts: 5, admitted: 5, pendingOutcome: 1, pendingBilling: 1,

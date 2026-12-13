@@ -103,6 +103,27 @@ classes or inputs outside 1-10,000 observations and 1 MiB fail with exit 2
 and no report. Capture binding does not authenticate the source, classifications,
 tenant or time range, prove complete traffic coverage, or establish pilot acceptance.
 
+### Reconcile a shorter traffic window
+
+Capture the same tenant through both clients at two quiet boundaries. Compare
+each pair separately to get its digests. Put four digests in the first JSON
+Lines array in this order: opening REST, opening MCP, closing REST, closing MCP.
+Include only attempts first recorded between those snapshots.
+
+```sh
+node dist/evidence/scripts/compare-coverage.js end-rest.json end-mcp.json --baseline start-rest.json start-mcp.json --traffic window.jsonl
+```
+
+The opening counts must agree. A drop in either cumulative admissions or
+missing-release refusals on either client invalidates the comparison (exit 2).
+For each client, the delta is observed minus (closing minus opening). For
+example, 51 admissions after 50 means one new admission, even if ten older
+bills settled. The report includes opening counters and digests under
+`traffic.baseline`. Closing differences still require review (exit 1).
+`--require-attribution` checks the entire closing snapshot, not a cohort:
+outcome buckets can change for older attempts. Verify tenant, capture order
+and continuity separately; counts cannot rule out a reset followed by growth.
+
 ### Local stdio transport
 
 A Node host can attach the [coverage transport](../scripts/coverage-stdio.ts)
