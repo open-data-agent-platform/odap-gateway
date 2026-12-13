@@ -64,6 +64,15 @@ identifies its tenant or observation time. Equal counts cannot prove identical
 records, independent clients, policy parity or pilot acceptance. Bypass attempts
 are unknown, not zero, without separate traffic records.
 
+For a closed accounting period, append `--require-attribution` as the last
+argument (after any `--traffic` file). Matching counts alone normally exit 0
+even when both clients report missing evidence. This option also exits 1
+if either capture has no admissions or any admission lacks an attributed
+settlement. Inspect `attributionGaps.rest` and `attributionGaps.mcp` for
+`noAdmissions` or the affected bucket names. A pending bill is still pending,
+not a confirmed loss. Refusals are not admissions. Empty gap lists do not
+override traffic discrepancies or establish complete traffic or pilot acceptance.
+
 ### Reconcile independent observations
 
 Run the two-file comparison first. For the same tenant and **entire** recorded

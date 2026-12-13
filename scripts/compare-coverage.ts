@@ -22,6 +22,11 @@ async function inventory(path: string) {
 
 type Inventory = Awaited<ReturnType<typeof inventory>>;
 
+function attributionGaps({ counts }: Inventory) {
+  if (!counts.admitted) return ["noAdmissions"];
+  return buckets.map(([key]) => key).filter(key => key !== "attributedSettlements" && counts[key] > 0);
+}
+
 async function compareTraffic(path: string, rest: Inventory, mcp: Inventory) {
   const text = await readEvidenceText(path, 1024 * 1024);
   const lines = text.replace(/\r?\n$/, "").split(/\r?\n/);
@@ -56,8 +61,10 @@ async function compareTraffic(path: string, rest: Inventory, mcp: Inventory) {
 }
 
 async function main(args: string[]) {
-  const usage = "Usage: compare-coverage <rest-body.json> <mcp-text.json> [--traffic <observations.jsonl>]";
+  const usage = "Usage: compare-coverage <rest-body.json> <mcp-text.json> [--traffic <observations.jsonl>] [--require-attribution]";
   if (args.length === 1 && args[0] === "--help") { console.log(usage); return; }
+  const strict = args.at(-1) === "--require-attribution";
+  if (strict) args = args.slice(0, -1);
   if (args.length !== 2 && !(args.length === 4 && args[2] === "--traffic")) {
     console.error(usage); process.exitCode = 2; return;
   }
@@ -65,12 +72,13 @@ async function main(args: string[]) {
   const traffic = args.length === 4 ? await compareTraffic(args[3], rest, mcp) : undefined;
   const keys = ["recordedAttempts", "admitted", "missingReleaseRefusals", ...buckets.map(([key]) => key)] as const;
   const differences = keys.filter(key => rest.counts[key] !== mcp.counts[key]);
+  const gaps = strict ? { rest: attributionGaps(rest), mcp: attributionGaps(mcp) } : undefined;
   console.log(JSON.stringify({
     scope: traffic ? "recorded-counts-and-supplied-traffic" : "recorded-attempt-counts-only", countsMatch: differences.length === 0,
-    differences, rest, mcp, tenantVerified: false, captureTimeVerified: false,
+    differences, rest, mcp, attributionGaps: gaps, tenantVerified: false, captureTimeVerified: false,
     policyParityVerified: false, bypassAttempts: traffic?.counts.bypassAttempts ?? null, traffic, pilotAcceptance: false
   }));
-  if (differences.length || traffic?.requiresReview) process.exitCode = 1;
+  if (differences.length || traffic?.requiresReview || gaps?.rest.length || gaps?.mcp.length) process.exitCode = 1;
 }
 
 main(process.argv.slice(2)).catch(() => {

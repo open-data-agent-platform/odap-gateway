@@ -15,22 +15,49 @@ describe("detached REST and MCP coverage counts", () => {
   const empty = { recordedAttempts: 0, admitted: 0, missingReleaseRefusals: 0, pendingOutcome: 0,
     pendingBilling: 0, attributedSettlements: 0, unattributedSettlements: 0, missingEvidence: 0 };
   const body = (values = {}) => JSON.stringify({ ok: true, coverage: { ...empty, ...values } });
-  async function run(rest: string, mcp: string, traffic?: string) {
+  async function run(rest: string, mcp: string, traffic?: string, strict = false) {
+    const flags = strict ? ["--require-attribution"] : [];
     const a = join(directory, "rest.json"), b = join(directory, "mcp.json");
     await writeFile(a, rest);
     await writeFile(b, mcp);
     if (traffic !== undefined) {
       const path = join(directory, "traffic.jsonl");
       await writeFile(path, traffic);
-      return invoke(a, b, "--traffic", path);
+      return invoke(a, b, "--traffic", path, ...flags);
     }
-    return invoke(a, b);
+    return invoke(a, b, ...flags);
   }
   const admitted = body({ recordedAttempts: 1, admitted: 1, pendingBilling: 1 });
   const refused = body({ recordedAttempts: 1, missingReleaseRefusals: 1 });
   const digest = (s: string) => "sha256:" + createHash("sha256").update(s).digest("hex");
   const header = (a = admitted, b = admitted) => JSON.stringify([digest(a), digest(b)]);
   const row = (kind: string, id = "a") => JSON.stringify([id.repeat(64), kind]);
+  const settled = body({ recordedAttempts: 2, admitted: 1, missingReleaseRefusals: 1, attributedSettlements: 1 });
+  it("distinguishes matching counts from complete attribution", async () => {
+    const gaps = ["pendingOutcome", "pendingBilling", "unattributedSettlements", "missingEvidence"];
+    const data = body({ recordedAttempts: 5, admitted: 5, pendingOutcome: 1, pendingBilling: 1,
+      attributedSettlements: 1, unattributedSettlements: 1, missingEvidence: 1 });
+    expect(JSON.parse((await run(data, data)).stdout)).not.toHaveProperty("attributionGaps");
+    const result = await run(data, data, undefined, true).catch(e => e);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({ countsMatch: true,
+      attributionGaps: { rest: gaps, mcp: gaps }, pilotAcceptance: false });
+  });
+  it("requires admissions and reports gaps independently for each capture", async () => {
+    for (const data of [body(), refused]) {
+      const result = await run(settled, data, undefined, true).catch(e => e);
+      expect(JSON.parse(result.stdout).attributionGaps).toEqual({ rest: [], mcp: ["noAdmissions"] });
+      await expect(run(data, data, undefined, true)).rejects.toMatchObject({ code: 1 });
+    }
+  });
+  it("keeps traffic findings actionable even with every admission attributed", async () => {
+    const traffic = [header(settled, settled), row("admitted"), row("missingReleaseRefusals", "b")].join("\n");
+    const ok = await run(settled, settled, traffic, true);
+    expect(JSON.parse(ok.stdout)).toMatchObject({ attributionGaps: { rest: [], mcp: [] }, pilotAcceptance: false });
+    await expect(run(settled, settled, traffic + "\n" + row("unclassified", "c"), true))
+      .rejects.toMatchObject({ code: 1 });
+    await expect(run(settled, settled, "bad", true)).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
   it("keeps other refusals outside durable counts and pins exact captures", async () => {
     const traffic = [header(admitted, admitted + "\n"), row("admitted"), row("otherRefusals", "b"), ""].join("\r\n");
     const report = JSON.parse((await run(admitted, admitted + "\n", traffic)).stdout);
