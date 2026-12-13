@@ -164,9 +164,15 @@ Missing concurrency limits are counted separately. Unconfirmed observations
 and cancellation requests do not free a slot. Success and acknowledged failure
 release capacity without refunding the attempt.
 
-This compares limits, claims, observations and terminal failures only. It does
-not compare cancellation records, verify receipts, authenticate either backup,
-or establish provider state. Reconcile discrepancies against retained evidence;
+By default only limits, claims, observations and terminal failures are compared.
+Add `--include-controls` on two schema 0039+ backups to also compare stops and
+cancellation requests by original request, actor, timestamp and source bindings.
+This can reveal lost controls even when attempt counts and capacity agree.
+Stops may exist before or after a claim; cancellation requests require the
+matching claim and cannot postdate a recorded terminal result. A missing
+control table rejects this mode rather than silently reducing its scope.
+Neither mode verifies receipts, authenticates backups or establishes provider
+state. Reconcile discrepancies against retained evidence;
 never retry a read or reopen service based on this comparison alone.
 
 ### Loopback HTTP service

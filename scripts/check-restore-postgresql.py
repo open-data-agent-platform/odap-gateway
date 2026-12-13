@@ -34,8 +34,55 @@ TABLES = {
 }
 
 
-def inventory(path, tenant):
-    with open_snapshot(path, "control_tenants", *TABLES) as db:
+CONTROL_TABLES = ("postgresql_read_requests", "postgresql_source_versions",
+                  "postgresql_read_stops", "postgresql_cancellation_requests")
+
+
+def control_history(db, tenant, claims, observations, failures):
+    # A stop can be recorded even after a claim. Only cancellation binds an intent.
+    query = """
+      WITH controls(kind,request_id,intent_id,actor,at) AS (
+        SELECT 'stops',request_id,NULL,stopped_by,stopped_at FROM main.postgresql_read_stops
+          WHERE tenant_id=? COLLATE BINARY
+        UNION ALL
+        SELECT 'cancellations',request_id,intent_id,requested_by,requested_at
+          FROM main.postgresql_cancellation_requests WHERE tenant_id=? COLLATE BINARY
+      )
+      SELECT x.*,q.requester_id,q.release_id,q.source_id,q.action_digest,q.statement_digest,
+             q.requested_at,s.owner_id
+      FROM controls x LEFT JOIN main.postgresql_read_requests q
+        ON q.tenant_id=? COLLATE BINARY AND q.id=x.request_id COLLATE BINARY
+      LEFT JOIN main.postgresql_source_versions s
+        ON s.tenant_id=? COLLATE BINARY AND s.id=q.source_id COLLATE BINARY
+      LIMIT 20001
+    """
+    result = {"stops": {}, "cancellations": {}}
+    for row in db.execute(query, (tenant,) * 4):
+        kind, request, intent, actor, at, reader, release, source, action, statement, requested, owner = row
+        group = result[kind]
+        require(len(group) < 10000 and request not in group)
+        for value in (request, reader, release, source, owner):
+            identifier(value)
+        for digest in (action, statement):
+            require(isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest))
+        timestamp(at)
+        timestamp(requested)
+        require(actor in (reader, owner) and at >= requested)
+        if kind == "cancellations":
+            require(request in claims)
+            claimed, _, principal, bound, claimed_at = claims[request]
+            require((intent, reader, statement) == (claimed, principal, bound) and requested <= claimed_at <= at)
+            if request in failures:
+                require(at <= failures[request][1])
+            if request in observations and observations[request][0] == "succeeded":
+                require(at <= observations[request][1])
+        group[request] = row[2:]
+    return result
+
+
+def inventory(path, tenant, include_controls):
+    required = CONTROL_TABLES if include_controls else ()
+    with open_snapshot(path, "control_tenants", *TABLES, *required) as db:
         require(db.execute("SELECT id FROM main.control_tenants WHERE id=? COLLATE BINARY",
                            (tenant,)).fetchmany(2) == [(tenant,)])
 
@@ -78,13 +125,15 @@ def inventory(path, tenant):
             outcome, prior = observations.get(request, (None, claims[request][4]))
             require(outcome != "succeeded" and at >= prior)
             failures[request] = (state, at)
+        controls = control_history(db, tenant, claims, observations, failures) if include_controls else {}
 
     # Uncertainty and cancellation intent do not return an in-flight slot.
     history = {key: (row, observations.get(key), failures.get(key)) for key, row in claims.items()}
     unresolved = sum(key not in failures and observations.get(key, (None,))[0] != "succeeded" for key in claims)
     counts = dict(budgets=len(budgets), missingLimits=sum(limit is None for _, limit in budgets.values()),
                   attempts=len(history), unresolved=unresolved)
-    return budgets, history, counts
+    counts.update({name: len(rows) for name, rows in controls.items()})
+    return dict(budgets=budgets, claims=history, **controls), counts
 
 
 def changes(restored, reference):
@@ -98,18 +147,21 @@ def main():
     parser.add_argument("--restored", required=True, type=Path)
     parser.add_argument("--reference", required=True, type=Path)
     parser.add_argument("--tenant", required=True)
+    parser.add_argument("--include-controls", action="store_true",
+                        help="also compare historical stops and cancellation requests (schema 0039+)")
     args = parser.parse_args()
     try:
         identifier(args.tenant)
         a, b = distinct_snapshots(args.restored, args.reference)
-        budgets, claims, restored = inventory(a, args.tenant)
-        limits, history, reference = inventory(b, args.tenant)
+        left, restored = inventory(a, args.tenant, args.include_controls)
+        right, reference = inventory(b, args.tenant, args.include_controls)
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
         print("No comparison: unusable PostgreSQL accounting snapshots or tenant.", file=sys.stderr)
         return 2
-    differences = dict(budgets=changes(budgets, limits), claims=changes(claims, history))
+    differences = {key: changes(rows, right[key]) for key, rows in left.items()}
     different = any(any(group.values()) for group in differences.values())
-    print(json.dumps(dict(scope="postgresql-attempt-accounting-only", restored=restored, reference=reference,
+    scope = "postgresql-attempt-accounting-and-controls" if args.include_controls else "postgresql-attempt-accounting-only"
+    print(json.dumps(dict(scope=scope, restored=restored, reference=reference,
                           differences=differences, comparison="different" if different else "equal",
                           providerVerified=False, retryAuthorized=False, servingAuthorized=False)))
     return int(different)
