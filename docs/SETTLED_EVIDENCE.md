@@ -178,6 +178,19 @@ the correction service. This is not independent custody or detection of a
 wholly removed history. A detached verifier sees no corrections in the
 existing portable profile.
 
+For trusted, offline standalone snapshots with migration 0030 applied, compare
+the tenant's full correction history separately from the eight recovery checks:
+
+~~~sh
+python -B scripts/check-restore-corrections.py --restored restored.sqlite --reference later.sqlite --tenant tenant-id
+~~~
+
+Exit 0 means matching revisions and annotated receipt payloads. Exit 1 reports
+missing or changed revisions by count. Exit 2 means comparison was unavailable,
+including revision gaps, unmatched creation events or over 10,000 revisions
+per tenant per snapshot. This cannot detect history removed from both copies
+along with its events, verify unannotated receipts or authorize serving.
+
 ### Delegated settlements
 
 Nondelegated exports keep their original profile and bytes. A delegated
