@@ -38,10 +38,30 @@ def unique(pairs):
     return fields
 
 
-def review_metrics(db, tenant, history):
+def backlog(history, withdrawn, as_of, hours):
+    end = timestamp(as_of)
+    for stage in ("revisions", "validations", "approvals"):
+        require(all(timestamp(row[-1]) <= end for row in history[stage].values()))
+    require(all(at <= end for at in withdrawn.values()))
+
+    def stage_age(rows, completed):
+        ages = [(end - timestamp(row[-1])) // timedelta(milliseconds=1)
+                for key, row in rows.items() if key not in completed]
+        return dict(count=len(ages), stale=sum(age >= hours * 3600000 for age in ages),
+                    oldestMs=max(ages, default=None))
+
+    approved = {row[0] for row in history["approvals"].values()}
+    closed = history["promotions"].keys() | withdrawn.keys()
+    return dict(asOf=as_of, staleAfterHours=hours,
+                awaitingValidation=stage_age(history["revisions"], history["validations"]),
+                awaitingApproval=stage_age(history["validations"], approved),
+                awaitingPromotion=stage_age(history["approvals"], closed))
+
+
+def review_metrics(db, tenant, history, as_of, hours):
     revisions, approvals = history["revisions"], history["approvals"]
     validated, promoted = len(history["validations"]), len(history["promotions"])
-    withdrawn = set()
+    withdrawn = {}
     for key, rev, actor, at, reason in db.execute("""
             SELECT approval_id,revision_id,withdrawn_by,withdrawn_at,reason
             FROM semantic_approval_withdrawals WHERE tenant_id=? COLLATE BINARY
@@ -49,8 +69,8 @@ def review_metrics(db, tenant, history):
         require(key in approvals and key not in withdrawn and key not in history["promotions"])
         require(approvals[key][:2] == [rev, actor] and isinstance(at, str))
         require(isinstance(reason, str) and reason.strip() and len(reason) <= 1024 and "\0" not in reason)
-        require(timestamp(approvals[key][-1]) <= timestamp(at))
-        withdrawn.add(key)
+        withdrawn[key] = timestamp(at)
+        require(timestamp(approvals[key][-1]) <= withdrawn[key])
 
     # Historical approvals remain observations even after withdrawal.
     durations = sorted((timestamp(at) - timestamp(revisions[rev][-1])) // timedelta(milliseconds=1)
@@ -60,14 +80,17 @@ def review_metrics(db, tenant, history):
     if total:
         latency = dict(samples=total, p50=durations[(total - 1) // 2],
                        p95=durations[(95 * total - 1) // 100])
-    return dict(proposals=len(revisions), awaitingValidation=len(revisions) - validated,
-                awaitingApproval=validated - total, approvals=total, promotions=promoted,
-                awaitingPromotion=total - promoted - len(withdrawn), withdrawals=len(withdrawn),
-                withdrawalShare=dict(numerator=len(withdrawn), denominator=total) if total else None,
-                approvalLatencyMs=latency, pilotAcceptance=False, publicationAuthorized=False)
+    report = dict(proposals=len(revisions), awaitingValidation=len(revisions) - validated,
+                  awaitingApproval=validated - total, approvals=total, promotions=promoted,
+                  awaitingPromotion=total - promoted - len(withdrawn), withdrawals=len(withdrawn),
+                  withdrawalShare=dict(numerator=len(withdrawn), denominator=total) if total else None,
+                  approvalLatencyMs=latency, pilotAcceptance=False, publicationAuthorized=False)
+    if as_of is not None:
+        report["backlog"] = backlog(history, withdrawn, as_of, hours)
+    return report
 
 
-def inventory(path, tenant, *, metrics=False):
+def inventory(path, tenant, *, metrics=False, as_of=None, hours=None):
     with open_snapshot(path, "control_tenants", "semantic_releases", "semantic_approval_withdrawals",
                        *(table for table, _ in TABLES.values())) as db:
         require(db.execute("SELECT id FROM control_tenants WHERE id=? COLLATE BINARY",
@@ -116,7 +139,7 @@ def inventory(path, tenant, *, metrics=False):
             require(json.loads(records[0][0], object_pairs_hook=unique) == dict(
                 tenantId=tenant, id=release, schemaVersion="0.1", state="released",
                 owner=actor, definitionDigest=digest, sourceRevision=source))
-        return review_metrics(db, tenant, result) if metrics else result
+        return review_metrics(db, tenant, result, as_of, hours) if metrics else result
 
 
 def main():
@@ -126,13 +149,19 @@ def main():
     mode.add_argument("--metrics-snapshot", type=Path, help="summarize approval latency and withdrawals")
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--tenant", required=True)
+    parser.add_argument("--as-of", help="snapshot time in UTC with milliseconds")
+    parser.add_argument("--stale-after-hours", type=int, help="inclusive stage age threshold in whole hours")
     args = parser.parse_args()
+    if args.as_of is not None or args.stale_after_hours is not None:
+        if not args.metrics_snapshot or not args.as_of or (args.stale_after_hours or 0) < 1:
+            parser.error("backlog requires --metrics-snapshot, --as-of and positive --stale-after-hours")
     if bool(args.restored) != bool(args.reference):
         parser.error("--restored and --reference must be supplied together")
     try:
         require(args.tenant.strip())
         if args.metrics_snapshot:
-            print(json.dumps(inventory(args.metrics_snapshot.resolve(strict=True), args.tenant, metrics=True)))
+            print(json.dumps(inventory(args.metrics_snapshot.resolve(strict=True), args.tenant, metrics=True,
+                                       as_of=args.as_of, hours=args.stale_after_hours)))
             return 0
         old, new = (inventory(p, args.tenant) for p in distinct_snapshots(args.restored, args.reference))
     except (OSError, ValueError, RuntimeError, sqlite3.Error):

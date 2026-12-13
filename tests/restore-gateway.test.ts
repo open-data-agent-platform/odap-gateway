@@ -200,6 +200,47 @@ it("detects a lost unpublished review and separates subsequent catalog drift fro
   } finally { await rm(dir, { recursive: true, force: true }); }
 }, 60000);
 
+it("ages review backlog from stage entry at the declared snapshot time", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "gateway-age-"));
+  try {
+    const path = join(dir, "review.sqlite");
+    await jobSqlite(path, "setup-v34");
+    const owner = { db: jobDatabase(() => path), tenantId: "t", principalId: "owner" };
+    for (const revisionId of ["new", "checked", "approved"]) {
+      const { definitionDigest } = await proposeSemanticRevision(owner, { revisionId, ownerId: "owner",
+        provenanceRef: "fixture:catalog", definitionJson: JSON.stringify(metric) });
+      if (revisionId === "new") continue;
+      await recordSemanticValidation(owner, revisionId, definitionDigest, "fixture:review");
+      if (revisionId === "approved") await approveSemanticRevision(owner, { revisionId, approvalId: revisionId,
+        reviewedDigest: definitionDigest, evidenceRef: "fixture:review" });
+    }
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(`DROP TRIGGER candidate_revision_no_update;
+        DROP TRIGGER candidate_validation_no_update;
+        DROP TRIGGER candidate_approval_no_update;
+        UPDATE semantic_candidate_revisions SET proposed_at='2025-01-01T00:00:00.000Z';
+        UPDATE semantic_candidate_validations SET validated_at='2025-01-01T01:00:00.000Z';
+        UPDATE semantic_candidate_approvals SET approved_at='2025-01-01T01:00:00.001Z';`);
+    } finally { db.close(); }
+    const args = ["-B", "scripts/check-restore-reviews.py", "--metrics-snapshot", path, "--tenant", "t"];
+    const at = ["--as-of", "2025-01-01T02:00:00.000Z"];
+    const threshold = ["--stale-after-hours", "1"];
+    const result = await exec(python, [...args, ...at, ...threshold]);
+    expect(JSON.parse(result.stdout).backlog).toEqual({
+      asOf: at[1], staleAfterHours: 1,
+      awaitingValidation: { count: 1, stale: 1, oldestMs: 7200000 },
+      awaitingApproval: { count: 1, stale: 1, oldestMs: 3600000 },
+      awaitingPromotion: { count: 1, stale: 0, oldestMs: 3599999 }
+    });
+    for (const flags of [at, threshold, [...at, "--stale-after-hours", "0"],
+      ["--as-of", "2025-01-01T01:00:00.000Z", ...threshold]]) {
+      await expect(exec(python, [...args, ...flags])).rejects.toMatchObject({ code: 2, stdout: "" });
+    }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}, 60000);
+
 it("measures review latency and withdrawal share without counting open reviews as approvals", async () => {
   const dir = await mkdtemp(join(tmpdir(), "gateway-metrics-"));
   try {
@@ -242,6 +283,10 @@ it("measures review latency and withdrawal share without counting open reviews a
     expect(await report()).toMatchObject({ proposals: 3, awaitingValidation: 1, awaitingApproval: 0,
       approvals: 2, promotions: 1, awaitingPromotion: 0, withdrawalShare: { numerator: 1, denominator: 2 },
       approvalLatencyMs: { samples: 2, p50: 1, p95: 86400002 }, pilotAcceptance: false });
+    const aged = await exec(python, [...args, "--as-of", "2099-01-01T00:00:00.000Z", "--stale-after-hours", "24"]);
+    expect(JSON.parse(aged.stdout).backlog.awaitingPromotion).toEqual({ count: 0, stale: 0, oldestMs: null });
+    await expect(exec(python, [...args, "--as-of", "2001-01-03T00:00:00.000Z", "--stale-after-hours", "24"]))
+      .rejects.toMatchObject({ code: 2, stdout: "" });
     await jobSqlite(path, "run", "DROP TRIGGER withdrawal_no_update");
     await jobSqlite(path, "run", "UPDATE semantic_approval_withdrawals SET withdrawn_at='2000-01-01T00:00:00.000Z'");
     await expect(exec(python, args)).rejects.toMatchObject({ code: 2, stdout: "" });

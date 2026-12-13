@@ -601,6 +601,22 @@ or current eligibility. No IDs or reasons are printed. Invalid review links
 or withdrawal chronology yield exit 2 without a partial report. Results
 do not verify retention completeness or pilot acceptance.
 
+To measure open review queues, provide the actual capture time of the
+detached snapshot and a positive threshold in whole hours:
+
+```sh
+python -B scripts/check-restore-reviews.py --metrics-snapshot ledger.sqlite --tenant tenant-id --as-of 2026-12-01T12:00:00.000Z --stale-after-hours 48
+```
+
+`backlog` reports each queue's count, number waiting at least the threshold,
+and longest wait in milliseconds (null for an empty queue). Waiting starts
+at proposal for validation, validation for approval and approval for promotion.
+Withdrawn and promoted approvals leave the queue. Stale does not mean abandoned.
+Use UTC with exactly three fractional digits. Proposal, validation, approval
+or withdrawal times after capture invalidate the report. This does not replay
+history: promotions have no timestamp in this inventory, and the tool cannot
+independently verify capture time. Omit both flags for the original report.
+
 Run `scripts/check-restore-objects.py` with the same arguments for counts
 by object kind in the selected tenant, including unused releases and contracts.
 It compares stored payload bytes, parent links and creation events (including
