@@ -45,6 +45,20 @@ describe("detached file verifier", () => {
       issuerAuthenticated: false, archiveCompletenessVerified: false });
     for (const files of [[paths[0]], [...paths, bundle], [paths[0], paths[0]], [...paths].reverse()])
       await expect(check(...files)).rejects.toMatchObject({ code: 1, stdout: "" });
+    const retained = join(dir, "inventory.sha256");
+    const inventoryDigest = await sha256Text(await readFile(list, "utf8"));
+    await writeFile(retained, inventoryDigest + "\n");
+    const restore = (...files: string[]) => invoke("--pinned-inventory", retained, list, "t", ...files);
+    expect(JSON.parse((await restore(...paths)).stdout)).toEqual({ ...JSON.parse(result.stdout), inventoryDigest });
+    await expect(restore(...[...paths].reverse())).rejects.toMatchObject({ code: 1, stdout: "" });
+    for (const [text, files] of [[lines.join("\n") + "\n", paths], [lines[0] + "\r\n", [paths[0]]]] as const) {
+      await writeFile(list, text);
+      expect(JSON.parse((await check(...files)).stdout).verified).toBe(files.length);
+      await expect(restore(...files)).rejects.toMatchObject({ code: 1, stdout: "", stderr: "Inventory checksum mismatch\n" });
+    }
+    await writeFile(retained, "invalid");
+    await expect(restore(paths[0])).rejects.toMatchObject({ code: 1, stdout: "", stderr: "Invalid pin\n" });
+    await expect(restore()).rejects.toMatchObject({ code: 2, stdout: "" });
     await writeFile(list, [lines[0], lines[0]].join("\n"));
     await expect(check(paths[0], paths[0])).rejects.toMatchObject({ code: 1, stdout: "" });
   });

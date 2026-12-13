@@ -299,8 +299,22 @@ Missing, extra, reordered or repeated inputs, mismatched scopes and invalid
 bundles fail the entire check without a partial report. Success reports outcome
 counts and the exact sum of recorded micro-USD as a decimal string, even above
 the JavaScript safe integer limit. This checks only the listed settlements.
-It cannot detect an omission from the retained inventory itself, authenticate
-the issuer, establish retention duration or reconcile a provider invoice.
+The ordinary check cannot detect a matching omission from both the list and archive.
+
+To detect changes since backup, keep a SHA-256 digest of the original inventory
+separately from the restore set. Use `sha256:` followed by 64 lowercase hex
+digits and an optional final newline. Do not derive the expected digest from
+the restored files. After restoring, run:
+
+```sh
+npm run --silent evidence:verify -- --pinned-inventory inventory.sha256 pins.jsonl TENANT first.json second.json
+```
+
+This checks the exact UTF-8 inventory bytes (including line endings) before
+checking the bundles. A mismatch exits 1 without a report. Success adds
+`inventoryDigest` to the counts. Neither mode proves the original list was
+complete, authenticates the issuer, establishes retention duration or
+reconciles a provider invoice.
 
 ## Cancellation with a nonzero bill
 
