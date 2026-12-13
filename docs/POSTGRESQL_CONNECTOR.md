@@ -180,6 +180,15 @@ byte for byte. The report gives counts under `versions`, `heads` and
 Missing tables, unknown budgets or heads pointing outside their target's
 versions prevent comparison. No connection reference is resolved or printed.
 
+Use `--include-requests` to compare requests before dispatch, requester
+delegations (including revocation) and owner approvals. This mode checks
+stored action digests, source and release references, issued contract terms
+and claim bindings. A claim without its approval prevents comparison, even
+if both copies have the same gap. A pending request needs no approval.
+Only counts are printed. The check does not recompile SQL, validate current
+permissions or compare verification keys. Combine with `--include-catalog`
+and `--include-controls` to cover source activation, stops and cancellation.
+
 No mode verifies receipts, authenticates backups or establishes provider
 state. Reconcile discrepancies against retained evidence;
 never retry a read or reopen service based on this comparison alone.

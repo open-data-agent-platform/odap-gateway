@@ -5,10 +5,13 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { openPostgresSqliteControl } from "../integrations/postgresql/sqlite-control";
-import { cancelPostgresRead, claimPostgresRead, observePostgresRead, preparePostgresDispatch, stopPostgresRead } from "../lib/postgresql-control";
+import { approvePostgresRead, cancelPostgresRead, claimPostgresRead, observePostgresRead, preparePostgresDispatch,
+  requestPostgresRead, stopPostgresRead } from "../lib/postgresql-control";
 import { recordPostgresFailure } from "../lib/postgresql-terminal";
+import { approvePostgresAgentFixture, pgAgentOrigin } from "./fixtures/postgresql-agent";
+import { revokePostgresDelegation } from "../lib/postgresql-agent";
 import { initializePostgresLocalFixture } from "./fixtures/postgresql-local-store";
-import { approvePostgresFixture, pgAccess, publishPostgresFixture, seedPostgresControl } from "./fixtures/postgresql-control";
+import { approvePostgresFixture, pgAccess, pgAction, publishPostgresFixture, seedPostgresControl } from "./fixtures/postgresql-control";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
 const exec = promisify(execFile);
@@ -16,10 +19,11 @@ const python = process.env.ODAP_TEST_PYTHON || (process.platform === "win32" ? "
 let dir: string;
 const file = (name: string) => join(dir, name + ".sqlite");
 
-async function compare(restored: string, reference: string, code: number, tenant = "tenant-a", controls = false, catalog = false) {
+async function compare(restored: string, reference: string, code: number, tenant = "tenant-a",
+  controls = false, catalog = false, requests = false) {
   const result = await exec(python, ["-B", "scripts/check-restore-postgresql.py", "--tenant", tenant,
     "--restored", file(restored), "--reference", file(reference), ...(controls ? ["--include-controls"] : []),
-    ...(catalog ? ["--include-catalog"] : [])]).then(r => ({ ...r, code: 0 }),
+    ...(catalog ? ["--include-catalog"] : []), ...(requests ? ["--include-requests"] : [])]).then(r => ({ ...r, code: 0 }),
     (e: { code: number; stdout: string; stderr: string }) => e);
   expect(result.code, result.stderr).toBe(code);
   if (code === 2) {
@@ -50,7 +54,11 @@ describe("offline PostgreSQL accounting restore", () => {
       await seedPostgresControl(store.db);
       await publishPostgresFixture(store.db);
       const access = pgAccess(store.db);
-      await approvePostgresFixture(store.db);
+      snapshot("published", 0);
+      await requestPostgresRead(access, { requestId: "request", releaseId: "release", action: pgAction });
+      snapshot("pending", 0);
+      await approvePostgresRead(pgAccess(store.db, "owner"), { requestId: "request", releaseId: "release",
+        sourceId: "revision-1", requesterId: "google:reader", reviewedAction: pgAction });
       snapshot("before", 0);
       const { row } = await preparePostgresDispatch(access, "request");
       expect(await claimPostgresRead(access, row, "private-intent")).toBe(true);
@@ -102,6 +110,42 @@ describe("offline PostgreSQL accounting restore", () => {
       try { broken.exec("PRAGMA foreign_keys=OFF"); broken.exec(sql); } finally { broken.close(); }
       await compare("before", name, 2, "tenant-a", false, true);
     }
+  });
+  it("separates lost requests from lost approvals before the first claim", async () => {
+    await compare("published", "before", 0, "tenant-a", true, true);
+    expect(await compare("published", "pending", 1, "tenant-a", false, false, true)).toMatchObject({
+      differences: { requests: { referenceOnly: 1 }, approvals: { referenceOnly: 0 } } });
+    expect(await compare("pending", "before", 1, "tenant-a", true, true, true)).toMatchObject({
+      restored: { attempts: 0, requests: 1, approvals: 0 }, reference: { attempts: 0, requests: 1, approvals: 1 },
+      differences: { approvals: { referenceOnly: 1 }, requests: { changed: 0 } } });
+    await compare("published", "before", 0, "tenant-b", false, false, true);
+    await compare("before", "done", 1, "tenant-a", true, true, true);
+  });
+  it("reports revocation after approval without rewriting the delegated contract", async () => {
+    await copyFile(file("published"), file("agent"));
+    const store = openPostgresSqliteControl(file("agent"));
+    try {
+      const { delegationId } = await approvePostgresAgentFixture(store.db);
+      const db = new DatabaseSync(file("agent"));
+      try {
+        db.prepare("VACUUM INTO ?").run(file("consent"));
+        await revokePostgresDelegation(pgAccess(store.db), pgAgentOrigin, delegationId);
+        db.prepare("VACUUM INTO ?").run(file("revoked"));
+      } finally { db.close(); }
+    } finally { store.close(); }
+    expect(await compare("consent", "revoked", 1, "tenant-a", false, false, true)).toMatchObject({
+      differences: { delegations: { changed: 1 }, approvals: { changed: 0 }, requests: { changed: 0 } } });
+  });
+  it("rejects missing approval history even in matching copies with claims", async () => {
+    await copyFile(file("claimed"), file("lost"));
+    const db = new DatabaseSync(file("lost"));
+    try {
+      db.exec("PRAGMA foreign_keys=OFF");
+      db.exec("DROP TRIGGER postgresql_approval_no_delete");
+      db.exec("DELETE FROM postgresql_read_approvals");
+    } finally { db.close(); }
+    await copyFile(file("lost"), file("lost-copy"));
+    await compare("lost", "lost-copy", 2, "tenant-a", false, false, true);
   });
   it("detects cancellation loss without reporting a refund or a completed read", async () => {
     expect(await compare("claimed", "cancelled-request", 0)).toMatchObject({

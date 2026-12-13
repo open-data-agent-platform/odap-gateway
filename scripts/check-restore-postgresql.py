@@ -114,8 +114,100 @@ def catalog_history(db, tenant, budgets):
     return dict(versions=versions, heads=heads)
 
 
-def inventory(path, tenant, include_controls, include_catalog):
+REQUEST_TABLES = ("postgresql_read_requests", "postgresql_read_approvals", "postgresql_agent_delegations",
+                  "postgresql_source_versions", "semantic_releases", "approval_contracts")
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs))
+    return fields
+
+
+def request_history(db, tenant, budgets, claims):
+    # Use immutable source versions, not the current-source or claimable views.
+    requests, delegations, approvals = {}, {}, {}
+    for row in db.execute("""
+        SELECT q.id,q.requester_id,q.release_id,q.source_id,q.action_digest,q.statement_digest,q.requested_at,
+               v.target,v.owner_id,v.budget_id,q.action_json,r.payload
+        FROM postgresql_read_requests q
+        LEFT JOIN postgresql_source_versions v ON v.tenant_id=q.tenant_id AND v.id=q.source_id
+        LEFT JOIN semantic_releases r ON r.tenant_id=q.tenant_id AND r.id=q.release_id
+        WHERE q.tenant_id=? COLLATE BINARY LIMIT 10001
+    """, (tenant,)):
+        key, reader, release, source, action, statement, at, target, owner, budget, raw, payload = row
+        for value in (key, reader, release, source, target, owner):
+            identifier(value)
+        require(len(requests) < 10000 and key not in requests and budget in budgets)
+        timestamp(at)
+        require(isinstance(raw, str) and isinstance(payload, str))
+        require(action == "sha256:" + hashlib.sha256(raw.encode()).hexdigest())
+        require(isinstance(statement, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", statement))
+        operation = json.loads(raw, object_pairs_hook=unique_fields)
+        publication = json.loads(payload, object_pairs_hook=unique_fields)
+        require(isinstance(operation, dict) and operation.get("target") == target)
+        require(isinstance(publication, dict) and publication.get("sourceRevision") == source
+                and publication.get("owner") == owner and publication.get("id") == release
+                and publication.get("tenantId") == tenant)
+        requests[key] = row[1:10]
+
+    seen = set()
+    for row in db.execute("""
+        SELECT request_id,id,requester_id,agent_id,key_id,audience,expires_at,revoked_at
+        FROM postgresql_agent_delegations WHERE tenant_id=? COLLATE BINARY LIMIT 10001
+    """, (tenant,)):
+        key, delegation, reader, agent, key_id, audience, expiry, revoked = row
+        for value in (delegation, agent, key_id, audience):
+            identifier(value)
+        require(key in requests and key not in delegations and delegation not in seen)
+        timestamp(expiry)
+        require(reader == requests[key][0] and requests[key][5] < expiry)
+        if revoked is not None:
+            timestamp(revoked)
+            require(requests[key][5] <= revoked)
+        seen.add(delegation)
+        delegations[key] = row[1:]
+
+    contracts = set()
+    for row in db.execute("""
+        SELECT a.request_id,a.contract_id,a.approved_by,a.expires_at,a.delegation_id,
+               c.release_id,c.created_by,c.payload,c.created_at
+        FROM postgresql_read_approvals a LEFT JOIN approval_contracts c
+          ON c.tenant_id=a.tenant_id AND c.id=a.contract_id
+        WHERE a.tenant_id=? COLLATE BINARY LIMIT 10001
+    """, (tenant,)):
+        key, contract, actor, expiry, delegation, linked, creator, payload, issued = row
+        identifier(contract)
+        require(key in requests and key not in approvals and contract not in contracts)
+        reader, release, source, action, statement, at, target, owner, budget = requests[key]
+        require(actor == creator == owner and actor != reader and linked == release and isinstance(payload, str))
+        timestamp(expiry)
+        timestamp(issued)
+        consent = delegations.get(key)
+        require(delegation == (consent[0] if consent else None))
+        effective = min(expiry, consent[5]) if consent else expiry
+        require(at <= issued < effective)
+        require(json.loads(payload, object_pairs_hook=unique_fields) == dict(
+            schemaVersion="0.1", id=contract, tenantId=tenant, semanticReleaseId=release,
+            principalId=reader, agentId=consent[2] if consent else "postgresql-session", actionDigest=action,
+            policyRevision=source, sourceRevision=source, target=target, actionType="data.read",
+            authority=dict(mode="human", reference=key), reservationId=contract, expiresAt=effective, state="authorized"))
+        latest = issued
+        if key in claims:
+            _, charged, principal, bound, latest = claims[key]
+            require((charged, principal, bound) == (budget, reader, statement) and issued <= latest < effective)
+        if consent and consent[6] is not None:
+            require(latest <= consent[6])
+        contracts.add(contract)
+        approvals[key] = (contract, actor, expiry, delegation, issued)
+    require(claims.keys() <= approvals.keys())
+    return dict(requests=requests, approvals=approvals, delegations=delegations)
+
+
+def inventory(path, tenant, include_controls, include_catalog, include_requests):
     required = CONTROL_TABLES if include_controls else ()
+    if include_requests:
+        required += REQUEST_TABLES
     if include_catalog:
         required += CATALOG_TABLES
     with open_snapshot(path, "control_tenants", *TABLES, *required) as db:
@@ -162,6 +254,8 @@ def inventory(path, tenant, include_controls, include_catalog):
             require(outcome != "succeeded" and at >= prior)
             failures[request] = (state, at)
         controls = control_history(db, tenant, claims, observations, failures) if include_controls else {}
+        if include_requests:
+            controls.update(request_history(db, tenant, budgets, claims))
         if include_catalog:
             controls.update(catalog_history(db, tenant, budgets))
 
@@ -191,12 +285,15 @@ def main():
                         help="also compare historical stops and cancellation requests (schema 0039+)")
     parser.add_argument("--include-catalog", action="store_true",
                         help="also compare retained PostgreSQL source versions and head activation")
+    parser.add_argument("--include-requests", action="store_true",
+                        help="also compare requests, delegations and issued approval bindings")
     args = parser.parse_args()
     try:
         identifier(args.tenant)
         a, b = distinct_snapshots(args.restored, args.reference)
-        left, restored = inventory(a, args.tenant, args.include_controls, args.include_catalog)
-        right, reference = inventory(b, args.tenant, args.include_controls, args.include_catalog)
+        options = (args.tenant, args.include_controls, args.include_catalog, args.include_requests)
+        left, restored = inventory(a, *options)
+        right, reference = inventory(b, *options)
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
         print("No comparison: unusable PostgreSQL accounting snapshots or tenant.", file=sys.stderr)
         return 2
@@ -207,7 +304,9 @@ def main():
         scope += "-and-controls"
     if args.include_catalog:
         scope += "-and-catalog"
-    if not args.include_controls and not args.include_catalog:
+    if args.include_requests:
+        scope += "-and-requests"
+    if not (args.include_controls or args.include_catalog or args.include_requests):
         scope += "-only"
     print(json.dumps(dict(scope=scope, restored=restored, reference=reference,
                           differences=differences, comparison="different" if different else "equal",
