@@ -543,13 +543,23 @@ receipt corrections and missing-release denials use the selected tenant. Older r
 `checks.corrections` entry do not establish that annotations survived.
 Reports without `checks.denials` do not cover pre-approval refusals.
 Reports without `checks.objects` do not compare the full release, contract
-and receipt inventory. Exit 0 means all eleven comparisons matched and budget
+and receipt inventory. Reports without `checks.reviews` do not cover unpublished
+reviews or BigQuery catalog heads. Exit 0 means all twelve comparisons matched and budget
 counters were consistent. Exit 1 means a difference or inconsistent counters.
 Exit 2 means incomplete verification, including a missing table, timeout,
 unusable input or changing file. Check the individual tools for details.
 The summary omits identifiers and does not check the separate audit sink,
 PostgreSQL records, provider state or the freshness of the reference.
 Matching snapshots do not authorize serving, retries, execution or settlement.
+
+Run `scripts/check-restore-reviews.py` with the same arguments to separate
+tenant revision, validation, approval, promotion and BigQuery source head
+differences. Each group is limited to 10,000 records. A later catalog change
+does not invalidate an earlier promotion: the tool checks its release against
+the reviewed definition digest and source revision. Broken review links or
+out-of-order review timestamps make the comparison unavailable. This does
+not validate the metric itself, confirm live catalog freshness, check the
+separate PostgreSQL source registry or authorize publication.
 
 Run `scripts/check-restore-objects.py` with the same arguments for counts
 by object kind in the selected tenant, including unused releases and contracts.

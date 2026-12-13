@@ -7,6 +7,9 @@ import { expect, it } from "vitest";
 import { jobDatabase, jobSqlite } from "./fixtures/job-sqlite";
 import { stopBeforeDispatch } from "../lib/pre-dispatch-stop";
 import { persistControlObject } from "../lib/control-storage";
+import { approveSemanticRevision, promoteSemanticRevision, proposeSemanticRevision,
+  recordSemanticValidation } from "../lib/semantic-candidate-storage";
+import metric from "./fixtures/revenue-metric.json";
 import { recordMissingReleaseDenial } from "../lib/preapproval-denial";
 import { appendReceiptReasonCorrection } from "../lib/receipt-reason-correction";
 
@@ -23,7 +26,7 @@ async function compare(restored: string, reference: string, code: number) {
   const report = JSON.parse(result.stdout);
   expect(report).toMatchObject({ complete: code !== 2, servingAuthorized: false,
     executionAuthorized: false, retryAuthorized: false, settlementAuthorized: false });
-  expect(Object.keys(report.checks)).toHaveLength(11);
+  expect(Object.keys(report.checks)).toHaveLength(12);
   return report.checks;
 }
 
@@ -33,7 +36,7 @@ it("keeps differences visible even when another comparison is unavailable", asyn
     const a = join(dir, "a.sqlite"), b = join(dir, "b.sqlite");
     await jobSqlite(a, "setup-v34");
     await jobSqlite(a, "run", "VACUUM INTO ?", [b]);
-    expect(Object.values(await compare(a, b, 0))).toEqual(Array(11).fill("equal"));
+    expect(Object.values(await compare(a, b, 0))).toEqual(Array(12).fill("equal"));
     await stopBeforeDispatch({ db: jobDatabase(() => b), tenantId: "t", principalId: "owner" }, "i");
     expect((await compare(a, b, 1)).stops).toBe("different");
     await jobSqlite(a, "run", "DROP TABLE bigquery_cancellation_requests");
@@ -57,7 +60,7 @@ it("detects a lost annotation even when the original receipt and accounting matc
     });
     const { corrections, ...other } = await compare(a, b, 1);
     expect(corrections).toBe("different");
-    expect(Object.values(other)).toEqual(Array(10).fill("equal"));
+    expect(Object.values(other)).toEqual(Array(11).fill("equal"));
     await jobSqlite(a, "run", "DROP TABLE receipt_reason_corrections");
     expect((await compare(a, b, 2)).corrections).toBe("unavailable");
   } finally { await rm(dir, { recursive: true, force: true }); }
@@ -76,7 +79,7 @@ it("detects missing or changed pre-approval refusals without counting exact retr
     const { denials, objects, ...other } = await compare(a, b, 1);
     expect(objects).toBe("different");
     expect(denials).toBe("different");
-    expect(Object.values(other)).toEqual(Array(9).fill("equal"));
+    expect(Object.values(other)).toEqual(Array(10).fill("equal"));
     await deny(a, "other");
     expect((await compare(a, b, 1)).denials).toBe("different");
     await copyFile(b, a);
@@ -121,6 +124,37 @@ it("distinguishes changed contract payloads from ambiguous creation events", asy
     await expect(exec(python, args)).rejects.toMatchObject({ code: 2, stdout: "" });
   } finally { await rm(dir, { recursive: true, force: true }); }
 }, 30000);
+
+it("detects a lost unpublished review and separates subsequent catalog drift from historical promotion", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "gateway-review-"));
+  try {
+    const a = join(dir, "a.sqlite"), b = join(dir, "b.sqlite");
+    await jobSqlite(b, "setup-v34");
+    const owner = { db: jobDatabase(() => b), tenantId: "t", principalId: "owner" };
+    const input = { revisionId: "rev", approvalId: "dec", releaseId: "new" };
+    await jobSqlite(b, "run", "INSERT INTO semantic_source_heads VALUES('t','orders','demo-project','analytics','orders','s1')");
+    await jobSqlite(b, "run", "VACUUM INTO ?", [a]);
+    const { definitionDigest } = await proposeSemanticRevision(owner, { revisionId: "rev", ownerId: "owner",
+      provenanceRef: "fixture:catalog", definitionJson: JSON.stringify(metric) });
+    await recordSemanticValidation(owner, "rev", definitionDigest, "fixture:review");
+    await approveSemanticRevision(owner, { ...input, reviewedDigest: definitionDigest, evidenceRef: "fixture:review" });
+    expect((await compare(a, b, 1)).reviews).toBe("different");
+    await promoteSemanticRevision(owner, input);
+    await copyFile(b, a);
+    const args = ["-B", "scripts/check-restore-reviews.py", "--restored", a, "--reference", b, "--tenant", "t"];
+    expect(JSON.parse((await exec(python, args)).stdout).reviewComparison).toBe("equal");
+    await jobSqlite(b, "run", "UPDATE semantic_source_heads SET source_revision='s2'");
+    const drift = await exec(python, args).catch(e => e);
+    expect(drift.code).toBe(1);
+    expect(drift.stdout).not.toMatch(/fixture:|orders|demo-project|owner|sha256:/);
+    expect(JSON.parse(drift.stdout)).toMatchObject({ heads: { changed: 1 }, promotions: { changed: 0 },
+      publicationAuthorized: false });
+    await jobSqlite(b, "run", "DROP TRIGGER candidate_validation_no_update");
+    await jobSqlite(b, "run", "UPDATE semantic_candidate_validations SET validated_at='2000-01-01T00:00:00.000Z'");
+    await copyFile(b, a);
+    await expect(exec(python, args)).rejects.toMatchObject({ code: 2, stdout: "" });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}, 60000);
 
 it("reports inconsistent counters even for identical copies", async () => {
   const dir = await mkdtemp(join(tmpdir(), "gateway-counters-"));

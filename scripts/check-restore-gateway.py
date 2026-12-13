@@ -21,6 +21,7 @@ CHECKS = {
     "corrections": "correctionComparison",
     "denials": "denialComparison",
     "objects": "objectComparison",
+    "reviews": "reviewComparison",
 }
 
 
