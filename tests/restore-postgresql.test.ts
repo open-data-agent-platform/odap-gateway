@@ -16,9 +16,10 @@ const python = process.env.ODAP_TEST_PYTHON || (process.platform === "win32" ? "
 let dir: string;
 const file = (name: string) => join(dir, name + ".sqlite");
 
-async function compare(restored: string, reference: string, code: number, tenant = "tenant-a", controls = false) {
+async function compare(restored: string, reference: string, code: number, tenant = "tenant-a", controls = false, catalog = false) {
   const result = await exec(python, ["-B", "scripts/check-restore-postgresql.py", "--tenant", tenant,
-    "--restored", file(restored), "--reference", file(reference), ...(controls ? ["--include-controls"] : [])]).then(r => ({ ...r, code: 0 }),
+    "--restored", file(restored), "--reference", file(reference), ...(controls ? ["--include-controls"] : []),
+    ...(catalog ? ["--include-catalog"] : [])]).then(r => ({ ...r, code: 0 }),
     (e: { code: number; stdout: string; stderr: string }) => e);
   expect(result.code, result.stderr).toBe(code);
   if (code === 2) {
@@ -27,7 +28,7 @@ async function compare(restored: string, reference: string, code: number, tenant
     return;
   }
   expect(result.stderr).toBe("");
-  expect(result.stdout).not.toMatch(/tenant-a|google:|sha256:|private-|\.sqlite/);
+  expect(result.stdout).not.toMatch(/tenant-a|google:|sha256:|private-|\.sqlite|reader_a|orders|fixture|revision-1/);
   return JSON.parse(result.stdout);
 }
 
@@ -73,6 +74,35 @@ describe("offline PostgreSQL accounting restore", () => {
     } finally { store.close(); }
   }, 30000);
   afterAll(async () => { if (dir) await rm(dir, { recursive: true, force: true }); });
+  it("detects head deactivation independently of accounting, controls and other tenants", async () => {
+    await copyFile(file("before"), file("disabled"));
+    const db = new DatabaseSync(file("disabled"));
+    try { db.exec("UPDATE postgresql_source_heads SET active=0"); } finally { db.close(); }
+    await compare("before", "disabled", 0, "tenant-a", true);
+    expect(await compare("before", "disabled", 1, "tenant-a", true, true)).toMatchObject({
+      scope: "postgresql-attempt-accounting-and-controls-and-catalog",
+      differences: { heads: { changed: 1 }, versions: { changed: 0 } },
+      restored: { activeHeads: 1 }, reference: { activeHeads: 0, heads: 1 }, providerVerified: false });
+    await compare("before", "disabled", 0, "tenant-b", false, true);
+  });
+  it("compares retained source bindings and rejects broken heads or missing tables", async () => {
+    await copyFile(file("before"), file("changed-source"));
+    const db = new DatabaseSync(file("changed-source"));
+    try {
+      db.exec("DROP TRIGGER postgresql_source_no_update");
+      db.exec("UPDATE postgresql_source_versions SET role_name='private-role'");
+    } finally { db.close(); }
+    expect(await compare("before", "changed-source", 1, "tenant-a", false, true)).toMatchObject({
+      scope: "postgresql-attempt-accounting-and-catalog",
+      differences: { versions: { changed: 1 }, heads: { changed: 0 } } });
+    for (const [name, sql] of [["broken-head", "UPDATE postgresql_source_heads SET target='unknown'"],
+      ["missing-heads", "DROP TABLE postgresql_source_heads"]]) {
+      await copyFile(file("before"), file(name));
+      const broken = new DatabaseSync(file(name));
+      try { broken.exec("PRAGMA foreign_keys=OFF"); broken.exec(sql); } finally { broken.close(); }
+      await compare("before", name, 2, "tenant-a", false, true);
+    }
+  });
   it("detects cancellation loss without reporting a refund or a completed read", async () => {
     expect(await compare("claimed", "cancelled-request", 0)).toMatchObject({
       scope: "postgresql-attempt-accounting-only", comparison: "equal" });

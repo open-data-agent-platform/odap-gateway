@@ -171,7 +171,16 @@ This can reveal lost controls even when attempt counts and capacity agree.
 Stops may exist before or after a claim; cancellation requests require the
 matching claim and cannot postdate a recorded terminal result. A missing
 control table rejects this mode rather than silently reducing its scope.
-Neither mode verifies receipts, authenticates backups or establishes provider
+Add `--include-catalog` independently or alongside `--include-controls` to
+compare all retained source versions and target heads for the selected tenant.
+This detects a changed role, budget, connection binding, expiry, source JSON
+or head activation even if no attempts were recorded. Source JSON is compared
+byte for byte. The report gives counts under `versions`, `heads` and
+`activeHeads`; the last counts recorded flags, not current eligibility.
+Missing tables, unknown budgets or heads pointing outside their target's
+versions prevent comparison. No connection reference is resolved or printed.
+
+No mode verifies receipts, authenticates backups or establishes provider
 state. Reconcile discrepancies against retained evidence;
 never retry a read or reopen service based on this comparison alone.
 

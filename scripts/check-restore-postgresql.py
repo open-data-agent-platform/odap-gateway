@@ -1,5 +1,6 @@
 """Compare PostgreSQL attempt and concurrency accounting in detached SQLite backups."""
 import argparse
+import hashlib
 from datetime import datetime
 import json
 from pathlib import Path
@@ -80,8 +81,43 @@ def control_history(db, tenant, claims, observations, failures):
     return result
 
 
-def inventory(path, tenant, include_controls):
+CATALOG_TABLES = ("postgresql_source_versions", "postgresql_source_heads")
+
+
+def catalog_history(db, tenant, budgets):
+    versions, heads = {}, {}
+    # Compare all retained versions, not the time-dependent current-sources view.
+    for row in db.execute("""
+        SELECT id,target,owner_id,connection_ref,connection_digest,source_json,role_name,budget_id,valid_until
+        FROM main.postgresql_source_versions WHERE tenant_id=? COLLATE BINARY LIMIT 10001
+    """, (tenant,)):
+        key, target, owner, ref, digest, raw, role, budget, expiry = row
+        for value in (key, target, owner, ref, role, budget):
+            identifier(value)
+        require(len(versions) < 10000 and key not in versions and budget in budgets)
+        require(isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest))
+        timestamp(expiry)
+        require(isinstance(raw, str))
+        source = json.loads(raw)
+        require(isinstance(source, dict))
+        for field in ("database", "schema", "table", "tenantColumn"):
+            identifier(source.get(field))
+        versions[key] = (target, owner, ref, digest, hashlib.sha256(raw.encode()).digest(), role, budget, expiry)
+    for target, key, active in db.execute("""
+        SELECT target,source_id,active FROM main.postgresql_source_heads
+        WHERE tenant_id=? COLLATE BINARY LIMIT 10001
+    """, (tenant,)):
+        require(len(heads) < 10000 and target not in heads)
+        require(key in versions and versions[key][0] == target)
+        require(type(active) is int and active in (0, 1))
+        heads[target] = (key, active)
+    return dict(versions=versions, heads=heads)
+
+
+def inventory(path, tenant, include_controls, include_catalog):
     required = CONTROL_TABLES if include_controls else ()
+    if include_catalog:
+        required += CATALOG_TABLES
     with open_snapshot(path, "control_tenants", *TABLES, *required) as db:
         require(db.execute("SELECT id FROM main.control_tenants WHERE id=? COLLATE BINARY",
                            (tenant,)).fetchmany(2) == [(tenant,)])
@@ -126,6 +162,8 @@ def inventory(path, tenant, include_controls):
             require(outcome != "succeeded" and at >= prior)
             failures[request] = (state, at)
         controls = control_history(db, tenant, claims, observations, failures) if include_controls else {}
+        if include_catalog:
+            controls.update(catalog_history(db, tenant, budgets))
 
     # Uncertainty and cancellation intent do not return an in-flight slot.
     history = {key: (row, observations.get(key), failures.get(key)) for key, row in claims.items()}
@@ -133,6 +171,8 @@ def inventory(path, tenant, include_controls):
     counts = dict(budgets=len(budgets), missingLimits=sum(limit is None for _, limit in budgets.values()),
                   attempts=len(history), unresolved=unresolved)
     counts.update({name: len(rows) for name, rows in controls.items()})
+    if include_catalog:
+        counts["activeHeads"] = sum(active for _, active in controls["heads"].values())
     return dict(budgets=budgets, claims=history, **controls), counts
 
 
@@ -149,18 +189,26 @@ def main():
     parser.add_argument("--tenant", required=True)
     parser.add_argument("--include-controls", action="store_true",
                         help="also compare historical stops and cancellation requests (schema 0039+)")
+    parser.add_argument("--include-catalog", action="store_true",
+                        help="also compare retained PostgreSQL source versions and head activation")
     args = parser.parse_args()
     try:
         identifier(args.tenant)
         a, b = distinct_snapshots(args.restored, args.reference)
-        left, restored = inventory(a, args.tenant, args.include_controls)
-        right, reference = inventory(b, args.tenant, args.include_controls)
+        left, restored = inventory(a, args.tenant, args.include_controls, args.include_catalog)
+        right, reference = inventory(b, args.tenant, args.include_controls, args.include_catalog)
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
         print("No comparison: unusable PostgreSQL accounting snapshots or tenant.", file=sys.stderr)
         return 2
     differences = {key: changes(rows, right[key]) for key, rows in left.items()}
     different = any(any(group.values()) for group in differences.values())
-    scope = "postgresql-attempt-accounting-and-controls" if args.include_controls else "postgresql-attempt-accounting-only"
+    scope = "postgresql-attempt-accounting"
+    if args.include_controls:
+        scope += "-and-controls"
+    if args.include_catalog:
+        scope += "-and-catalog"
+    if not args.include_controls and not args.include_catalog:
+        scope += "-only"
     print(json.dumps(dict(scope=scope, restored=restored, reference=reference,
                           differences=differences, comparison="different" if different else "equal",
                           providerVerified=False, retryAuthorized=False, servingAuthorized=False)))
