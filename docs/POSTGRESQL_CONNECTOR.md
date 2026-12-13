@@ -145,6 +145,30 @@ SQLite-aware backup of the database and committed WAL, not a copy of the main fi
 while writers are active. Restart/recovery preserves unresolved claims and never
 rearms them. Tests cover process termination, not power loss or damaged storage.
 
+### Compare attempt accounting after restore
+
+Use two distinct, offline, SQLite-aware backups of the host control ledger
+at the same intended checkpoint. Prepare standalone rollback-journal copies
+without sidecars, never the running WAL database. With Python 3.11+ and SQLite
+3.37+ run:
+
+```sh
+python3 -B scripts/check-restore-postgresql.py --tenant TENANT --restored restored.sqlite --reference retained.sqlite
+```
+
+Exit 0 means equal recorded accounting, not readiness to serve. Exit 1 reports
+differences by budget and request, including changed bindings even if totals
+match. Exit 2 means no comparison (including malformed inputs or over 10,000
+rows per selected table per tenant). Only aggregate counts are printed.
+Missing concurrency limits are counted separately. Unconfirmed observations
+and cancellation requests do not free a slot. Success and acknowledged failure
+release capacity without refunding the attempt.
+
+This compares limits, claims, observations and terminal failures only. It does
+not compare cancellation records, verify receipts, authenticate either backup,
+or establish provider state. Reconcile discrepancies against retained evidence;
+never retry a read or reopen service based on this comparison alone.
+
 ### Loopback HTTP service
 
 ```js
