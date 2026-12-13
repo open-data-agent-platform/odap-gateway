@@ -124,6 +124,25 @@ bills settled. The report includes opening counters and digests under
 outcome buckets can change for older attempts. Verify tenant, capture order
 and continuity separately; counts cannot rule out a reset followed by growth.
 
+### Compare two client cohorts
+
+Replace `--traffic` with `--client-traffic` for cumulative or windowed reports.
+Keep the same digest header. Each observation is now
+`[observationHash, classification, client]`, where the last field is exactly
+`"clientA"`, `"clientB"` or `"unknown"`. Assign stable labels outside the tool;
+do not submit client identities. A hash must be unique across all three groups.
+
+`traffic.clients` breaks down the five classifications by label. The aggregate
+still includes unknown traffic and is compared to both inventories. Exit 1
+also applies if any client label is unknown or either named cohort has no
+admissions in the supplied observations (`withoutAdmissions`). A refusal or
+a settlement of an earlier admission is not a new admission.
+
+Labels describe reported clients, not the REST and MCP capture channels.
+The tool cannot verify independence, assign ledger rows to clients, establish
+policy parity or certify pilot acceptance. Keep the client mapping and
+independent review evidence separately.
+
 ### Local stdio transport
 
 A Node host can attach the [coverage transport](../scripts/coverage-stdio.ts)

@@ -15,7 +15,7 @@ describe("detached REST and MCP coverage counts", () => {
   const empty = { recordedAttempts: 0, admitted: 0, missingReleaseRefusals: 0, pendingOutcome: 0,
     pendingBilling: 0, attributedSettlements: 0, unattributedSettlements: 0, missingEvidence: 0 };
   const body = (values = {}) => JSON.stringify({ ok: true, coverage: { ...empty, ...values } });
-  async function run(rest: string, mcp: string, traffic?: string, strict = false) {
+  async function run(rest: string, mcp: string, traffic?: string, strict = false, clients = false) {
     const flags = strict ? ["--require-attribution"] : [];
     const a = join(directory, "rest.json"), b = join(directory, "mcp.json");
     await writeFile(a, rest);
@@ -23,7 +23,7 @@ describe("detached REST and MCP coverage counts", () => {
     if (traffic !== undefined) {
       const path = join(directory, "traffic.jsonl");
       await writeFile(path, traffic);
-      return invoke(a, b, "--traffic", path, ...flags);
+      return invoke(a, b, clients ? "--client-traffic" : "--traffic", path, ...flags);
     }
     return invoke(a, b, ...flags);
   }
@@ -33,7 +33,7 @@ describe("detached REST and MCP coverage counts", () => {
   const header = (a = admitted, b = admitted) => JSON.stringify([digest(a), digest(b)]);
   const row = (kind: string, id = "a") => JSON.stringify([id.repeat(64), kind]);
   const settled = body({ recordedAttempts: 2, admitted: 1, missingReleaseRefusals: 1, attributedSettlements: 1 });
-  async function windowCheck(start: string[], end: string[], rows: string[], pins = [...start, ...end]) {
+  async function windowCheck(start: string[], end: string[], rows: string[], pins = [...start, ...end], clients = false) {
     const files = await Promise.all([...start, ...end].map(async (text, index) => {
       const path = join(directory, index + ".json");
       await writeFile(path, text);
@@ -41,8 +41,46 @@ describe("detached REST and MCP coverage counts", () => {
     }));
     const path = join(directory, "window.jsonl");
     await writeFile(path, [JSON.stringify(pins.map(digest)), ...rows].join("\n"));
-    return invoke(files[2], files[3], "--baseline", files[0], files[1], "--traffic", path);
+    return invoke(files[2], files[3], "--baseline", files[0], files[1], clients ? "--client-traffic" : "--traffic", path);
   }
+  const clientRow = (id: string, kind: string, client: string) => JSON.stringify([id.repeat(64), kind, client]);
+  const two = body({ recordedAttempts: 2, admitted: 2, attributedSettlements: 2 });
+  const pair = [clientRow("a", "admitted", "clientA"), clientRow("b", "admitted", "clientB")];
+  it("separates two client cohorts without treating their labels as proof of independence", async () => {
+    const result = await run(two, two, [header(two, two), ...pair].join("\n"), true, true);
+    expect(result.stdout).not.toContain("a".repeat(64));
+    expect(JSON.parse(result.stdout)).toMatchObject({ policyParityVerified: false, pilotAcceptance: false,
+      traffic: { counts: { admitted: 2 }, requiresReview: false, clients: { independenceVerified: false,
+        withoutAdmissions: [], clientA: { admitted: 1 }, clientB: { admitted: 1 } } } });
+  });
+  it("flags a refusal-only client and unassigned observations despite matching totals", async () => {
+    const traffic = [header(settled, settled), pair[0], clientRow("b", "missingReleaseRefusals", "clientB"),
+      clientRow("c", "otherRefusals", "unknown")].join("\n");
+    const result = await run(settled, settled, traffic, true, true).catch(e => e);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout).traffic).toMatchObject({ requiresReview: true, clients: {
+      withoutAdmissions: ["clientB"], clientB: { missingReleaseRefusals: 1 }, unknown: { otherRefusals: 1 } } });
+  });
+  it("requires review for unknown client traffic even with both clients admitted", async () => {
+    const traffic = [header(two, two), ...pair, clientRow("c", "otherRefusals", "unknown")].join("\n");
+    const result = await run(two, two, traffic, false, true).catch(e => e);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout).traffic).toMatchObject({ requiresReview: true, counts: { otherRefusals: 1 },
+      clients: { withoutAdmissions: [], unknown: { otherRefusals: 1 } } });
+  });
+  it("does not credit existing admissions to clients in a later window", async () => {
+    const start = [admitted, admitted], end = [two, two];
+    const result = await windowCheck(start, end, [pair[0]], undefined, true).catch(e => e);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout).traffic).toMatchObject({ restDelta: { admitted: 0 },
+      clients: { withoutAdmissions: ["clientB"] } });
+  });
+  it("rejects mixed formats, arbitrary client names and cross-client duplicate observations", async () => {
+    for (const bad of [row("admitted", "b"), clientRow("b", "admitted", "private"),
+      clientRow("a", "admitted", "clientB"), clientRow("b", "admitted", "constructor")])
+      await expect(run(two, two, [header(two, two), pair[0], bad].join("\n"), false, true))
+        .rejects.toMatchObject({ code: 2, stdout: "" });
+  });
   it("counts new attempts, not settlements of existing admissions", async () => {
     const start = [admitted, admitted + "\n"], end = [settled, settled];
     const rows = [row("missingReleaseRefusals")];
