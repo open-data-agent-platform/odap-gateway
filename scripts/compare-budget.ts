@@ -14,15 +14,19 @@ async function capture(path: string, tenant: string, budget: string) {
   return { report, summary: {
     inputDigest: "sha256:" + createHash("sha256").update(text).digest("hex"),
     countersConsistent: report.countersConsistent, attributionConsistent: report.attributionConsistent,
+    components: { sql: report.sql, model: report.model, tool: report.tool },
+    ledger: report.ledger,
+    hasRecordedOverrun: report.ledger.overrunMicroUsd !== "0",
     totals: report.totals, issues: report.issues, difference: report.difference
   } };
 }
 
 async function main(args: string[]) {
-  const usage = "Usage: compare-budget <tenant> <budget> <rest-body.json> <mcp-text.json> [--require-settled]";
+  const usage = "Usage: compare-budget <tenant> <budget> <rest-body.json> <mcp-text.json> [--require-settled] [--reject-overrun]";
   if (args.length === 1 && args[0] === "--help") { console.log(usage); return; }
-  const [tenant, budget, left, right, flag] = args;
-  if (!(args.length === 4 || (args.length === 5 && flag === "--require-settled")) ||
+  const [tenant, budget, left, right, ...flags] = args;
+  if (args.length < 4 || new Set(flags).size !== flags.length ||
+      flags.some(flag => flag !== "--require-settled" && flag !== "--reject-overrun") ||
       ![tenant, budget].every(id => /^[A-Za-z0-9_-]{1,128}$/.test(id))) {
     console.error(usage); process.exitCode = 2; return;
   }
@@ -32,10 +36,13 @@ async function main(args: string[]) {
   const differences = keys.filter(k => !isDeepStrictEqual(rest.report[k], mcp.report[k]));
   const unresolved = [rest.report, mcp.report].some(r => r.totals.pendingComponents > 0 ||
     r.sql.recorded + r.model.recorded + r.tool.recorded === 0);
+  const requireSettled = flags.includes("--require-settled");
+  const rejectOverrun = flags.includes("--reject-overrun");
   const requiresReview = differences.length > 0 || !rest.report.consistent || !mcp.report.consistent ||
-    (flag === "--require-settled" && unresolved);
+    (requireSettled && unresolved) ||
+    (rejectOverrun && (rest.summary.hasRecordedOverrun || mcp.summary.hasRecordedOverrun));
   console.log(JSON.stringify({
-    reportsMatch: differences.length === 0, differences, requiresReview, requireSettled: !!flag,
+    reportsMatch: differences.length === 0, differences, requiresReview, requireSettled, rejectOverrun,
     rest: rest.summary, mcp: mcp.summary, completeWorkflowCost: false, issuerAuthenticated: false,
     executionAuthorized: false, pilotAcceptance: false
   }));

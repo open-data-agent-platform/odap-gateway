@@ -24,11 +24,11 @@ const empty = {
   issues: { hasUnattributedRecords: false, invalidSqlReceipts: 0, invalidAuxiliaryAudits: 0, invalidAuxiliaryBills: 0 }
 };
 const body = (changes = {}) => JSON.stringify({ ok: true, reconciliation: { ...empty, ...changes } });
-async function compare(a: string, b = a, strict = false) {
+async function compare(a: string, b = a, strict = false, ...flags: string[]) {
   const left = join(dir, "left.json"), right = join(dir, "right.json");
   await writeFile(left, a);
   await writeFile(right, b);
-  return invoke(empty.tenantId, empty.budgetId, left, right, ...(strict ? ["--require-settled"] : []));
+  return invoke(empty.tenantId, empty.budgetId, left, right, ...(strict ? ["--require-settled"] : []), ...flags);
 }
 it("distinguishes empty and zero holds from final zero bills", async () => {
   const pending = body({ tool: { ...part, recorded: 1, pending: 1 }, totals: { ...empty.totals, pendingComponents: 1 } });
@@ -42,6 +42,31 @@ it("distinguishes empty and zero holds from final zero bills", async () => {
   const report = JSON.parse(result.stdout);
   expect(report).toMatchObject({ reportsMatch: true, requiresReview: false, pilotAcceptance: false });
   expect(report.rest.inputDigest).not.toBe(report.mcp.inputDigest);
+});
+it("retains historical overrun even when releasing a hold brought actuals below the limit", async () => {
+  const model = { ...final, recordedActualMicroUsd: "95" };
+  const ledger = { ...empty.ledger, spentMicroUsd: "80", overrunMicroUsd: "15" };
+  const data = body({ sql: final, model, ledger, totals: { ...empty.totals, recordedActualMicroUsd: "95" } });
+  expect(JSON.parse((await compare(data, data, true)).stdout).requiresReview).toBe(false);
+  for (const strict of [false, true]) {
+    const result = await compare(data, data, strict, "--reject-overrun").catch(e => e);
+    expect(result.code).toBe(1);
+    expect(result.stdout).not.toContain("private");
+    const report = JSON.parse(result.stdout);
+    expect(report).toMatchObject({ reportsMatch: true, rejectOverrun: true, requiresReview: true });
+    for (const side of [report.rest, report.mcp]) {
+      expect(side).toMatchObject({ hasRecordedOverrun: true, ledger, components: { sql: final, model, tool: part } });
+    }
+  }
+});
+it("separates pending work from overrun and rejects invalid options", async () => {
+  const data = body({ tool: { ...part, recorded: 1, pending: 1 }, totals: { ...empty.totals, pendingComponents: 1 } });
+  const report = JSON.parse((await compare(data, data, false, "--reject-overrun")).stdout);
+  expect(report.rest).toMatchObject({ hasRecordedOverrun: false, components: { tool: { pending: 1 } } });
+  await expect(compare(data, data, true, "--reject-overrun")).rejects.toMatchObject({ code: 1 });
+  for (const flags of [["--reject-overrun", "--reject-overrun"], ["--unknown"]]) {
+    await expect(compare(data, data, false, ...flags)).rejects.toMatchObject({ code: 2, stdout: "" });
+  }
 });
 it("reports component drift even when totals agree", async () => {
   const result = await compare(body({ tool: final }), body({ model: final })).catch(e => e);

@@ -117,11 +117,19 @@ node dist/evidence/scripts/compare-budget.js tenant-id budget-id rest.json mcp.j
 
 Exit 0 means the supplied reports match and are internally consistent.
 Exit 1 flags differences or inconsistencies, even when both clients show
-the same ledger error. The optional final flag also requires at least one
+the same ledger error. The optional `--require-settled` flag requires at least one
 recorded component and no pending components on either side, including
 zero-value holds. Exit 2 means invalid input or scope; no partial report
 is emitted. Digests include any final newline. Equal reports do not prove
 capture time, independent clients, provider charges or complete workflow cost.
+
+Each side includes the SQL, model and tool breakdown under `components`, the
+`ledger` counters and `hasRecordedOverrun`. Add `--reject-overrun` to exit 1
+when either ledger records nonzero overrun, even if both agree and all bills
+are final. A later release of reserved capacity can leave actual cost below
+the limit without erasing an earlier overrun. This check reads the recorded
+counter; it does not predict future costs or recompute historical allocation.
+The flags work independently or together.
 
 ## Local MCP Read
 
