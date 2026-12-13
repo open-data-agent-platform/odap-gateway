@@ -581,6 +581,26 @@ out-of-order review timestamps make the comparison unavailable. This does
 not validate the metric itself, confirm live catalog freshness, check the
 separate PostgreSQL source registry or authorize publication.
 
+### Measure definition review time
+
+For a single trusted, detached Gateway snapshot, run:
+
+```sh
+python -B scripts/check-restore-reviews.py --metrics-snapshot ledger.sqlite --tenant tenant-id
+```
+
+This summarizes the selected tenant's retained semantic revisions, not
+execution grants. `approvalLatencyMs` uses elapsed time from proposal to
+approval, including validation time, with nearest-rank P50 and P95. Each
+approved revision counts once, even after promotion or withdrawal.
+`withdrawalShare` divides recorded approval withdrawals by historical approvals.
+Both metrics are null when there are no approvals. Unvalidated, validated
+but unapproved, and approved but neither withdrawn nor promoted revisions
+are counted separately. These are recorded stages, not proof of abandonment
+or current eligibility. No IDs or reasons are printed. Invalid review links
+or withdrawal chronology yield exit 2 without a partial report. Results
+do not verify retention completeness or pilot acceptance.
+
 Run `scripts/check-restore-objects.py` with the same arguments for counts
 by object kind in the selected tenant, including unused releases and contracts.
 It compares stored payload bytes, parent links and creation events (including

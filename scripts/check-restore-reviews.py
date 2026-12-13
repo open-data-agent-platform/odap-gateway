@@ -1,6 +1,6 @@
 """Compare tenant review history and BigQuery source heads without authorizing publication."""
 import argparse
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import json
 from pathlib import Path
@@ -38,7 +38,36 @@ def unique(pairs):
     return fields
 
 
-def inventory(path, tenant):
+def review_metrics(db, tenant, history):
+    revisions, approvals = history["revisions"], history["approvals"]
+    validated, promoted = len(history["validations"]), len(history["promotions"])
+    withdrawn = set()
+    for key, rev, actor, at, reason in db.execute("""
+            SELECT approval_id,revision_id,withdrawn_by,withdrawn_at,reason
+            FROM semantic_approval_withdrawals WHERE tenant_id=? COLLATE BINARY
+            LIMIT 10001""", (tenant,)):
+        require(key in approvals and key not in withdrawn and key not in history["promotions"])
+        require(approvals[key][:2] == [rev, actor] and isinstance(at, str))
+        require(isinstance(reason, str) and reason.strip() and len(reason) <= 1024 and "\0" not in reason)
+        require(timestamp(approvals[key][-1]) <= timestamp(at))
+        withdrawn.add(key)
+
+    # Historical approvals remain observations even after withdrawal.
+    durations = sorted((timestamp(at) - timestamp(revisions[rev][-1])) // timedelta(milliseconds=1)
+                       for rev, _, at in approvals.values())
+    total = len(durations)
+    latency = None
+    if total:
+        latency = dict(samples=total, p50=durations[(total - 1) // 2],
+                       p95=durations[(95 * total - 1) // 100])
+    return dict(proposals=len(revisions), awaitingValidation=len(revisions) - validated,
+                awaitingApproval=validated - total, approvals=total, promotions=promoted,
+                awaitingPromotion=total - promoted - len(withdrawn), withdrawals=len(withdrawn),
+                withdrawalShare=dict(numerator=len(withdrawn), denominator=total) if total else None,
+                approvalLatencyMs=latency, pilotAcceptance=False, publicationAuthorized=False)
+
+
+def inventory(path, tenant, *, metrics=False):
     with open_snapshot(path, "control_tenants", "semantic_releases", "semantic_approval_withdrawals",
                        *(table for table, _ in TABLES.values())) as db:
         require(db.execute("SELECT id FROM control_tenants WHERE id=? COLLATE BINARY",
@@ -87,17 +116,24 @@ def inventory(path, tenant):
             require(json.loads(records[0][0], object_pairs_hook=unique) == dict(
                 tenantId=tenant, id=release, schemaVersion="0.1", state="released",
                 owner=actor, definitionDigest=digest, sourceRevision=source))
-        return result
+        return review_metrics(db, tenant, result) if metrics else result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--restored", type=Path, required=True)
-    parser.add_argument("--reference", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--restored", type=Path)
+    mode.add_argument("--metrics-snapshot", type=Path, help="summarize approval latency and withdrawals")
+    parser.add_argument("--reference", type=Path)
     parser.add_argument("--tenant", required=True)
     args = parser.parse_args()
+    if bool(args.restored) != bool(args.reference):
+        parser.error("--restored and --reference must be supplied together")
     try:
         require(args.tenant.strip())
+        if args.metrics_snapshot:
+            print(json.dumps(inventory(args.metrics_snapshot.resolve(strict=True), args.tenant, metrics=True)))
+            return 0
         old, new = (inventory(p, args.tenant) for p in distinct_snapshots(args.restored, args.reference))
     except (OSError, ValueError, RuntimeError, sqlite3.Error):
         print("No comparison: unusable snapshots, tenant or review history.", file=sys.stderr)

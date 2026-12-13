@@ -8,7 +8,7 @@ import { jobDatabase, jobSqlite } from "./fixtures/job-sqlite";
 import { stopBeforeDispatch } from "../lib/pre-dispatch-stop";
 import { persistControlObject } from "../lib/control-storage";
 import { approveSemanticRevision, promoteSemanticRevision, proposeSemanticRevision,
-  recordSemanticValidation } from "../lib/semantic-candidate-storage";
+  recordSemanticValidation, withdrawSemanticApproval } from "../lib/semantic-candidate-storage";
 import metric from "./fixtures/revenue-metric.json";
 import { recordMissingReleaseDenial } from "../lib/preapproval-denial";
 import { appendReceiptReasonCorrection } from "../lib/receipt-reason-correction";
@@ -196,6 +196,54 @@ it("detects a lost unpublished review and separates subsequent catalog drift fro
     await jobSqlite(b, "run", "DROP TRIGGER candidate_validation_no_update");
     await jobSqlite(b, "run", "UPDATE semantic_candidate_validations SET validated_at='2000-01-01T00:00:00.000Z'");
     await copyFile(b, a);
+    await expect(exec(python, args)).rejects.toMatchObject({ code: 2, stdout: "" });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}, 60000);
+
+it("measures review latency and withdrawal share without counting open reviews as approvals", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "gateway-metrics-"));
+  try {
+    const path = join(dir, "review.sqlite");
+    await jobSqlite(path, "setup-v34");
+    const owner = { db: jobDatabase(() => path), tenantId: "t", principalId: "owner" };
+    const args = ["-B", "scripts/check-restore-reviews.py", "--metrics-snapshot", path, "--tenant", "t"];
+    const report = async () => {
+      const result = await exec(python, args);
+      expect(result.stderr).toBe("");
+      expect(result.stdout).not.toMatch(/private|owner|fixture|sha256:|sqlite|orders/);
+      return JSON.parse(result.stdout);
+    };
+    expect(await report()).toMatchObject({ proposals: 0, approvalLatencyMs: null, withdrawalShare: null });
+    await expect(exec(python, [...args, "--reference", path])).rejects.toMatchObject({ code: 2, stdout: "" });
+    await jobSqlite(path, "run", "INSERT INTO semantic_source_heads VALUES('t','orders','demo-project','analytics','orders','s1')");
+    for (const revisionId of ["one", "two", "open"]) {
+      const { definitionDigest } = await proposeSemanticRevision(owner, { revisionId, ownerId: "owner",
+        provenanceRef: "fixture:catalog", definitionJson: JSON.stringify(metric) });
+      if (revisionId === "open") continue;
+      await recordSemanticValidation(owner, revisionId, definitionDigest, "fixture:review");
+      if (revisionId === "one") expect(await report()).toMatchObject({ awaitingApproval: 1, approvalLatencyMs: null });
+      await approveSemanticRevision(owner, { revisionId, approvalId: revisionId, reviewedDigest: definitionDigest,
+        evidenceRef: "fixture:review" });
+    }
+    expect(await report()).toMatchObject({ awaitingPromotion: 2, withdrawals: 0 });
+    await withdrawSemanticApproval(owner, { approvalId: "one", revisionId: "one", reason: "private" });
+    await promoteSemanticRevision(owner, { approvalId: "two", revisionId: "two", releaseId: "published" });
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(`DROP TRIGGER candidate_revision_no_update;
+        DROP TRIGGER candidate_validation_no_update;
+        DROP TRIGGER candidate_approval_no_update;
+        UPDATE semantic_candidate_revisions SET proposed_at='2001-01-01T00:00:00.000Z';
+        UPDATE semantic_candidate_validations SET validated_at='2001-01-01T00:00:00.000Z';
+        UPDATE semantic_candidate_approvals SET approved_at=CASE id WHEN 'one' THEN '2001-01-01T00:00:00.001Z'
+          ELSE '2001-01-02T00:00:00.002Z' END;`);
+    } finally { db.close(); }
+    expect(await report()).toMatchObject({ proposals: 3, awaitingValidation: 1, awaitingApproval: 0,
+      approvals: 2, promotions: 1, awaitingPromotion: 0, withdrawalShare: { numerator: 1, denominator: 2 },
+      approvalLatencyMs: { samples: 2, p50: 1, p95: 86400002 }, pilotAcceptance: false });
+    await jobSqlite(path, "run", "DROP TRIGGER withdrawal_no_update");
+    await jobSqlite(path, "run", "UPDATE semantic_approval_withdrawals SET withdrawn_at='2000-01-01T00:00:00.000Z'");
     await expect(exec(python, args)).rejects.toMatchObject({ code: 2, stdout: "" });
   } finally { await rm(dir, { recursive: true, force: true }); }
 }, 60000);
