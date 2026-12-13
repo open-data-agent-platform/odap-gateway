@@ -13,7 +13,7 @@ const keys = [...totals, ...buckets.map(([key]) => key)];
 export type Inspection = { state: "ready"; report: CoverageReport } |
   { state: "invalid" | "unauthenticated" | "denied" | "unavailable" };
 
-function validReport(value: unknown): value is CoverageReport {
+export function validReport(value: unknown): value is CoverageReport {
   if (!value || typeof value !== "object") return false;
   const row = value as Record<string, unknown>;
   if (Object.keys(row).length !== keys.length || !keys.every(k => Object.hasOwn(row,k) &&

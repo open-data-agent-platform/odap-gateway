@@ -38,6 +38,32 @@ and the [cancellation request evidence tool](CANCELLATION_EVIDENCE.md#local-mcp-
 It is not a listening server, an OAuth integration or an
 independently tested MCP client. There is no tool to execute SQL.
 
+### Compare REST and MCP inventories offline
+
+Capture the raw successful REST body and the MCP tool's decoded
+`content[0].text` for the same tenant during a quiet interval. Save each as
+compact UTF-8 JSON without headers, credentials or the RPC envelope. Each
+file may have one trailing newline and must be at most 16 KiB.
+
+```sh
+npm run evidence:build
+node dist/evidence/scripts/compare-coverage.js rest.json mcp.json
+```
+
+Exit 0 means all eight counts agree. Exit 1 emits both inventories and names
+the differing counters; check capture timing and tenant selection before
+investigating a policy discrepancy. Exit 2 means invalid usage or input, with
+no partial report. The tool rejects unbalanced counts and reformatted JSON.
+
+Each input digest covers the exact file bytes, including any newline. Pending
+combines outstanding outcomes and bills. The attributed settlement fraction
+uses admitted attempts only, excluding missing-release refusals; it is null
+without admissions. Missing evidence and unattributed settlements stay separate.
+Keep capture times and tenant provenance independently: neither response
+identifies its tenant or observation time. Equal counts cannot prove identical
+records, independent clients, policy parity or pilot acceptance. Bypass attempts
+are unknown, not zero; investigate them using separate traffic records.
+
 ### Local stdio transport
 
 A Node host can attach the [coverage transport](../scripts/coverage-stdio.ts)
