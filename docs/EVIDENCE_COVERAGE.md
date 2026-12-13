@@ -62,7 +62,37 @@ without admissions. Missing evidence and unattributed settlements stay separate.
 Keep capture times and tenant provenance independently: neither response
 identifies its tenant or observation time. Equal counts cannot prove identical
 records, independent clients, policy parity or pilot acceptance. Bypass attempts
-are unknown, not zero; investigate them using separate traffic records.
+are unknown, not zero, without separate traffic records.
+
+### Reconcile independent observations
+
+Run the two-file comparison first. For the same tenant and **entire** recorded
+history represented by the captures, obtain a separately reviewed traffic
+inventory. Do not compare a recent log window to cumulative Gateway counts.
+Supply one observation per distinct logical attempt, not per retry. Use opaque
+random 64-character lowercase hex identifiers, never raw requests or user IDs.
+The first JSON Lines record is the ordered pair of REST and MCP input digests
+from the comparison. Each remaining record pairs an identifier with a class:
+
+```jsonl
+["sha256:<rest digest>","sha256:<mcp digest>"]
+["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","admitted"]
+```
+
+Run `node dist/evidence/scripts/compare-coverage.js rest.json mcp.json --traffic observations.jsonl`.
+Use `admitted` and `missingReleaseRefusals` as defined below. Use `otherRefusals`
+for known refusals outside those counters, `bypassAttempts` for independently
+identified attempts outside the governed path (not necessarily successful),
+and `unclassified` for unresolved observations. The CLI never infers bypasses
+from missing evidence. A zero counts only what was explicitly classified in
+this file. The report includes aggregate counts and file digests, not IDs.
+
+`countsMatch` still compares REST against MCP. Each traffic delta is observed
+minus recorded. Any nonzero delta, reported bypass or unresolved observation
+also produces exit 1 for review. Invalid pins, duplicate identifiers, unknown
+classes or inputs outside 1-10,000 observations and 1 MiB fail with exit 2
+and no report. Capture binding does not authenticate the source, classifications,
+tenant or time range, prove complete traffic coverage, or establish pilot acceptance.
 
 ### Local stdio transport
 

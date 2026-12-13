@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,12 +15,52 @@ describe("detached REST and MCP coverage counts", () => {
   const empty = { recordedAttempts: 0, admitted: 0, missingReleaseRefusals: 0, pendingOutcome: 0,
     pendingBilling: 0, attributedSettlements: 0, unattributedSettlements: 0, missingEvidence: 0 };
   const body = (values = {}) => JSON.stringify({ ok: true, coverage: { ...empty, ...values } });
-  async function run(rest: string, mcp: string) {
+  async function run(rest: string, mcp: string, traffic?: string) {
     const a = join(directory, "rest.json"), b = join(directory, "mcp.json");
     await writeFile(a, rest);
     await writeFile(b, mcp);
+    if (traffic !== undefined) {
+      const path = join(directory, "traffic.jsonl");
+      await writeFile(path, traffic);
+      return invoke(a, b, "--traffic", path);
+    }
     return invoke(a, b);
   }
+  const admitted = body({ recordedAttempts: 1, admitted: 1, pendingBilling: 1 });
+  const refused = body({ recordedAttempts: 1, missingReleaseRefusals: 1 });
+  const digest = (s: string) => "sha256:" + createHash("sha256").update(s).digest("hex");
+  const header = (a = admitted, b = admitted) => JSON.stringify([digest(a), digest(b)]);
+  const row = (kind: string, id = "a") => JSON.stringify([id.repeat(64), kind]);
+  it("keeps other refusals outside durable counts and pins exact captures", async () => {
+    const traffic = [header(admitted, admitted + "\n"), row("admitted"), row("otherRefusals", "b"), ""].join("\r\n");
+    const report = JSON.parse((await run(admitted, admitted + "\n", traffic)).stdout);
+    expect(report).toMatchObject({ countsMatch: true, bypassAttempts: 0, pilotAcceptance: false,
+      traffic: { inputDigest: digest(traffic), observed: 2, counts: { admitted: 1, otherRefusals: 1 },
+        requiresReview: false, classificationsVerified: false, completenessVerified: false } });
+    await expect(run(admitted, admitted, traffic)).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
+  it.each(["bypassAttempts", "unclassified"])("flags %s even when both inventories agree", async kind => {
+    const traffic = [header(), row("admitted"), row(kind, "b")].join("\n");
+    const result = await run(admitted, admitted, traffic).catch(error => error);
+    expect(result).toMatchObject({ code: 1, stderr: "" });
+    expect(result.stdout).not.toContain("b".repeat(64));
+    expect(JSON.parse(result.stdout)).toMatchObject({ countsMatch: true, bypassAttempts: kind === "bypassAttempts" ? 1 : 0,
+      traffic: { counts: { [kind]: 1 }, requiresReview: true } });
+  });
+  it("does not net out opposite classification discrepancies", async () => {
+    const traffic = [header(), row("missingReleaseRefusals")].join("\n");
+    const result = await run(admitted, admitted, traffic).catch(error => error);
+    expect(result.code).toBe(1);
+    const delta = { admitted: -1, missingReleaseRefusals: 1 };
+    expect(JSON.parse(result.stdout).traffic).toMatchObject({ restDelta: delta, mcpDelta: delta, requiresReview: true });
+    const mixed = await run(admitted, refused, header(admitted, refused) + "\n" + row("admitted")).catch(error => error);
+    expect(JSON.parse(mixed.stdout).traffic).toMatchObject({ restDelta: { admitted: 0 }, mcpDelta: { admitted: 1 } });
+  });
+  it.each(["", row("admitted") + "\n" + row("otherRefusals"), row("constructor"), row("unknown"),
+    '["private","admitted"]', "x".repeat(1024 * 1024)])("rejects ambiguous or invalid traffic %#", async rows => {
+    await expect(run(admitted, admitted, header() + "\n" + rows)).rejects.toMatchObject({
+      code: 2, stdout: "", stderr: expect.stringMatching(/^Unreadable or invalid coverage input\r?\n$/) });
+  });
   it("keeps zero admissions separate from refusals and unknown bypasses", async () => {
     const data = body({ recordedAttempts: 3, missingReleaseRefusals: 3 });
     const report = JSON.parse((await run(data, data + "\r\n")).stdout);
