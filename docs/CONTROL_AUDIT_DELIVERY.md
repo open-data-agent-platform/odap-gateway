@@ -63,6 +63,18 @@ why it is ahead.
 | 1 | Prefix differs. Counts distinguish missing, unexpected and changed events. Keep both copies for investigation. |
 | 2 | No comparison: e.g. absent checkpoint, unusable input, malformed key or unreadable event. No success report. |
 
+### Inspect deliveries before the first acknowledgment
+
+If the consumer stopped after committing to the sink but before its first
+source acknowledgment, append `--before-first-ack` instead of `--check-ahead`.
+This requires an existing tenant, no checkpoint row for that consumer, and
+at least one retained sink key in scope. An invalid checkpoint is not absence.
+The report marks `acknowledgedPrefix` as `absent`. Its `retained` counts cover
+the source through the highest retained key, excluding newer queued events.
+Exit 0 means that range matched, 1 indicates drift and 2 means no comparison.
+Even a match cannot distinguish an interrupted first acknowledgment from a
+lost checkpoint. It neither writes a cursor nor authorizes replay or resumption.
+
 ### Inspect events beyond the checkpoint
 
 Append `--check-ahead` to the same command to compare the range after the

@@ -1,4 +1,4 @@
-"""Compare one acknowledged source prefix with a detached local delivery sink."""
+"""Compare a source audit stream with a detached local delivery sink."""
 import argparse
 import json
 from pathlib import Path
@@ -55,6 +55,26 @@ def source_rows(db, tenant, consumer, checkpoint):
                         objectKind=kind, objectId=obj, actor=actor, recordedAt=time)
 
 
+def last_retained(sink, tenant, consumer):
+    return sink.execute("""SELECT MAX(CAST(seq AS INTEGER)) FROM accepted
+        WHERE tenant=? COLLATE BINARY AND consumer=? COLLATE BINARY""",
+                        (tenant, consumer)).fetchone()[0]
+
+
+def before_first_ack(source, sink, tenant, consumer):
+    # An invalid checkpoint is not an absent checkpoint.
+    if source.execute("""SELECT id FROM control_tenants WHERE id=? COLLATE BINARY
+        AND NOT EXISTS (SELECT 1 FROM control_audit_checkpoints
+            WHERE tenant_id=? COLLATE BINARY AND consumer_id=? COLLATE BINARY)""",
+                      (tenant, tenant, consumer)).fetchmany(2) != [(tenant,)]:
+        raise ValueError("expected tenant without checkpoint")
+    last = last_retained(sink, tenant, consumer)
+    if last is None:
+        raise ValueError("no retained delivery")
+    counts = dict(matching=0, missingAtSink=0, unexpectedAtSink=0, changed=0)
+    return compare_range(source, sink, tenant, consumer, last, last, counts)
+
+
 def compare(source, sink, tenant, consumer, check_ahead=False):
     checkpoints = source.execute("""SELECT p.sequence FROM control_audit_checkpoints p
         WHERE p.tenant_id=? COLLATE BINARY AND p.consumer_id=? COLLATE BINARY
@@ -72,11 +92,13 @@ def compare(source, sink, tenant, consumer, check_ahead=False):
         report["ahead"] = dict(matching=0, missingAtSink=0, unexpectedAtSink=0, changed=0)
         # Later source rows may still be queued. Only compare through the last
         # retained sink key; sink_rows validates every key before reporting.
-        last = sink.execute("""SELECT MAX(CAST(seq AS INTEGER)) FROM accepted
-            WHERE tenant=? COLLATE BINARY AND consumer=? COLLATE BINARY""",
-                            (tenant, consumer)).fetchone()[0]
+        last = last_retained(sink, tenant, consumer)
         if last is not None:
             limit = max(checkpoint, last)
+    return compare_range(source, sink, tenant, consumer, checkpoint, limit, report)
+
+
+def compare_range(source, sink, tenant, consumer, checkpoint, limit, report):
     expected = source_rows(source, tenant, consumer, limit)
     observed = sink_rows(sink, tenant, consumer, checkpoint, report)
     left, right = next(expected, None), next(observed, None)
@@ -102,8 +124,11 @@ def main():
     parser.add_argument("--sink", required=True, type=Path)
     parser.add_argument("--tenant", required=True)
     parser.add_argument("--consumer", required=True)
-    parser.add_argument("--check-ahead", action="store_true",
-                        help="Also compare events through the last retained sink sequence")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-ahead", action="store_true",
+                      help="Also compare events through the last retained sink sequence")
+    mode.add_argument("--before-first-ack", action="store_true",
+                      help="Compare retained deliveries only when no source checkpoint exists")
     args = parser.parse_args()
     try:
         if not args.tenant or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", args.consumer):
@@ -111,12 +136,18 @@ def main():
         restored, retained = distinct_snapshots(args.restored, args.sink)
         with open_snapshot(restored, "control_tenants", "control_audit_checkpoints", "control_object_events") as src:
             with open_snapshot(retained, "accepted") as sink:
-                report = compare(src, sink, args.tenant, args.consumer, args.check_ahead)
+                if args.before_first_ack:
+                    report = before_first_ack(src, sink, args.tenant, args.consumer)
+                else:
+                    report = compare(src, sink, args.tenant, args.consumer, args.check_ahead)
     except (OSError, ValueError, RuntimeError, sqlite3.Error):
         print("No comparison: unusable snapshots, scope, checkpoint or event.", file=sys.stderr)
         return 2
     discrepancies = ("missingAtSink", "unexpectedAtSink", "changed")
     differs = any(report[k] for k in discrepancies)
+    if args.before_first_ack:
+        print(json.dumps(dict(acknowledgedPrefix="absent", retained=report, resumeAuthorized=False)))
+        return int(differs)
     ahead_differs = args.check_ahead and any(report["ahead"][k] for k in discrepancies)
     print(json.dumps(dict(report, acknowledgedPrefix="different" if differs else "equal")))
     return int(differs or ahead_differs)

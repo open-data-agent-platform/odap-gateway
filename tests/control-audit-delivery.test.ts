@@ -25,10 +25,11 @@ async function newSink(name: string) {
   await jobSqlite(sink,"run",`CREATE TABLE accepted(tenant TEXT,consumer TEXT,seq TEXT,payload TEXT,attempts INTEGER,
     PRIMARY KEY(tenant,consumer,seq))`);
 }
-async function checkPrefix(expectedExit: number, restored = source, retained = sink, tenant = "a", consumer = "archive", ahead = false) {
+async function checkPrefix(expectedExit: number, restored = source, retained = sink, tenant = "a", consumer = "archive",
+  ahead: boolean | "first" = false) {
   const python = process.env.ODAP_TEST_PYTHON || (process.platform === "win32" ? "python" : "python3");
   const args = ["-B","scripts/check-restore-audit-prefix.py","--restored",restored,"--sink",retained,"--tenant",tenant,"--consumer",consumer];
-  if (ahead) args.push("--check-ahead");
+  if (ahead) args.push(ahead === "first" ? "--before-first-ack" : "--check-ahead");
   const result = await exec(python,args).then(r => ({...r,code:0}), (e: {code:number;stdout:string;stderr:string}) => e);
   expect(result.code).toBe(expectedExit);
   if (expectedExit === 2) {
@@ -54,6 +55,42 @@ describe("tenant audit stream checkpoint", () => {
   },30000);
   beforeEach(async () => { source = join(dir,"source.db"); await copyFile(baseline,source); });
   afterAll(async () => { if (dir) await rm(dir,{recursive:true,force:true}); });
+
+  it("compares retained events before the first acknowledgment without assuming delivery", async () => {
+    await newSink("first.db");
+    const check = (code: number) => checkPrefix(code,source,sink,"a","archive","first");
+    await check(2);
+    await expect(consume("crash")).rejects.toMatchObject({code:73});
+    await checkPrefix(2);
+    await checkPrefix(2,source,sink,"b","archive","first");
+    await checkPrefix(2,source,sink,"a","other","first");
+    await jobSqlite(sink,"run","INSERT INTO accepted VALUES('a','other','99','invalid',1)");
+    expect(await check(0)).toEqual({ acknowledgedPrefix:"absent", resumeAuthorized:false,
+      retained:{matching:1, missingAtSink:0, unexpectedAtSink:0, changed:0} });
+    expect(await cursor()).toBeNull();
+    await jobSqlite(sink,"run","UPDATE accepted SET payload=json_set(payload,'$.actor','changed') WHERE tenant='a' AND consumer='archive'");
+    expect((await check(1)).retained.changed).toBe(1);
+    await deliver(a,"archive",accept);
+    await check(2);
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const db = new DatabaseSync(source);
+    try {
+      db.exec("PRAGMA foreign_keys=OFF; DROP TRIGGER control_audit_checkpoint_advance");
+      db.exec("UPDATE control_audit_checkpoints SET sequence=99999");
+    } finally { db.close(); }
+    await check(2);
+  },30000);
+
+  it("detects a missing first delivery despite a later matching event", async () => {
+    await newSink("lost-first.db");
+    const detached = join(dir,"no-ack.db");
+    await copyFile(source,detached);
+    await consume("restart");
+    await consume("restart");
+    await jobSqlite(sink,"run","DELETE FROM accepted WHERE json_extract(payload,'$.objectId')='one'");
+    expect(await checkPrefix(1,detached,sink,"a","archive","first")).toMatchObject({
+      acknowledgedPrefix:"absent", retained:{matching:1,missingAtSink:1}, resumeAuthorized:false });
+  },30000);
 
   it("replays after process death between durable sink commit and source acknowledgment", async () => {
     await newSink("sink.db");
