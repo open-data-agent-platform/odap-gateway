@@ -20,10 +20,11 @@ let dir: string;
 const file = (name: string) => join(dir, name + ".sqlite");
 
 async function compare(restored: string, reference: string, code: number, tenant = "tenant-a",
-  controls = false, catalog = false, requests = false) {
+  controls = false, catalog = false, requests = false, receipts = false) {
   const result = await exec(python, ["-B", "scripts/check-restore-postgresql.py", "--tenant", tenant,
     "--restored", file(restored), "--reference", file(reference), ...(controls ? ["--include-controls"] : []),
-    ...(catalog ? ["--include-catalog"] : []), ...(requests ? ["--include-requests"] : [])]).then(r => ({ ...r, code: 0 }),
+    ...(catalog ? ["--include-catalog"] : []), ...(requests ? ["--include-requests"] : []),
+    ...(receipts ? ["--include-receipts"] : [])]).then(r => ({ ...r, code: 0 }),
     (e: { code: number; stdout: string; stderr: string }) => e);
   expect(result.code, result.stderr).toBe(code);
   if (code === 2) {
@@ -82,6 +83,34 @@ describe("offline PostgreSQL accounting restore", () => {
     } finally { store.close(); }
   }, 30000);
   afterAll(async () => { if (dir) await rm(dir, { recursive: true, force: true }); });
+  it("reconciles claim, cancellation, uncertain, failure and success receipts", async () => {
+    expect(await compare("claimed", "done", 1, "tenant-a", false, false, false, true)).toMatchObject({
+      scope: "postgresql-attempt-accounting-and-controls-and-requests-and-receipts",
+      restored: { receipts: 1 }, reference: { receipts: 6 },
+      differences: { receipts: { referenceOnly: 5, changed: 0 } }, retryAuthorized: false });
+    await compare("claimed", "done", 0, "tenant-b", false, false, false, true);
+  });
+  it.each([
+    ["lost", "DROP TRIGGER receipt_immutable_delete; DELETE FROM evidence_receipts WHERE id='pg-failed-private-intent'"],
+    ["event", "DROP TRIGGER control_event_no_delete; DELETE FROM control_object_events WHERE object_kind='receipt' AND object_id='pg-cancel-private-intent'"],
+    ["duplicate", `DROP TRIGGER control_event_append_guard;
+      INSERT INTO control_object_events(tenant_id,object_kind,object_id,actor,recorded_at)
+      SELECT tenant_id,object_kind,object_id,actor,recorded_at FROM control_object_events
+      WHERE object_kind='receipt' AND object_id='pg-pending-private-second'`],
+    ["reason", "DROP TRIGGER receipt_immutable_update; UPDATE evidence_receipts SET payload=json_set(payload,'$.reason','private-wrong') WHERE id='pg-observed-private-second'"],
+  ])("rejects shared receipt damage: %s", async (name, sql) => {
+    const target = "receipt-" + name;
+    await copyFile(file("done"), file(target));
+    const db = new DatabaseSync(file(target));
+    try {
+      db.exec("PRAGMA foreign_keys=OFF");
+      db.exec(sql);
+      expect(db.prepare("SELECT changes() AS n").get()?.n).toBe(1);
+    } finally { db.close(); }
+    await copyFile(file(target), file(target + "-copy"));
+    await compare(target, target + "-copy", 0, "tenant-a", true, true, true);
+    await compare(target, target + "-copy", 2, "tenant-a", true, true, true, true);
+  });
   it("detects head deactivation independently of accounting, controls and other tenants", async () => {
     await copyFile(file("before"), file("disabled"));
     const db = new DatabaseSync(file("disabled"));

@@ -204,8 +204,55 @@ def request_history(db, tenant, budgets, claims):
     return dict(requests=requests, approvals=approvals, delegations=delegations)
 
 
-def inventory(path, tenant, include_controls, include_catalog, include_requests):
+def receipt_history(db, tenant, claims, observations, failures, controls):
+    expected = {}
+    for request, (intent, _, actor, _, claimed_at) in claims.items():
+        release = controls["requests"][request][1]
+        contract = controls["approvals"][request][0]
+        events = [("pending", actor, claimed_at, "pending", "postgresql_claimed_observation_required")]
+        if request in controls["cancellations"]:
+            _, requester, at = controls["cancellations"][request][:3]
+            events.append(("cancel", requester, at, "pending", "postgresql_cancellation_requested"))
+        if request in observations:
+            status, at = observations[request]
+            if status == "succeeded":
+                events.append(("observed", actor, at, "succeeded", "postgresql_read_acknowledged"))
+            else:
+                events.append(("observed", actor, at, "pending", "postgresql_execution_unconfirmed"))
+        if request in failures:
+            state, at = failures[request]
+            reason = ("postgresql_query_canceled_acknowledged" if state == "57014"
+                      else "postgresql_permission_denied_acknowledged")
+            events.append(("failed", actor, at, "failed", reason))
+        for kind, creator, at, outcome, reason in events:
+            key = f"pg-{kind}-{intent}"
+            payload = dict(schemaVersion="0.1", id=key, tenantId=tenant, intentId=intent,
+                           contractId=contract, semanticReleaseId=release, outcome=outcome,
+                           reason=reason, recordedAt=at)
+            expected[key] = (release, contract, creator, at, payload)
+
+    # One creation event per receipt. A second join row must not overwrite the first.
+    found = {}
+    for key, release, contract, creator, at, raw, actor, recorded in db.execute("""
+        SELECT r.id,r.release_id,r.contract_id,r.created_by,r.created_at,r.payload,e.actor,e.recorded_at
+        FROM main.evidence_receipts r LEFT JOIN main.control_object_events e
+          ON e.tenant_id=r.tenant_id AND e.object_kind='receipt' AND e.object_id=r.id
+        WHERE r.tenant_id=? COLLATE BINARY AND (r.id GLOB 'pg-pending-*' OR r.id GLOB 'pg-observed-*'
+          OR r.id GLOB 'pg-failed-*' OR r.id GLOB 'pg-cancel-*') LIMIT 40001
+    """, (tenant,)):
+        require(key in expected and key not in found and (actor, recorded) == (creator, at))
+        require(isinstance(raw, str) and len(raw) <= 65536)
+        payload = json.loads(raw, object_pairs_hook=unique_fields)
+        require((release, contract, creator, at, payload) == expected[key])
+        found[key] = expected[key]
+    require(found.keys() == expected.keys())
+    return found
+
+
+def inventory(path, tenant, include_controls, include_catalog, include_requests, include_receipts):
     required = CONTROL_TABLES if include_controls else ()
+    if include_receipts:
+        required += ("evidence_receipts", "control_object_events")
     if include_requests:
         required += REQUEST_TABLES
     if include_catalog:
@@ -256,6 +303,8 @@ def inventory(path, tenant, include_controls, include_catalog, include_requests)
         controls = control_history(db, tenant, claims, observations, failures) if include_controls else {}
         if include_requests:
             controls.update(request_history(db, tenant, budgets, claims))
+        if include_receipts:
+            controls["receipts"] = receipt_history(db, tenant, claims, observations, failures, controls)
         if include_catalog:
             controls.update(catalog_history(db, tenant, budgets))
 
@@ -287,11 +336,15 @@ def main():
                         help="also compare retained PostgreSQL source versions and head activation")
     parser.add_argument("--include-requests", action="store_true",
                         help="also compare requests, delegations and issued approval bindings")
+    parser.add_argument("--include-receipts", action="store_true",
+                        help="also verify execution receipts and creation events (includes controls and requests)")
     args = parser.parse_args()
+    if args.include_receipts:
+        args.include_controls = args.include_requests = True
     try:
         identifier(args.tenant)
         a, b = distinct_snapshots(args.restored, args.reference)
-        options = (args.tenant, args.include_controls, args.include_catalog, args.include_requests)
+        options = (args.tenant, args.include_controls, args.include_catalog, args.include_requests, args.include_receipts)
         left, restored = inventory(a, *options)
         right, reference = inventory(b, *options)
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
@@ -306,6 +359,8 @@ def main():
         scope += "-and-catalog"
     if args.include_requests:
         scope += "-and-requests"
+    if args.include_receipts:
+        scope += "-and-receipts"
     if not (args.include_controls or args.include_catalog or args.include_requests):
         scope += "-only"
     print(json.dumps(dict(scope=scope, restored=restored, reference=reference,

@@ -189,7 +189,16 @@ Only counts are printed. The check does not recompile SQL, validate current
 permissions or compare verification keys. Combine with `--include-catalog`
 and `--include-controls` to cover source activation, stops and cancellation.
 
-No mode verifies receipts, authenticates backups or establishes provider
+Use `--include-receipts` (includes controls and requests) to reconcile the
+original PostgreSQL claim, cancellation, observation and terminal failure
+receipts with their history and unique creation events. The four execution
+ID prefixes (`pg-pending-`, `pg-cancel-`, `pg-observed-`, `pg-failed-`) are
+checked within the selected tenant. Missing or inconsistent receipts prevent
+comparison even if both snapshots share the defect. Receipt counts exclude
+denials and later reason corrections. Add `--include-catalog` separately for
+source head comparison.
+
+No mode authenticates backups or establishes provider
 state. Reconcile discrepancies against retained evidence;
 never retry a read or reopen service based on this comparison alone.
 
