@@ -29,6 +29,18 @@ async function compare(restored: string, reference: string, code = 0, tenant = "
   expect(result.stderr).toBe("");
   return JSON.parse(result.stdout);
 }
+async function coverage(name: string, code = 0, tenant = "t") {
+  const args = ["-B","scripts/check-restore-costs.py","--metrics-snapshot",file(name),"--tenant",tenant];
+  const result = await exec(python,args).then(r => ({...r,code:0}),
+    (e: {code:number;stdout:string;stderr:string}) => e);
+  expect(result.code).toBe(code);
+  if (code === 2) {
+    expect(result.stdout).toBe("");
+    return;
+  }
+  expect(result.stderr).toBe("");
+  return JSON.parse(result.stdout);
+}
 async function changed(name: string, queries: string[], source = "final") {
   await copyFile(file(source),file(name));
   for (const query of queries) await sql(name,query);
@@ -129,6 +141,25 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
     expect(await compare("final","peer-changed",1,"peer")).toMatchObject({countersConsistent:false,
       restored:{sqlIntents:0,inconsistentBudgets:1}});
   });
+  it("measures coverage per operation but counts affected intents only once",async () => {
+    expect(await coverage("pending")).toMatchObject({operations:3,pendingOperations:3,
+      intents:1,pendingIntents:1,settledIntentRate:0,countersConsistent:true});
+    expect(await coverage("model-settled")).toEqual({
+      operations:3,pendingOperations:1,intents:1,pendingIntents:1,settledIntentRate:0,
+      byKind:{
+        sql:{operations:1,pending:0,pendingMicroUsd:"0",actualMicroUsd:"10"},
+        model:{operations:1,pending:0,pendingMicroUsd:"0",actualMicroUsd:"12"},
+        tool:{operations:1,pending:1,pendingMicroUsd:"20",actualMicroUsd:"0"}
+      },
+      inconsistentBudgets:0,countersConsistent:true,scope:"recorded-tenant-accounting-only",
+      completeWorkflowCost:false,pilotAcceptance:false
+    });
+    expect(await coverage("final")).toMatchObject({pendingOperations:0,pendingIntents:0,settledIntentRate:1});
+    expect(await coverage("final",1,"peer")).toMatchObject({operations:0,settledIntentRate:null,
+      inconsistentBudgets:1,countersConsistent:false});
+    await coverage("missing",2);
+  });
+
   it("reports an existing empty tenant without claiming complete zero-cost coverage",async () => {
     await changed("empty",["INSERT INTO control_tenants VALUES('empty','Empty')"]);
     await copyFile(file("empty"),file("empty-copy"));
@@ -176,6 +207,7 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
   it("distinguishes an explicit zero bill from a still-pending component",async () => {
     await copyFile(file("pending"),file("zero-bill"));
     await settleAuxiliaryCost(access("zero-bill"),reservation.id,{...bill,actualMicroUsd:0});
+    expect(await coverage("zero-bill")).toMatchObject({byKind:{model:{pending:0,actualMicroUsd:"0"}}});
     await copyFile(file("zero-bill"),file("zero-bill-copy"));
     expect(await compare("zero-bill","zero-bill-copy")).toMatchObject({countersConsistent:true,
       restored:{auxiliarySettlements:1,pendingAuxiliaryComponents:1,pendingAuxiliaryMicroUsd:"20",auxiliaryActualMicroUsd:"0"}});
@@ -184,6 +216,7 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
     await changed("zero-hold",["DROP TRIGGER intent_no_update","UPDATE execution_intents SET reserved_units=0",
       "UPDATE control_budgets SET reserved_units=50 WHERE tenant_id='t'"],"pending");
     await copyFile(file("zero-hold"),file("zero-hold-copy"));
+    expect(await coverage("zero-hold")).toMatchObject({byKind:{sql:{pending:1,pendingMicroUsd:"0"}}});
     expect(await compare("zero-hold","zero-hold-copy")).toMatchObject({countersConsistent:true,
       restored:{pendingSqlIntents:1,pendingSqlMicroUsd:"0",sqlSettlements:0}});
   });
@@ -204,6 +237,7 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
     await copyFile(file("final"),file("wal-mode"));
     await jobSqlite(file("wal-mode"),"first","PRAGMA journal_mode=WAL");
     await compare("wal-mode","final",2);
+    await coverage("wal-mode",2);
   });
   it("fails on a bounded inventory overflow instead of silently truncating",async () => {
     await changed("too-many",[`WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10000)

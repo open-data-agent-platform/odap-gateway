@@ -135,6 +135,34 @@ def snapshot(path, tenant):
     return tables, report
 
 
+def coverage(tables, report):
+    by_kind = {kind: dict(operations=0, pending=0, pendingMicroUsd=0, actualMicroUsd=0)
+               for kind in ("sql", "model", "tool")}
+    pending = set()
+    for source, settlements in (("execution_intents", "cost_settlements"),
+                                ("auxiliary_cost_reservations", "auxiliary_cost_settlements")):
+        for key, row in tables[source].items():
+            counts = by_kind[row.get("kind", "sql")]
+            counts["operations"] += 1
+            if key in tables[settlements]:
+                counts["actualMicroUsd"] += tables[settlements][key]["actual_units"]
+            else:
+                pending.add(row.get("intent_id", key))
+                counts["pending"] += 1
+                counts["pendingMicroUsd"] += row["reserved_units"]
+    for counts in by_kind.values():
+        for field in ("pendingMicroUsd", "actualMicroUsd"):
+            counts[field] = str(counts[field])
+    total = report["sqlIntents"]
+    return dict(operations=total + report["auxiliaryComponents"],
+                pendingOperations=report["pendingSqlIntents"] + report["pendingAuxiliaryComponents"],
+                intents=total, pendingIntents=len(pending),
+                settledIntentRate=(total - len(pending)) / total if total else None,
+                byKind=by_kind, inconsistentBudgets=report["inconsistentBudgets"],
+                countersConsistent=not report["inconsistentBudgets"],
+                scope="recorded-tenant-accounting-only", completeWorkflowCost=False, pilotAcceptance=False)
+
+
 def compare(old, other):
     return dict(referenceOnly=len(other.keys() - old.keys()), restoredOnly=len(old.keys() - other.keys()),
                 changed=sum(old[key] != other[key] for key in old.keys() & other.keys()))
@@ -142,13 +170,21 @@ def compare(old, other):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--restored", required=True, type=Path)
-    parser.add_argument("--reference", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--restored", type=Path)
+    mode.add_argument("--metrics-snapshot", type=Path, help="summarize recorded settlement coverage")
+    parser.add_argument("--reference", type=Path)
     parser.add_argument("--tenant", required=True)
     args = parser.parse_args()
+    if bool(args.restored) != bool(args.reference):
+        parser.error("--reference must be used together with --restored")
     try:
         if not args.tenant.strip() or len(args.tenant) > 256 or "\0" in args.tenant:
             raise ValueError("invalid tenant")
+        if args.metrics_snapshot:
+            tables, report = snapshot(args.metrics_snapshot.resolve(strict=True), args.tenant)
+            print(json.dumps(coverage(tables, report)))
+            return int(report["inconsistentBudgets"] > 0)
         restored, reference = distinct_snapshots(args.restored, args.reference)
         old, old_report = snapshot(restored, args.tenant)
         other, other_report = snapshot(reference, args.tenant)

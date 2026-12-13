@@ -67,6 +67,25 @@ inventory is not proof of no incurred costs. Current authority, SQL dispatch
 history, retained evidence pins and external bills remain separate recovery
 requirements. No independent review or production recovery is claimed.
 
+## Single-snapshot settlement coverage
+
+```sh
+python -B scripts/check-restore-costs.py --metrics-snapshot retained.sqlite --tenant tenant-id
+```
+
+Use the same detached-copy precautions and schema as above. Each SQL intent
+and each recorded model or tool reservation counts as one operation. A missing
+settlement counts as pending even for a zero hold; an explicit zero bill counts
+as settled. Per-kind pending amounts are holds, not estimates of actual spend.
+An intent with any pending operation counts once in `pendingIntents`, even
+after SQL settlement. `settledIntentRate` is the fraction of all recorded
+intents with no pending operations, or null for an empty denominator.
+
+Exit 0 means counters reconcile, not that all bills have arrived. Exit 1
+reports inconsistent budgets alongside the recorded counts; exit 2 gives no
+metrics for invalid inputs. No omitted provider operations can be detected
+from this inventory alone. This is not a pilot acceptance result.
+
 Regression coverage: `tests/restore-cost-accounting.test.ts` creates actual
 migrated synthetic SQLite databases, takes point-in-time copies across pending,
 SQL-settled and auxiliary-settled phases, and verifies unchanged snapshot bytes
