@@ -131,6 +131,38 @@ the limit without erasing an earlier overrun. This check reads the recorded
 counter; it does not predict future costs or recompute historical allocation.
 The flags work independently or together.
 
+### Check the retained receipts
+
+To compare both captures with the original exports, put any policy flags
+first, then supply a separately retained pin, the
+[paired inventory](SETTLED_EVIDENCE.md#check-paired-cost-exports) and
+1 to 100 SQL/auxiliary file pairs in inventory order:
+
+~~~sh
+node dist/evidence/scripts/compare-budget.js tenant-id budget-id rest.json mcp.json \
+  --paired-inventory pairs.sha256 pairs.jsonl sql1.json aux1.json sql2.json aux2.json
+~~~
+
+Use one tenant, budget and quiet capture interval. The verifier checks the
+inventory bytes, both profiles, attribution and cross-pair uniqueness.
+The auxiliary export supplies the budget ID for its matched SQL intent,
+even if it lists no components. A different budget, invalid pin, missing
+file or malformed pair exits 2 without a report.
+
+`reportsMatch` still compares REST with MCP only. The additional `inventory`
+section reports the inventory digest, verified pair count and separate SQL,
+model and tool counts, final amounts and pending reserves. Its
+`restDifferences` and `mcpDifferences` identify mismatched fields, for
+example `model.pendingReservedMicroUsd`. Any difference sets
+`requiresReview` and exits 1, even if the two captures agree. The amounts
+are alternative views of the same records; do not add them together.
+
+The SQL profile covers settled intents only. A pending SQL hold, even one
+worth zero, cannot be covered by these exports. A valid subset can also
+leave a gap. Investigate the capture interval and inventory scope before
+interpreting differences as accounting errors. Matching aggregates cannot
+prove row identity, simultaneous capture or archive completeness.
+
 ## Local MCP Read
 
 The local [read-only MCP handler](../lib/coverage-mcp.ts) lists
