@@ -92,6 +92,16 @@ Invalid timestamps, reversed accounting chronology or records later than
 the supplied snapshot time give exit 2 with no report. Age alone neither
 proves a missing bill nor authorizes releasing a hold.
 
+Add `--hold-variance` to the metrics command to compare each recorded bill
+with its original hold. For SQL, model and tool operations, `holdVariance`
+counts settlements and bills above the hold. It sums excess and unused
+amounts separately, without offsetting them. A zero bill leaves the full
+hold unused; pending operations contribute neither amount. Amounts are
+decimal micro-USD strings. `aboveHoldIntents` counts affected intents once.
+`recordedBudgetOverrunMicroUsd` sums the historical budget counters, not
+the excesses: a bill can exceed its own hold while the budget has room.
+Check `countersConsistent` before relying on the recorded total.
+
 Exit 0 means counters reconcile, not that all bills have arrived. Exit 1
 reports inconsistent budgets alongside the recorded counts; exit 2 gives no
 metrics for invalid inputs. No omitted provider operations can be detected

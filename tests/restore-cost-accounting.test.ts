@@ -180,6 +180,28 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
     await coverage("early-bill",2,"t",flags);
   }, 30000);
 
+  it("separates settled hold variance from historical budget overruns", async () => {
+    const flags = ["--hold-variance"];
+    const empty = { settled:0, aboveHold:0, excessMicroUsd:"0", unusedMicroUsd:"0" };
+    expect((await coverage("pending",0,"t",flags)).holdVariance).toEqual({
+      sql:empty, model:empty, tool:empty, aboveHoldIntents:0, recordedBudgetOverrunMicroUsd:"0"
+    });
+    expect((await coverage("final",0,"t",flags)).holdVariance).toEqual({
+      sql:{ ...empty, settled:1, unusedMicroUsd:"10" },
+      model:{ ...empty, settled:1, unusedMicroUsd:"18" },
+      tool:{ settled:1, aboveHold:1, excessMicroUsd:"130", unusedMicroUsd:"0" },
+      aboveHoldIntents:1, recordedBudgetOverrunMicroUsd:"72"
+    });
+    await copyFile(file("pending"),file("variance"));
+    await settleIntentCost(access("variance"),receipt,21);
+    await settleAuxiliaryCost(access("variance"),reservation.id,{...bill,actualMicroUsd:31});
+    expect((await coverage("variance",0,"t",flags)).holdVariance).toEqual({
+      sql:{ ...empty, settled:1, aboveHold:1, excessMicroUsd:"1" },
+      model:{ ...empty, settled:1, aboveHold:1, excessMicroUsd:"1" },
+      tool:empty, aboveHoldIntents:1, recordedBudgetOverrunMicroUsd:"0"
+    });
+  });
+
   it("measures coverage per operation but counts affected intents only once",async () => {
     expect(await coverage("pending")).toMatchObject({operations:3,pendingOperations:3,
       intents:1,pendingIntents:1,settledIntentRate:0,countersConsistent:true});
@@ -240,6 +262,9 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
     await settleIntentCost(access("large"),receipt,Number.MAX_SAFE_INTEGER);
     await settleIntentCost(access("large"),{...receipt,id:"sql-final2",intentId:"i2",contractId:"c2"},Number.MAX_SAFE_INTEGER);
     await copyFile(file("large"),file("large-copy"));
+    expect((await coverage("large",0,"t",["--hold-variance"])).holdVariance).toMatchObject({
+      sql:{ settled:2, aboveHold:2, excessMicroUsd:"18014398509481942" }, aboveHoldIntents:2
+    });
     expect(await compare("large","large-copy")).toMatchObject({countersConsistent:true,
       restored:{sqlActualMicroUsd:"18014398509481982",recordedActualMicroUsd:"18014398509481982"}});
   });
@@ -247,6 +272,8 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
     await copyFile(file("pending"),file("zero-bill"));
     await settleAuxiliaryCost(access("zero-bill"),reservation.id,{...bill,actualMicroUsd:0});
     expect(await coverage("zero-bill")).toMatchObject({byKind:{model:{pending:0,actualMicroUsd:"0"}}});
+    expect((await coverage("zero-bill",0,"t",["--hold-variance"])).holdVariance.model)
+      .toEqual({ settled:1, aboveHold:0, excessMicroUsd:"0", unusedMicroUsd:"30" });
     await copyFile(file("zero-bill"),file("zero-bill-copy"));
     expect(await compare("zero-bill","zero-bill-copy")).toMatchObject({countersConsistent:true,
       restored:{auxiliarySettlements:1,pendingAuxiliaryComponents:1,pendingAuxiliaryMicroUsd:"20",auxiliaryActualMicroUsd:"0"}});

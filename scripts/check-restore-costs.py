@@ -170,6 +170,30 @@ def backlog(tables, as_of, hours):
     return dict(asOf=as_of, staleAfterHours=hours, staleIntents=len(stale), **result)
 
 
+def hold_variance(tables):
+    groups = {kind: dict(settled=0, aboveHold=0, excessMicroUsd=0, unusedMicroUsd=0)
+              for kind in ("sql", "model", "tool")}
+    affected = set()
+    for source, bills in (("execution_intents", "cost_settlements"),
+                          ("auxiliary_cost_reservations", "auxiliary_cost_settlements")):
+        for key, bill in tables[bills].items():
+            hold = tables[source][key]
+            group = groups[hold.get("kind", "sql")]
+            group["settled"] += 1
+            delta = bill["actual_units"] - hold["reserved_units"]
+            if delta > 0:
+                affected.add(hold.get("intent_id", key))
+                group["aboveHold"] += 1
+                group["excessMicroUsd"] += delta
+            else:
+                group["unusedMicroUsd"] -= delta
+    for group in groups.values():
+        for field in ("excessMicroUsd", "unusedMicroUsd"):
+            group[field] = str(group[field])
+    overrun = sum(row["overrun_units"] for row in tables["control_budgets"].values())
+    return dict(aboveHoldIntents=len(affected), recordedBudgetOverrunMicroUsd=str(overrun), **groups)
+
+
 def coverage(tables, report):
     by_kind = {kind: dict(operations=0, pending=0, pendingMicroUsd=0, actualMicroUsd=0)
                for kind in ("sql", "model", "tool")}
@@ -212,7 +236,10 @@ def main():
     parser.add_argument("--tenant", required=True)
     parser.add_argument("--as-of", help="detached snapshot time in UTC with milliseconds")
     parser.add_argument("--stale-after-hours", type=int)
+    parser.add_argument("--hold-variance", action="store_true", help="compare settled bills with their original holds")
     args = parser.parse_args()
+    if args.hold_variance and not args.metrics_snapshot:
+        parser.error("--hold-variance requires --metrics-snapshot")
     if args.as_of is not None or args.stale_after_hours is not None:
         if not args.metrics_snapshot or not args.as_of or (args.stale_after_hours or 0) < 1:
             parser.error("backlog requires --metrics-snapshot, --as-of and positive --stale-after-hours")
@@ -224,6 +251,8 @@ def main():
         if args.metrics_snapshot:
             tables, report = snapshot(args.metrics_snapshot.resolve(strict=True), args.tenant)
             metrics = coverage(tables, report)
+            if args.hold_variance:
+                metrics["holdVariance"] = hold_variance(tables)
             if args.as_of:
                 metrics["backlog"] = backlog(tables, args.as_of, args.stale_after_hours)
             print(json.dumps(metrics))
