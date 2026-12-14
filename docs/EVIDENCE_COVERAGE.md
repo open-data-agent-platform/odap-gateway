@@ -159,8 +159,8 @@ From the repository root with Node 24.22.1 and development dependencies:
 node node_modules/vitest/vitest.mjs run --environment node --pool=forks --maxWorkers=1 --reporter=verbose --silent=false tests/bigquery-control-timing.test.ts
 ```
 
-Each attempt uses an independently admitted synthetic metric read and a
-fresh SQLite control store with the repository migrations. The local Node
+The `local-bq-timing` cases use an independently admitted synthetic metric
+read and a fresh SQLite control store per attempt. The local Node
 binding is shared with the PostgreSQL tests. One process starts batches of
 one or four promises, each with its own writer and read-only connection.
 This measures event-loop overlap, not contention for one shared database.
@@ -198,6 +198,34 @@ requester and request ID, then checks live eligibility using a correlated
 decision. No rows are backfilled. Apply the two statements together in one
 transaction only on an authorized schema 0039 target after backup and
 restore verification. The Worker does not run this migration.
+
+### Measure shared SQLite writer contention
+
+The same test file also prints `shared-bq-timing`. By default two Node
+worker threads run five rounds. Set `ODAP_TIMING_STRESS=1` for the command
+above to run four threads for 60 rounds instead. Each thread opens its own
+control connection and read-only receipt connection on one temporary WAL
+file. One tenant, budget and release are shared throughout the run. Each
+round admits distinct contracts sequentially, checks the reservations, then
+releases all writers together. Timers span the same operations as above,
+excluding worker startup, admissions and the start barrier. The test checks
+claims, receipts, settlements and balances after every round and requires
+normal worker exits. There are no automatic retries.
+
+Paired local runs on the hardware above, schema 0040, 240 attempts per run:
+144 synthetic successes, 48 failures and 48 cancellations. The baseline
+used the control binding from `1d1d4c3` with the same timing harness.
+
+| First statement compiled | Control P95 (ms) | Control >=300 ms | Receipt P95 (ms) | Receipt >5 s |
+|---|---:|---:|---:|---:|
+| After acquiring the writer lock | 340.50 | 44/240 | 79.67 | 0/240 |
+| Before acquiring the writer lock | 179.93 | 0/240 | 87.69 | 0/240 |
+
+Both runs ended with 240 claims, 480 receipts, 240 settlements, 2304
+synthetic micro-USD spent, no overrun and no outstanding reservation.
+Control time improved in this comparison, while receipt P95 increased.
+These are single-run observations about local SQLite contention, not
+Cloudflare D1 or warehouse latency measurements.
 
 ### Compare two client cohorts
 

@@ -77,12 +77,15 @@ export function openPostgresSqliteControl(path: string): { db: D1Database; close
     try { connection.exec(sql); }
     finally { internalTransaction = false; }
   };
-  const execute = (command: Command, budget: { bytes: number; rows: number }): D1Result => {
+  const execute = (command: Command, budget: { bytes: number; rows: number }, first: boolean): D1Result => {
     const statement = connection.prepare(command.sql) as NativeStatement;
     try {
       // SQLite's own parser identifies the statement, including trigger bodies
       // and quoted semicolons. Reject silently ignored trailing statements.
       if (statement.sourceSQL.trim() !== command.sql.trim()) fail();
+      // Compile the first statement without holding the writer lock. Later
+      // statements can depend on earlier writes, so compile them in order.
+      if (first) transaction("BEGIN IMMEDIATE");
       const results: Record<string, D1Value>[] = [];
       for (const row of statement.iterate(...command.values)) {
         const result: Record<string, D1Value> = Object.create(null);
@@ -107,9 +110,9 @@ export function openPostgresSqliteControl(path: string): { db: D1Database; close
   const atomic = (commands: Command[], validate?: (results: D1Result[]) => void) => {
     if (closed || connection.isTransaction || commands.length < 1 || commands.length > 100) fail();
     try {
-      transaction("BEGIN IMMEDIATE");
       const budget = { bytes: 0, rows: 0 };
-      const results = commands.map(command => execute(command, budget));
+      const results: D1Result[] = [];
+      for (const command of commands) results.push(execute(command, budget, results.length === 0));
       validate?.(results);
       transaction("COMMIT");
       return results;

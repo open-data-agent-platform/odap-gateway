@@ -132,9 +132,13 @@ credentials, or configures an administrator. Provisioning and schema upgrades
 still require their own approval. No production database has been migrated.
 
 Transactions use WAL, FULL synchronization and foreign keys, with a 250 ms busy
-timeout and no automatic retries. Each operation/batch takes a short immediate
-write transaction, including reads; the synchronous binding is for bounded
-control queries, not analytic scans. Batches are atomic, limited to 100 owned
+timeout and no automatic retries. The binding compiles the first statement
+before acquiring the writer lock. It executes and closes each statement inside
+one immediate transaction, including reads, and compiles later statements
+in order so they can use earlier changes. A failed lock attempt discards the
+compiled statement; a close failure before commit rolls back the operation.
+This synchronous binding is for bounded control queries, not analytic scans.
+Batches are atomic, limited to 100 owned
 statements, 10,000 output rows and 8 MiB of output across the batch. SQL is bounded
 to 65,536 characters, individual text/blob bindings to 1 MiB. Bound data stays
 separate from SQL. Unsafe integer results, transaction/connection escape commands,

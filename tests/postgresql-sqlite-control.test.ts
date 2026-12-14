@@ -1,7 +1,7 @@
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { beforeEach, afterEach, describe, expect, it } from "vitest";
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { openPostgresSqliteControl } from "../integrations/postgresql/sqlite-control";
 import { initializePostgresLocalFixture } from "./fixtures/postgresql-local-store";
 import { seedPostgresControl, pgAccess, publishPostgresFixture, approvePostgresFixture } from "./fixtures/postgresql-control";
@@ -21,7 +21,59 @@ beforeEach(async () => {
 });
 afterEach(async () => { store?.close(); await rm(directory, { recursive: true, force: true }); });
 
+function traceStatement(sql: string, failClose = false) {
+  const events: string[] = [];
+  const prepare = DatabaseSync.prototype.prepare;
+  const spy = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (this: InstanceType<typeof DatabaseSync>, query) {
+    const statement = prepare.call(this, query) as ReturnType<typeof prepare> & { close(): void };
+    if (query === sql) {
+      events.push(this.isTransaction ? "prepare inside" : "prepare outside");
+      const close = statement.close.bind(statement);
+      statement.close = () => {
+        events.push(this.isTransaction ? "close inside" : "close outside");
+        close();
+        if (failClose) throw new Error("synthetic close failure");
+      };
+    }
+    return statement;
+  });
+  return { events, restore: () => spy.mockRestore() };
+}
+
 describe("Node SQLite binding semantics", () => {
+  it("releases the compiled statement on a busy writer and compiles again on explicit retry", async () => {
+    const sql = "INSERT INTO control_tenants VALUES('once','Once') RETURNING id";
+    const insert = store.db.prepare(sql);
+    const writer = new DatabaseSync(path);
+    const trace = traceStatement(sql);
+    try {
+      writer.exec("BEGIN IMMEDIATE");
+      try {
+        await expect(insert.first("id")).rejects.toThrow("operation unavailable");
+        expect(trace.events).toEqual(["prepare outside", "close outside"]);
+      } finally { writer.exec("ROLLBACK"); }
+      expect(await insert.first("id")).toBe("once");
+      expect(trace.events).toEqual(["prepare outside", "close outside", "prepare outside", "close inside"]);
+    } finally { trace.restore(); writer.close(); }
+  });
+  it("rolls back on statement close failure before reporting an error", async () => {
+    const sql = "INSERT INTO control_tenants VALUES('one','One')";
+    const trace = traceStatement(sql, true);
+    try {
+      await expect.soft(store.db.prepare(sql).run()).rejects.toThrow(/^PostgreSQL local control store operation unavailable$/);
+    } finally { trace.restore(); }
+    store.close(); store = openPostgresSqliteControl(path);
+    expect(await store.db.prepare("SELECT COUNT(*) AS n FROM control_tenants").first("n")).toBe(0);
+    expect(trace.events).toEqual(["prepare outside", "close inside"]);
+  });
+  it("compiles dependent statements in order and rolls back a failed batch including its temporary table", async () => {
+    const batch = () => ["CREATE TEMP TABLE counter (n INTEGER PRIMARY KEY)", "INSERT INTO counter VALUES(9)",
+      "SELECT n FROM counter"].map(sql => store.db.prepare(sql));
+    await expect(store.db.batch!([...batch(), store.db.prepare("INSERT INTO counter VALUES(9)")]))
+      .rejects.toThrow("operation unavailable");
+    const result = await store.db.batch!(batch());
+    expect(result[2].results).toEqual([{ n: 9 }]);
+  });
   it("keeps bound data separate from SQL and preserves false zero null exact text and blobs", async () => {
     const statement = store.db.prepare("SELECT ? AS value"), bytes = new Uint8Array([0, 255]).buffer;
     expect(await statement.bind("'; DROP TABLE control_tenants; --").first()).toEqual({ value: "'; DROP TABLE control_tenants; --" });
