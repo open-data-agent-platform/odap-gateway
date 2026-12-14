@@ -599,7 +599,14 @@ Exit 1 reports counts of claims found only in the reference, only in the
 restore, or with different recorded values for the same tenant and intent.
 Comparison includes the recorded actor/time, byte cap, delegation audience
 and body digest, job address, action tag, pending receipt ID, action digest
-and contract ID. It does not emit those values. Exit 0 means only that
+and contract ID. It recomputes the job ID and action tag. For delegated
+claims it also checks the admission against the intent, compares the
+retained reservation, rate and job limit, and recomputes the byte ceiling
+as `min(job limit, floor(reserved micro-USD * 2^40 / micro-USD per TiB))`.
+An inconsistent ceiling invalidates the comparison even if both copies
+agree. This does not establish the original price or verify the compiled
+body. Older non-delegated claims may retain an unknown ceiling.
+The tool does not emit those values. Exit 0 means only that
 these rows match, including two empty ledgers. Exit 2 gives no comparison.
 No exit code establishes reference freshness, verifies a warehouse submission
 or authorizes replay, cancellation, a budget refund or API traffic.

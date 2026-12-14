@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { prepareIntentJob } from "../lib/bigquery-job-storage";
 import { readDelegatedBilling, reconcileDelegatedBill } from "../lib/delegated-billing";
 import { observeDelegatedClaim, readDelegatedRecovery } from "../lib/delegated-job-recovery";
 import { readEvidenceCoverage } from "../lib/evidence-coverage";
@@ -140,6 +141,72 @@ describe("delegated point-in-time restore", () => {
     const old = join(dir,"old-schema.sqlite");
     await jobSqlite(old,"setup-v6");
     expect(await compareClaims(old,source,2)).toBeNull();
+  });
+
+  describe("prepared claim terms", () => {
+    const unpin = "DROP TRIGGER bigquery_binding_no_update";
+    const unclaim = "DROP TRIGGER dispatch_claim_no_update";
+    const editAdmission = "DROP TRIGGER delegated_admission_no_update";
+
+    async function altered(name: string, statements: string[]) {
+      const file = snapshots("terms-" + name);
+      await copyFile(snapshots("attempted"),file,constants.COPYFILE_EXCL);
+      for (const statement of statements) await jobSqlite(file,"run",statement);
+      return file;
+    }
+
+    it.each([
+      ["cap",[unclaim,"UPDATE dispatch_claims SET maximum_bytes_billed=maximum_bytes_billed+1"]],
+      ["missing rate",[unpin,"UPDATE bigquery_job_bindings SET prepared_rate=NULL"]],
+      ["zero rate",[unpin,"UPDATE bigquery_job_bindings SET prepared_rate=0"]],
+      ["fractional rate",[unpin,"UPDATE bigquery_job_bindings SET prepared_rate=5000000.5"]],
+      ["unsafe limit",[unpin,"UPDATE bigquery_job_bindings SET prepared_byte_limit=9007199254740992"]],
+      ["binding limit",[unpin,"UPDATE bigquery_job_bindings SET prepared_byte_limit=1"]],
+      ["reservation",[unpin,"UPDATE bigquery_job_bindings SET prepared_reserved_units=160,prepared_rate=10000000"]],
+      ["action tag",[unpin,"UPDATE bigquery_job_bindings SET action_tag=lower(hex(zeroblob(24)))"]],
+      ["audience",[editAdmission,"UPDATE delegated_admissions SET audience='other'"]],
+      ["principal",[editAdmission,"UPDATE delegated_admissions SET requested_by='other'"]],
+      ["missing admission",["DROP TRIGGER delegated_admission_no_delete","DELETE FROM delegated_admissions"]]
+    ] as [string,string[]][])("rejects two identically inconsistent copies: %s", async (name,statements) => {
+      const changed = await altered(name,statements), duplicate = snapshots("duplicate-" + name);
+      await copyFile(changed,duplicate,constants.COPYFILE_EXCL);
+      expect(await compareClaims(changed,duplicate,2)).toBeNull();
+    });
+
+    it("reports changed preparation even if the job limit did not bind", async () => {
+      const changed = await altered("higher",[unpin,"UPDATE bigquery_job_bindings SET prepared_byte_limit=100000001"]);
+      expect(await compareClaims(snapshots("attempted"),changed,1)).toMatchObject({ changed:1, retryAuthorized:false });
+    });
+
+    it("uses the lower of the job limit and the exact integer quotient", async () => {
+      const limited = await altered("limited",[unpin,unclaim,"UPDATE bigquery_job_bindings SET prepared_byte_limit=123",
+        "UPDATE dispatch_claims SET maximum_bytes_billed=123"]);
+      const units = Number.MAX_SAFE_INTEGER, rate = 2 ** 40 + 10000;
+      const floor = Number((BigInt(units) << 40n) / BigInt(rate));
+      expect(Math.floor(units * 2 ** 40 / rate)).toBe(floor + 1);
+      const exact = await altered("exact",[unpin,unclaim,"DROP TRIGGER intent_no_update",
+        `UPDATE execution_intents SET reserved_units=${units} WHERE id IN (SELECT intent_id FROM dispatch_claims)`,
+        `UPDATE bigquery_job_bindings SET prepared_reserved_units=${units},prepared_rate=${rate},prepared_byte_limit=${units}`,
+        `UPDATE dispatch_claims SET maximum_bytes_billed=${floor}`]);
+      expect(await compareClaims(limited,exact,1)).toMatchObject({ changed:1 });
+      await jobSqlite(exact,"run","UPDATE dispatch_claims SET maximum_bytes_billed=maximum_bytes_billed+1");
+      expect(await compareClaims(limited,exact,2)).toBeNull();
+    });
+
+    it("keeps legacy unknown ceilings distinct and rejects stray delegated pricing", async () => {
+      const file = snapshots("direct"), legacy = snapshots("legacy");
+      await jobSqlite(file,"setup");
+      const owner = { db:jobDatabase(() => file),tenantId:"t",principalId:"owner" };
+      await prepareIntentJob(owner,"i",{BIGQUERY_PROJECT_ID:"demo-project",BIGQUERY_LOCATION:"US"});
+      await jobSqlite(file,"run","INSERT INTO dispatch_claims(tenant_id,intent_id,claimed_by,maximum_bytes_billed) VALUES('t','i','owner',128)");
+      await copyFile(file,legacy,constants.COPYFILE_EXCL);
+      await jobSqlite(legacy,"run",unclaim);
+      await jobSqlite(legacy,"run","UPDATE dispatch_claims SET maximum_bytes_billed=NULL");
+      expect(await compareClaims(file,legacy,1)).toMatchObject({ changed:1 });
+      await jobSqlite(file,"run",unpin);
+      await jobSqlite(file,"run","UPDATE bigquery_job_bindings SET prepared_rate=1");
+      expect(await compareClaims(file,legacy,2)).toBeNull();
+    });
   });
 
   it.each(["pending","settled"] as const)("restores the %s snapshot with no provider call or write", async phase => {

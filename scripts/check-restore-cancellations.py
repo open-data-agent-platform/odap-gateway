@@ -1,14 +1,13 @@
 """Compare recorded cancellation requests in two detached Gateway snapshots."""
 import argparse
 from datetime import datetime
-import hashlib
 import json
 from pathlib import Path
 import re
 import sqlite3
 import sys
 
-from restore_snapshot import distinct_snapshots, open_snapshot
+from restore_snapshot import distinct_snapshots, job_identity, open_snapshot
 
 
 MAX_ROWS = 10000
@@ -27,10 +26,6 @@ def timestamp(value):
     if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", value, re.ASCII):
         raise ValueError("invalid chronology")
     return datetime.fromisoformat(value[:-1] + "+00:00")
-
-
-def identity(*fields):
-    return hashlib.sha256(json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def requests(path, tenant):
@@ -65,9 +60,9 @@ def requests(path, tenant):
                 or not re.fullmatch(r"[a-z0-9-]{1,64}", location, re.IGNORECASE | re.ASCII)
                 or claim_audience != binding_audience):
             raise ValueError("inconsistent claim binding")
-        expected_job = "odap_" + identity("odap.job.v1", tenant, intent)
+        expected_job, expected_tag = job_identity(tenant, intent, action)
         if (job != expected_job or requested_job != job or receipt != "pending_" + job
-                or tag != identity("odap.action.v1", job, action)[:48]
+                or tag != expected_tag
                 or timestamp(at) < timestamp(claimed_at)):
             raise ValueError("inconsistent request binding")
         if claim_audience is None:

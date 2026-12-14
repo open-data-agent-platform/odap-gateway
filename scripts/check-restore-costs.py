@@ -1,14 +1,13 @@
 """Compare recorded SQL/model/tool accounting in two detached Gateway snapshots."""
 import argparse
 from datetime import datetime, timedelta
-import hashlib
 import json
 from pathlib import Path
 import re
 import sqlite3
 import sys
 
-from restore_snapshot import distinct_snapshots, open_snapshot
+from restore_snapshot import distinct_snapshots, job_identity, open_snapshot
 
 
 MAX_ROWS = 10000
@@ -53,11 +52,6 @@ def unique(rows, column):
         raise ValueError("duplicate binding")
 
 
-def job_digest(*fields):
-    raw = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
 def validate_jobs(db, tables, tenant):
     jobs, claims = tables["bigquery_job_bindings"], tables["dispatch_claims"]
     bills, settlements = tables["bigquery_billing_evidence"], tables["cost_settlements"]
@@ -66,8 +60,7 @@ def validate_jobs(db, tables, tenant):
     if not bills.keys() <= claims.keys() <= jobs.keys() <= intents.keys() or not bills.keys() <= settlements.keys():
         raise ValueError("unbound job evidence")
     for key, job in jobs.items():
-        expected = "odap_" + job_digest("odap.job.v1", tenant, key)
-        tag = job_digest("odap.action.v1", expected, intents[key]["action_digest"])[:48]
+        expected, tag = job_identity(tenant, key, intents[key]["action_digest"])
         if job["job_id"] != expected or job["action_tag"] != tag or job["receipt_id"] != "pending_" + expected:
             raise ValueError("inconsistent job binding")
     outcomes = {}

@@ -1,7 +1,18 @@
 """Read detached rollback-mode SQLite snapshots without creating sidecars."""
 from contextlib import closing, contextmanager
+import hashlib
+import json
 from pathlib import Path
 import sqlite3
+
+
+def job_identity(tenant, intent, action):
+    def digest(*fields):
+        raw = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    job = "odap_" + digest("odap.job.v1", tenant, intent)
+    return job, digest("odap.action.v1", job, action)[:48]
 
 
 def distinct_snapshots(restored, reference):
