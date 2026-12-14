@@ -85,6 +85,12 @@ browser storage, and no download starts until requested. A saved file remains
 the user's private copy; hiding the page cannot retract it. Every reread uses
 the authenticated owner endpoint, with no provider contact or accounting write.
 
+If a read is interrupted, discard the partial response. Read the stored
+export again for the same tenant and intent. Do not resubmit the job or
+repeat billing. A new read still requires current owner access. Compare
+the result to the original independently retained pin when recovering a
+specific historical export.
+
 ### Local MCP settled evidence tool
 
 The existing local MCP profile also exposes `odap_settled_evidence` with only
@@ -346,6 +352,37 @@ a valid pinned snapshot may still have pending holds. The two profiles do
 not establish disjoint provider charges, a common capture time, or complete
 workflow cost. A later auxiliary settlement needs a newly retained bundle
 and inventory pin; preserve the original pair for historical verification.
+
+### Locate incomplete transfers
+
+Prefix either pinned inventory command with `--diagnose-transfers`. Keep
+all paths in their original positions, including the intended local paths
+for missing files. Use the original inventory and its independent pin.
+
+```sh
+npm run --silent evidence:verify -- --diagnose-transfers --pinned-inventory inventory.sha256 pins.jsonl TENANT first.json second.json
+npm run --silent evidence:verify -- --diagnose-transfers --paired-inventory inventory.sha256 pairs.jsonl TENANT sql1.json aux1.json sql2.json aux2.json
+```
+
+After checking the inventory pin, row format, unique intents and argument
+count, the verifier checks each supplied file against its digest. Unreadable,
+oversized, invalid UTF-8 or nonmatching files produce exit 1, empty stdout
+and a single diagnostic on stderr, for example:
+
+```json
+{"error":"transfer_mismatch","sqlLines":[2],"auxiliaryLines":[1,2]}
+```
+
+Both arrays use **one-based inventory line numbers**, not argument offsets.
+Here the second SQL file and both auxiliary files need attention. A mismatch
+can also mean the wrong order or a different export version. Check the
+order and recover exact copies from the original source. Do not replace
+the pins to match the files. The command never fetches or repairs data.
+
+With no transfer mismatch the verifier reads the files again and runs the
+full inventory checks, including scope, chronology and cross-file bindings.
+Only full success emits the normal report. A bad inventory or a failed
+evidence check is not a list of files to download.
 
 ## Cancellation with a nonzero bill
 

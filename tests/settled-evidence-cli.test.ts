@@ -79,6 +79,73 @@ describe("detached file verifier", () => {
     await expect(check(paths[0], paths[0])).rejects.toMatchObject({ code: 1, stdout: "" });
   });
 
+  it("locates interrupted SQL transfers by line and verifies the entire recovered set", async () => {
+    const list = join(dir, "recover.jsonl"), retained = list + ".sha256";
+    const paths: string[] = [], lines: string[] = [], originals: string[] = [];
+    for (const id of ["private-first", "private-middle", "private-last"]) {
+      const text = canonicalControlJson(await settlement(id));
+      originals.push(text);
+      paths.push(join(dir, id + ".json"));
+      lines.push(JSON.stringify([id, await sha256Text(text), null]));
+    }
+    const inventory = lines.join("\r\n") + "\r\n";
+    await writeFile(list, inventory);
+    await writeFile(retained, await sha256Text(inventory));
+    const check = (tenant = "t") => invoke("--diagnose-transfers", "--pinned-inventory", retained, list, tenant, ...paths);
+    await writeFile(paths[0], originals[0].slice(0, -1));
+    await writeFile(paths[1], originals[1]);
+    const mismatch = (sqlLines: number[]) => ({ code: 1, stdout: "",
+      stderr: JSON.stringify({ error: "transfer_mismatch", sqlLines, auxiliaryLines: [] }) + "\n" });
+    await expect(check()).rejects.toMatchObject(mismatch([1, 3]));
+    expect(await readFile(paths[0], "utf8")).toBe(originals[0].slice(0, -1));
+    await writeFile(paths[0], originals[0]);
+    await writeFile(paths[2], originals[1]);
+    await expect(check()).rejects.toMatchObject(mismatch([3]));
+    await writeFile(paths[2], originals[2]);
+    const normal = await invoke("--pinned-inventory", retained, list, "t", ...paths);
+    expect(await check()).toMatchObject({ stdout: normal.stdout, stderr: "" });
+    expect(JSON.parse(normal.stdout).verified).toBe(3);
+    await expect(check("other")).rejects.toMatchObject({ code: 1, stdout: "", stderr: "Evidence scope mismatch\n" });
+  });
+
+  it("requires a complete pinned manifest before reporting transfer positions", async () => {
+    const list = join(dir, "preflight.jsonl"), retained = list + ".sha256";
+    const absent = join(dir, "not-downloaded.json");
+    const row = JSON.stringify(["one", (await readFile(pin, "utf8")).trim(), null]);
+    const check = (...files: string[]) => invoke("--diagnose-transfers", "--pinned-inventory", retained, list, "t", ...files);
+    await writeFile(list, row);
+    await writeFile(retained, await sha256Text(row + "\n"));
+    await expect(check(absent)).rejects.toMatchObject({ code: 1, stdout: "", stderr: "Inventory checksum mismatch\n" });
+    for (const text of [row, row + "\n" + row, row + "\n[", row + '\n["two","bad",null]']) {
+      await writeFile(list, text);
+      await writeFile(retained, await sha256Text(text));
+      await expect(check(absent, absent)).rejects.toMatchObject({ code: 1, stdout: "", stderr: "Unreadable or invalid evidence input\n" });
+    }
+    for (const args of [["--inventory", list, "t", absent], [bundle, "t", "i", pin], []])
+      await expect(invoke("--diagnose-transfers", ...args)).rejects.toMatchObject({ code: 2, stdout: "" });
+    await expect(check(...Array(101).fill(absent))).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
+
+  it("identifies unreadable SQL and auxiliary transfers independently within the same pair", async () => {
+    const list = join(dir, "partial-pairs.jsonl"), retained = list + ".sha256";
+    const files = ["sql-a", "cost-a", "sql-b", "cost-b"].map(name => join(dir, name));
+    const rows = [];
+    for (const id of ["a", "b"]) {
+      const sql = await settlement(id), aux = auxiliaryEvidence();
+      Object.assign(aux.intent, sql.intent);
+      const text = canonicalControlJson(sql);
+      if (id === "a") await writeFile(files[0], text);
+      rows.push(JSON.stringify([id, await sha256Text(text), null, await sha256Text(canonicalControlJson(aux))]));
+    }
+    await writeFile(list, rows.join("\n"));
+    await writeFile(retained, await sha256Text(rows.join("\n")));
+    await writeFile(files[1], new Uint8Array([0xff]));
+    await writeFile(files[2], Buffer.alloc(4 * 1024 * 1024 + 1));
+    await expect(invoke("--diagnose-transfers", "--paired-inventory", retained, list, "t", ...files))
+      .rejects.toMatchObject({ code: 1, stdout: "",
+        stderr: '{"error":"transfer_mismatch","sqlLines":[2],"auxiliaryLines":[1,2]}\n' });
+  });
+
   it.each(["bill", "contract", "reservation"])("rejects reused %s across individually pinned settlements", async field => {
     const one = await settlement("one"), two = await settlement("two");
     if (field === "bill") two.bill.reference = one.bill.reference;
@@ -93,6 +160,9 @@ describe("detached file verifier", () => {
     }
     await writeFile(list, lines.join("\n"));
     await expect(invoke("--inventory", list, "t", ...paths)).rejects.toMatchObject({ code: 1, stdout: "" });
+    await writeFile(list + ".sha256", await sha256Text(lines.join("\n")));
+    await expect(invoke("--diagnose-transfers", "--pinned-inventory", list + ".sha256", list, "t", ...paths))
+      .rejects.toMatchObject({ code: 1, stdout: "", stderr: "Unreadable or invalid evidence input\n" });
   });
 
   it("checks paired SQL and auxiliary inventories without merging charge domains", async () => {
@@ -126,6 +196,8 @@ describe("detached file verifier", () => {
     };
     const run = (...paths: string[]) => invoke("--paired-inventory", retained, list, "t", ...paths);
     const inventoryDigest = await save(next);
+    const diagnose = () => invoke("--diagnose-transfers", "--paired-inventory", retained, list, "t", ...files);
+    expect((await diagnose()).stdout).toBe((await run(...files)).stdout);
     expect(JSON.parse((await run(...files)).stdout)).toEqual({
       scope: "listed-settlements-and-recorded-components-only", verified: 2, inventoryDigest,
       outcomes: { cancelled: 2, failed: 0, succeeded: 0 }, sqlActualMicroUsd: "17",
@@ -202,6 +274,9 @@ describe("detached file verifier", () => {
     expect(JSON.parse((await run()).stdout).auxiliary).toMatchObject({ pendingComponents: 1, pendingReservedMicroUsd: "30" });
     await settleAuxiliaryCost(owner, reservation.id, bill);
     const late = await capture();
+    await expect(invoke("--diagnose-transfers", "--paired-inventory", retained, list, "t", sqlPath, auxPath))
+      .rejects.toMatchObject({ code: 1, stdout: "",
+        stderr: '{"error":"transfer_mismatch","sqlLines":[],"auxiliaryLines":[1]}\n' });
     await expect(run()).rejects.toMatchObject({ code: 1, stdout: "", stderr: "Evidence checksum mismatch\n" });
     await pinList(["i", sql.digest, null, late]);
     expect(JSON.parse((await run()).stdout).auxiliary).toMatchObject({

@@ -34,6 +34,33 @@ export function settledEvidenceRequestCases(fixture: () => CancellationFixture) 
     expect(r.headers.get("Cache-Control")).toBe("no-store");
   };
   describe("authenticated settled evidence export", { timeout: 30000 }, () => {
+    it("withholds a truncated download until an explicit read recovers the exact settled export", async () => {
+      const f = fixture();
+      await settleEvidenceFixture(f, "invalidQuery", 12);
+      const expected = await exportSettledEvidence(f.owner, f.intentId, f.audience);
+      if (!expected) throw new Error("Missing test export");
+      const ledger = () => f.first(`SELECT reserved_units,spent_units,overrun_units,
+        (SELECT count(*) FROM dispatch_claims) claims, (SELECT count(*) FROM cost_settlements) settlements,
+        (SELECT count(*) FROM evidence_receipts) receipts, (SELECT count(*) FROM control_object_events) events
+        FROM control_budgets WHERE tenant_id='t' AND id='b'`);
+      const before = await ledger();
+      expect(before).toMatchObject({ claims: 1, settlements: 1, receipts: 2, spent_units: 12 });
+      const result = await response();
+      expect(result.status).toBe(200);
+      const bytes = new Uint8Array(await result.arrayBuffer());
+      const read = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(bytes.slice(0, bytes.length / 2)))
+        .mockImplementation(() => response());
+      const inspect = () => inspectSettledEvidence("t", f.intentId, new AbortController().signal, read);
+      expect(await inspect()).toEqual({ state: "unavailable" });
+      expect(read).toHaveBeenCalledTimes(1);
+      const recovered = await inspect();
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(read.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "GET"]);
+      expect(recovered).toMatchObject({ state: "ready", report: {
+        outcome: "failed", actualMicroUsd: 12, json: expected.json, digest: expected.digest
+      } });
+      expect(await ledger()).toEqual(before);
+    });
     it("feeds the owner download without changing bytes and rechecks access on reread", async () => {
       const f = fixture(); await settleEvidenceFixture(f, "stopped", 12);
       const expected = await exportSettledEvidence(f.owner, f.intentId, f.audience);

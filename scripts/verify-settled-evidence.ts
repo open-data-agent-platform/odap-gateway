@@ -5,8 +5,8 @@ import { readEvidenceText as readText } from "./evidence-input";
 
 const usage = "Usage: verify-settled-evidence <bundle.json> <tenant> <intent> <expected.sha256> [--audience <expected-audience>]\n" +
   "   or: verify-settled-evidence --inventory <pins.jsonl> <tenant> <bundle.json> ...\n" +
-  "   or: verify-settled-evidence --pinned-inventory <expected.sha256> <pins.jsonl> <tenant> <bundle.json> ...\n" +
-  "   or: verify-settled-evidence --paired-inventory <expected.sha256> <pins.jsonl> <tenant> <sql.json> <aux.json> ...";
+  "   or: verify-settled-evidence [--diagnose-transfers] --pinned-inventory <expected.sha256> <pins.jsonl> <tenant> <bundle.json> ...\n" +
+  "   or: verify-settled-evidence [--diagnose-transfers] --paired-inventory <expected.sha256> <pins.jsonl> <tenant> <sql.json> <aux.json> ...";
 
 async function readPin(path: string) {
   const pin = await readText(path, 128);
@@ -27,17 +27,19 @@ function unique<T>(seen: Set<T>, value: T) {
   seen.add(value);
 }
 
-async function verifyInventory(path: string, tenantId: string, files: string[], inventoryDigest?: string, paired = false) {
+type InventoryEntry = {
+  intentId: string; digest: string; audience: string | null; file: string;
+  auxiliary?: { digest: string; file: string };
+};
+
+async function readInventory(path: string, files: string[], paired: boolean, inventoryDigest?: string): Promise<InventoryEntry[]> {
   const text = await readText(path, 65536);
   if (inventoryDigest && await sha256Text(text) !== inventoryDigest) throw new Error("Inventory checksum mismatch");
   const lines = text.replace(/\r?\n$/, "").split(/\r?\n/);
   const stride = paired ? 2 : 1;
   if (lines.length * stride !== files.length) throw new Error("Inventory count mismatch");
-  const seen = new Set<string>(), contracts = new Set<string>(), reservations = new Set<string>(), bills = new Set<string>();
-  const components = new Set<string>(), operations = new Set<string>(), auxiliaryBills = new Set<string>(), events = new Set<number>();
-  const outcomes = { succeeded: 0, failed: 0, cancelled: 0 };
-  let total = 0n, auxiliaryActual = 0n, pendingReserved = 0n, intentsWithPendingComponents = 0;
-  for (const [index, line] of lines.entries()) {
+  const seen = new Set<string>();
+  return lines.map((line, index) => {
     // Only caller-supplied paths are opened. The retained inventory supplies scope and pins.
     const entry: unknown = JSON.parse(line);
     if (!Array.isArray(entry) || entry.length !== (paired ? 4 : 3)) throw new Error("Invalid inventory");
@@ -47,7 +49,35 @@ async function verifyInventory(path: string, tenantId: string, files: string[], 
         (paired && (typeof auxiliaryDigest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(auxiliaryDigest))) ||
         !(audience === null || (typeof audience === "string" && audience.trim()))) throw new Error("Invalid inventory");
     unique(seen, intentId);
-    const json = await readText(files[index * stride], settledEvidenceMaxBytes);
+    return { intentId, digest, audience, file: files[index * stride],
+      auxiliary: paired ? { digest: auxiliaryDigest, file: files[index * stride + 1] } : undefined };
+  });
+}
+
+async function matchesTransfer(input: { file: string; digest: string }, limit: number) {
+  try {
+    return await sha256Text(await readText(input.file, limit)) === input.digest;
+  } catch {
+    return false;
+  }
+}
+
+async function diagnoseTransfers(entries: InventoryEntry[]) {
+  const sqlLines: number[] = [], auxiliaryLines: number[] = [];
+  for (const [index, entry] of entries.entries()) {
+    if (!await matchesTransfer(entry, settledEvidenceMaxBytes)) sqlLines.push(index + 1);
+    if (entry.auxiliary && !await matchesTransfer(entry.auxiliary, auxiliaryCostMaxBytes)) auxiliaryLines.push(index + 1);
+  }
+  if (sqlLines.length || auxiliaryLines.length) return { error: "transfer_mismatch", sqlLines, auxiliaryLines };
+}
+
+async function verifyInventory(entries: InventoryEntry[], tenantId: string, paired: boolean, inventoryDigest?: string) {
+  const contracts = new Set<string>(), reservations = new Set<string>(), bills = new Set<string>();
+  const components = new Set<string>(), operations = new Set<string>(), auxiliaryBills = new Set<string>(), events = new Set<number>();
+  const outcomes = { succeeded: 0, failed: 0, cancelled: 0 };
+  let total = 0n, auxiliaryActual = 0n, pendingReserved = 0n, intentsWithPendingComponents = 0;
+  for (const { intentId, digest, audience, file, auxiliary: pair } of entries) {
+    const json = await readText(file, settledEvidenceMaxBytes);
     const report = await verifySettledEvidence(json, { tenantId, intentId, audience: audience ?? undefined }, digest);
     if (audience === null && report.delegation) throw new Error("Evidence scope mismatch");
     // Use only the exact canonical bytes already checked by each profile verifier.
@@ -61,8 +91,9 @@ async function verifyInventory(path: string, tenantId: string, files: string[], 
     else throw new Error("Invalid outcome");
     total += BigInt(report.actualMicroUsd);
     if (!paired) continue;
-    const auxiliaryJson = await readText(files[index * stride + 1], auxiliaryCostMaxBytes);
-    const costs = await verifyAuxiliaryCostEvidence(auxiliaryJson, { tenantId, intentId }, auxiliaryDigest);
+    if (!pair) throw new Error("Missing auxiliary input");
+    const auxiliaryJson = await readText(pair.file, auxiliaryCostMaxBytes);
+    const costs = await verifyAuxiliaryCostEvidence(auxiliaryJson, { tenantId, intentId }, pair.digest);
     const auxiliary: { intent: Intent; components: Component[] } = JSON.parse(auxiliaryJson);
     for (const key of ["contractId", "principalId", "reservationId", "actionDigest"] as const) {
       if (sql.intent[key] !== auxiliary.intent[key]) throw new Error("Evidence scope mismatch");
@@ -78,14 +109,14 @@ async function verifyInventory(path: string, tenantId: string, files: string[], 
     pendingReserved += BigInt(costs.pendingReservedMicroUsd);
   }
   if (paired) return {
-    scope: "listed-settlements-and-recorded-components-only", verified: seen.size, outcomes, inventoryDigest,
+    scope: "listed-settlements-and-recorded-components-only", verified: entries.length, outcomes, inventoryDigest,
     sqlActualMicroUsd: total.toString(),
     auxiliary: { recordedComponents: components.size, settledComponents: auxiliaryBills.size,
       pendingComponents: components.size - auxiliaryBills.size, intentsWithPendingComponents,
       settledActualMicroUsd: auxiliaryActual.toString(), pendingReservedMicroUsd: pendingReserved.toString() },
     completeWorkflowCost: false, issuerAuthenticated: false, archiveCompletenessVerified: false
   };
-  return { scope: "listed-settlements-only", verified: seen.size, outcomes, totalMicroUsd: total.toString(),
+  return { scope: "listed-settlements-only", verified: entries.length, outcomes, totalMicroUsd: total.toString(),
     inventoryDigest,
     issuerAuthenticated: false, archiveCompletenessVerified: false };
 }
@@ -95,9 +126,16 @@ async function main(args: string[]) {
     console.log(usage);
     return;
   }
+  const diagnose = args[0] === "--diagnose-transfers";
+  if (diagnose) args = args.slice(1);
   const paired = args[0] === "--paired-inventory";
-  if (args[0] === "--inventory" || args[0] === "--pinned-inventory" || paired) {
-    const pinned = paired || args[0] === "--pinned-inventory";
+  const pinned = paired || args[0] === "--pinned-inventory";
+  if (diagnose && !pinned) {
+    console.error(usage);
+    process.exitCode = 2;
+    return;
+  }
+  if (args[0] === "--inventory" || pinned) {
     const [list, tenant, ...files] = args.slice(pinned ? 2 : 1);
     if (!files.length || (paired ? files.length > 200 || files.length % 2 !== 0 : files.length > 100) ||
         args.some(v => !v.trim())) {
@@ -105,7 +143,18 @@ async function main(args: string[]) {
       process.exitCode = 2;
       return;
     }
-    console.log(JSON.stringify(await verifyInventory(list, tenant, files, pinned ? await readPin(args[1]) : undefined, paired)));
+    const inventoryDigest = pinned ? await readPin(args[1]) : undefined;
+    const entries = await readInventory(list, files, paired, inventoryDigest);
+    if (diagnose) {
+      const mismatch = await diagnoseTransfers(entries);
+      if (mismatch) {
+        console.error(JSON.stringify(mismatch));
+        process.exitCode = 1;
+        return;
+      }
+    }
+    // A clean transfer scan never substitutes for verification of the bytes read here.
+    console.log(JSON.stringify(await verifyInventory(entries, tenant, paired, inventoryDigest)));
     return;
   }
   if (!(args.length === 4 || (args.length === 6 && args[4] === "--audience")) || args.some(v => !v.trim())) {
