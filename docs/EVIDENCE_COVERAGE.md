@@ -65,13 +65,46 @@ records, independent clients, policy parity or pilot acceptance. Bypass attempts
 are unknown, not zero, without separate traffic records.
 
 For a closed accounting period, append `--require-attribution` as the last
-argument (after any `--traffic` file). Matching counts alone normally exit 0
+argument (after any traffic and inventory files). Matching counts alone normally exit 0
 even when both clients report missing evidence. This option also exits 1
 if either capture has no admissions or any admission lacks an attributed
 settlement. Inspect `attributionGaps.rest` and `attributionGaps.mcp` for
 `noAdmissions` or the affected bucket names. A pending bill is still pending,
 not a confirmed loss. Refusals are not admissions. Empty gap lists do not
 override traffic discrepancies or establish complete traffic or pilot acceptance.
+
+### Check a pinned settlement inventory
+
+Compare both closing captures with the settled SQL files for **all budgets**
+of that tenant. Use the [separately retained inventory digest and manifest](SETTLED_EVIDENCE.md#check-a-retained-set)
+and 1 to 100 bundles in manifest order. Place this option after any traffic
+arguments and before the optional final `--require-attribution`.
+
+```sh
+node dist/evidence/scripts/compare-coverage.js rest.json mcp.json --pinned-inventory inventory.sha256 pins.jsonl TENANT first.json second.json
+```
+
+`inventory.restDelta` and `inventory.mcpDelta` each subtract the capture's
+`attributedSettlements` from the verified file count. For example, two files
+against three attributed settlements give -1. Refusals, pending work,
+unattributed settlements and missing evidence stay in the capture reports
+but outside this comparison. Even with `--baseline`, use the **entire closing
+inventory**: older admissions can settle inside the window.
+
+`inventory.outcomes` comes from the verified files, not the captures.
+With cumulative `--timed-traffic`, the tool also compares the outcome mix
+when both captures are fully attributed and both admission counts, observed
+admissions and verified file count agree. An observed pending admission then
+conflicts with the closed set. `inventory.timedOutcomeDifferences` lists
+differing outcomes, is empty on agreement and is null when not comparable.
+
+Either nonzero delta or a differing outcome sets `inventory.requiresReview`
+and exits 1. In this mode the top-level `requiresReview` also includes
+capture, traffic and requested attribution checks. `countsMatch` still
+compares only the two captures. Invalid pins, scope or files exit 2 with
+no partial output. The tenant argument checks the bundles only. Equal
+aggregates cannot establish record identity, capture provenance, issuer
+authenticity or archive completeness.
 
 ### Reconcile independent observations
 

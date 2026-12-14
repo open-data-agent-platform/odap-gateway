@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildDetachedVerifier } from "./fixtures/detached-verifier";
+import { canonicalControlJson } from "../lib/control-objects";
+import bundle from "./fixtures/settled-job.json";
 
 describe("detached REST and MCP coverage counts", () => {
   let directory: string, invoke: Awaited<ReturnType<typeof buildDetachedVerifier>>;
@@ -46,7 +48,7 @@ describe("detached REST and MCP coverage counts", () => {
   const clientRow = (id: string, kind: string, client: string) => JSON.stringify([id.repeat(64), kind, client]);
   const two = body({ recordedAttempts: 2, admitted: 2, attributedSettlements: 2 });
   const pair = [clientRow("a", "admitted", "clientA"), clientRow("b", "admitted", "clientB")];
-  async function timed(capture: string, rows: unknown[][], baseline = false) {
+  async function timed(capture: string, rows: unknown[][], baseline = false, ...flags: string[]) {
     const end = join(directory, "end.json"), start = join(directory, "start.json");
     const path = join(directory, "timed.jsonl");
     await writeFile(start, body());
@@ -54,8 +56,117 @@ describe("detached REST and MCP coverage counts", () => {
     const pins = baseline ? [body(), body(), capture, capture] : [capture, capture];
     await writeFile(path, [JSON.stringify(pins.map(digest)), ...rows.map((fields, i) =>
       JSON.stringify([i.toString(16).padStart(64, "0"), ...fields]))].join("\n"));
-    return invoke(end, end, ...(baseline ? ["--baseline", start, start] : []), "--timed-traffic", path);
+    return invoke(end, end, ...(baseline ? ["--baseline", start, start] : []), "--timed-traffic", path, ...flags);
   }
+
+  const sql = canonicalControlJson(bundle);
+  const line = JSON.stringify(["i", digest(sql), null]);
+  async function archive(list = line + "\r\n") {
+    const pin = join(directory, "private-pin"), manifest = join(directory, "private-list");
+    const file = join(directory, "private-sql");
+    await writeFile(pin, digest(list) + "\n");
+    await writeFile(manifest, list);
+    await writeFile(file, sql);
+    return ["--pinned-inventory", pin, manifest, "t", file];
+  }
+  async function compare(a: string, b: string, ...flags: string[]) {
+    const left = join(directory, "left"), right = join(directory, "right");
+    await writeFile(left, a);
+    await writeFile(right, b);
+    return invoke(left, right, ...flags);
+  }
+  const one = body({ recordedAttempts: 1, admitted: 1, attributedSettlements: 1 });
+  it("compares pinned settlements only to attributed counts, retaining exclusions and strict mode", async () => {
+    const capture = body({ recordedAttempts: 6, admitted: 5, missingReleaseRefusals: 1,
+      attributedSettlements: 1, pendingBilling: 1, pendingOutcome: 1, missingEvidence: 1, unattributedSettlements: 1 });
+    const flags = await archive();
+    const result = await compare(capture, capture + "\n", ...flags);
+    expect(result.stdout).not.toMatch(/private-|principalId|tenantId|intentId|actualMicroUsd|totalMicroUsd|billingRef/);
+    expect(JSON.parse(result.stdout)).toMatchObject({ countsMatch: true, requiresReview: false, tenantVerified: false, pilotAcceptance: false,
+      rest: { pending: 2, attributedShareOfAdmissions: { numerator: 1, denominator: 5 } },
+      inventory: { scope: "closing-attributed-settlements", inventoryDigest: digest(line + "\r\n"), verified: 1,
+        outcomes: { succeeded: 0, failed: 0, cancelled: 1 }, restDelta: 0, mcpDelta: 0,
+        timedOutcomeDifferences: null, requiresReview: false, archiveCompletenessVerified: false, issuerAuthenticated: false } });
+    const strict = await compare(capture, capture, ...flags, "--require-attribution").catch(e => e);
+    expect(strict.code).toBe(1);
+    expect(JSON.parse(strict.stdout)).toMatchObject({ requiresReview: true, inventory: { requiresReview: false } });
+    expect(JSON.parse(strict.stdout).attributionGaps.rest).toContain("pendingBilling");
+  });
+  it("flags an incomplete archive even when both closing counts agree", async () => {
+    const result = await compare(two, two, ...await archive(), "--require-attribution").catch(e => e);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({ countsMatch: true, requiresReview: true,
+      inventory: { requiresReview: true, restDelta: -1, mcpDelta: -1 } });
+  });
+  it("keeps excess exports and per-side differences visible", async () => {
+    const flags = await archive();
+    for (const [a, b, restDelta, mcpDelta] of [[admitted, one, 1, 0], [one, two, 0, -1], [body(), body(), 1, 1]] as const) {
+      const result = await compare(a, b, ...flags).catch(e => e);
+      expect(result.code).toBe(1);
+      expect(JSON.parse(result.stdout).inventory).toMatchObject({ requiresReview: true, restDelta, mcpDelta });
+    }
+  });
+  it("checks timed outcomes for fully attributed cumulative admissions only", async () => {
+    const flags = await archive();
+    const rows = [["admitted", "succeeded", 5, 9, 1]];
+    const drift = await timed(one, rows, false, ...flags).catch(e => e);
+    expect(drift.code).toBe(1);
+    expect(JSON.parse(drift.stdout)).toMatchObject({ traffic: { requiresReview: false }, inventory: {
+      timedOutcomeDifferences: ["succeeded", "cancelled"], requiresReview: true } });
+    const match = await timed(settled, [["admitted", "cancelled", 0, 0, 1],
+      ["missingReleaseRefusals", "notAdmitted", 1, null, 1]], false, ...flags);
+    expect(JSON.parse(match.stdout).inventory.timedOutcomeDifferences).toEqual([]);
+    const pending = await timed(one, [["admitted", "pending", 1, null, 1]], false, ...flags).catch(e => e);
+    expect(pending.code).toBe(1);
+    expect(JSON.parse(pending.stdout).inventory.timedOutcomeDifferences).toContain("pending");
+    const mixed = body({ recordedAttempts: 2, admitted: 2, pendingBilling: 1, attributedSettlements: 1 });
+    for (const result of [await timed(one, rows, true, ...flags), await timed(mixed, [...rows, ...rows], false, ...flags)]) {
+      expect(JSON.parse(result.stdout).inventory.timedOutcomeDifferences).toBeNull();
+    }
+  });
+  it("checks the entire closing inventory even when a window adds no admissions", async () => {
+    await writeFile(join(directory, "opening"), admitted);
+    const traffic = [JSON.stringify([admitted, admitted, settled, settled].map(digest)), row("missingReleaseRefusals")];
+    await writeFile(join(directory, "recent"), traffic.join("\n"));
+    const result = await compare(settled, settled, "--baseline", "opening", "opening", "--traffic", "recent",
+      ...await archive(), "--require-attribution");
+    expect(JSON.parse(result.stdout)).toMatchObject({ scope: "windowed-traffic",
+      inventory: { verified: 1, restDelta: 0, mcpDelta: 0 }, traffic: { counts: { admitted: 0 } } });
+  });
+  it("does not suppress traffic findings when the settlement inventory matches", async () => {
+    await writeFile(join(directory, "observed"), [header(one, one), row("admitted"), row("unclassified", "b")].join("\n"));
+    const result = await compare(one, one, "--traffic", "observed", ...await archive()).catch(e => e);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({ requiresReview: true,
+      inventory: { requiresReview: false }, traffic: { requiresReview: true } });
+  });
+  it("keeps timed comparisons out of scope when the traffic denominator differs", async () => {
+    const rows = [["admitted", "failed", 1, 1, 1], ["admitted", "cancelled", 1, 2, 1]];
+    const result = await timed(one, rows, false, ...await archive()).catch(e => e);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({ requiresReview: true, traffic: { restDelta: { admitted: 1 } },
+      inventory: { requiresReview: false, timedOutcomeDifferences: null } });
+  });
+  it("rejects wrong tenant, audience, repeated rows and changed pins without partial counts", async () => {
+    const invalid = { code: 2, stdout: "", stderr: "Unreadable or invalid coverage input\n" };
+    const flags = await archive();
+    await expect(compare(one, one, ...flags.map(v => v === "t" ? "peer" : v))).rejects.toMatchObject(invalid);
+    await expect(compare(one, one, ...await archive(JSON.stringify(["i", digest(sql), "private"])))).rejects.toMatchObject(invalid);
+    await expect(compare(one, one, ...await archive(line + "\n" + line), flags[4])).rejects.toMatchObject(invalid);
+    for (const index of [1, 2, 4]) {
+      await archive();
+      await writeFile(flags[index], index === 2 ? line + "\n" : "private");
+      await expect(compare(one, one, ...flags)).rejects.toMatchObject(invalid);
+    }
+  });
+  it("bounds the SQL inventory and rejects ambiguous flags", async () => {
+    const flags = await archive();
+    for (const bad of [flags.slice(0, 4), [...flags, ...flags], [...flags, ""], [...flags, "--traffic", "later"],
+      [...flags, ...Array(100).fill(flags[4])], ["--require-attribution", ...flags]]) {
+      await expect(compare(one, one, ...bad)).rejects.toMatchObject({ code: 2, stdout: "", stderr: expect.stringContaining("Usage:") });
+    }
+  });
+
   it("reports timed traffic with inclusive receipt and exclusive control thresholds", async () => {
     const capture = body({ recordedAttempts: 20, admitted: 20, attributedSettlements: 20 });
     const rows = Array.from({ length: 19 }, () => ["admitted", "succeeded", 299, 5000, 2]);
@@ -199,6 +310,8 @@ describe("detached REST and MCP coverage counts", () => {
   it("keeps zero admissions separate from refusals and unknown bypasses", async () => {
     const data = body({ recordedAttempts: 3, missingReleaseRefusals: 3 });
     const report = JSON.parse((await run(data, data + "\r\n")).stdout);
+    expect(report).not.toHaveProperty("inventory");
+    expect(report).not.toHaveProperty("requiresReview");
     expect(report).toMatchObject({ countsMatch: true, differences: [], bypassAttempts: null,
       tenantVerified: false, policyParityVerified: false, pilotAcceptance: false,
       rest: { attributedShareOfAdmissions: null } });

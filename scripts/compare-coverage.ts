@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { buckets, validReport } from "../lib/coverage-inspection";
 import { readEvidenceText } from "./evidence-input";
+import { loadInventory, verifyInventory } from "./settled-inventory";
 
 async function inventory(path: string) {
   const text = await readEvidenceText(path, 16384);
@@ -123,29 +124,64 @@ async function compareTraffic(path: string, rest: Inventory, mcp: Inventory, mod
   };
 }
 
+async function compareSettlements([pin, list, tenant, ...files]: string[], rest: Inventory, mcp: Inventory,
+  traffic?: Awaited<ReturnType<typeof compareTraffic>>) {
+  const archive = await loadInventory(list, files, false, pin);
+  const { inventoryDigest, outcomes, verified } = await verifyInventory(archive, tenant);
+  const restDelta = verified - rest.counts.attributedSettlements;
+  const mcpDelta = verified - mcp.counts.attributedSettlements;
+
+  // Only a cumulative, fully attributed cohort has a comparable outcome mix.
+  // Older admissions can settle during a window without appearing in its traffic.
+  const observed = traffic?.timings?.outcomes;
+  const comparable = !traffic?.baseline && traffic?.counts.admitted === verified &&
+    restDelta === 0 && mcpDelta === 0 && rest.counts.admitted === verified && mcp.counts.admitted === verified;
+  const expected = { ...outcomes, pending: 0 };
+  const timedOutcomeDifferences = observed && comparable
+    ? (["succeeded", "failed", "cancelled", "pending"] as const).filter(key => observed[key] !== expected[key])
+    : null;
+  return {
+    scope: "closing-attributed-settlements", inventoryDigest, verified, outcomes, restDelta, mcpDelta,
+    timedOutcomeDifferences, requiresReview: restDelta !== 0 || mcpDelta !== 0 || Boolean(timedOutcomeDifferences?.length),
+    archiveCompletenessVerified: false, issuerAuthenticated: false
+  };
+}
+
 async function main(args: string[]) {
-  const usage = "Usage: compare-coverage <rest-body.json> <mcp-text.json> [[--baseline <start-rest> <start-mcp>] (--traffic|--client-traffic|--timed-traffic) <observations.jsonl>] [--require-attribution]";
+  const usage = "Usage: compare-coverage <rest-body.json> <mcp-text.json> " +
+    "[[--baseline <start-rest> <start-mcp>] (--traffic|--client-traffic|--timed-traffic) <observations.jsonl>] " +
+    "[--pinned-inventory <expected.sha256> <pins.jsonl> <tenant> <bundle.json> ...] [--require-attribution]";
   if (args.length === 1 && args[0] === "--help") { console.log(usage); return; }
   const strict = args.at(-1) === "--require-attribution";
   if (strict) args = args.slice(0, -1);
+  const index = args.indexOf("--pinned-inventory", 2);
+  const inputs = index < 0 ? undefined : args.slice(index + 1);
+  if (inputs) args = args.slice(0, index);
   const windowed = args.length === 7 && args[2] === "--baseline";
   const mode = args[windowed ? 5 : 2];
-  if (args.length !== 2 && ((!windowed && args.length !== 4) ||
-      !["--traffic", "--client-traffic", "--timed-traffic"].includes(mode))) {
+  const validTraffic = args.length === 2 || ((windowed || args.length === 4) &&
+    ["--traffic", "--client-traffic", "--timed-traffic"].includes(mode));
+  const validArchive = !inputs || (inputs.length >= 4 && inputs.length <= 103 &&
+    /^[A-Za-z0-9_-]{1,128}$/.test(inputs[2]) && inputs.every(value => value.trim() && !value.startsWith("--")));
+  if (!validTraffic || !validArchive) {
     console.error(usage); process.exitCode = 2; return;
   }
   const rest = await inventory(args[0]), mcp = await inventory(args[1]);
   const traffic = windowed ? await compareTraffic(args[6], rest, mcp, mode, [await inventory(args[3]), await inventory(args[4])])
     : args.length === 4 ? await compareTraffic(args[3], rest, mcp, mode) : undefined;
+  const settlements = inputs && await compareSettlements(inputs, rest, mcp, traffic);
   const differences = keys.filter(key => rest.counts[key] !== mcp.counts[key]);
   const gaps = strict ? { rest: attributionGaps(rest), mcp: attributionGaps(mcp) } : undefined;
+  const requiresReview = Boolean(differences.length || traffic?.requiresReview || settlements?.requiresReview ||
+    gaps?.rest.length || gaps?.mcp.length);
   console.log(JSON.stringify({
-    scope: windowed ? "windowed-traffic" : traffic ? "recorded-counts-and-supplied-traffic" : "recorded-attempt-counts-only",
-    countsMatch: differences.length === 0,
+    scope: windowed ? "windowed-traffic" : traffic ? "recorded-counts-and-supplied-traffic" :
+      settlements ? "recorded-counts-and-settlements" : "recorded-attempt-counts-only",
+    countsMatch: differences.length === 0, inventory: settlements, requiresReview: settlements && requiresReview,
     differences, rest, mcp, attributionGaps: gaps, tenantVerified: false, captureTimeVerified: false,
     policyParityVerified: false, bypassAttempts: traffic?.counts.bypassAttempts ?? null, traffic, pilotAcceptance: false
   }));
-  if (differences.length || traffic?.requiresReview || gaps?.rest.length || gaps?.mcp.length) process.exitCode = 1;
+  if (requiresReview) process.exitCode = 1;
 }
 
 main(process.argv.slice(2)).catch(() => {
