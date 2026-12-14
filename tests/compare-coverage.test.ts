@@ -46,6 +46,45 @@ describe("detached REST and MCP coverage counts", () => {
   const clientRow = (id: string, kind: string, client: string) => JSON.stringify([id.repeat(64), kind, client]);
   const two = body({ recordedAttempts: 2, admitted: 2, attributedSettlements: 2 });
   const pair = [clientRow("a", "admitted", "clientA"), clientRow("b", "admitted", "clientB")];
+  async function timed(capture: string, rows: unknown[][], baseline = false) {
+    const end = join(directory, "end.json"), start = join(directory, "start.json");
+    const path = join(directory, "timed.jsonl");
+    await writeFile(start, body());
+    await writeFile(end, capture);
+    const pins = baseline ? [body(), body(), capture, capture] : [capture, capture];
+    await writeFile(path, [JSON.stringify(pins.map(digest)), ...rows.map((fields, i) =>
+      JSON.stringify([i.toString(16).padStart(64, "0"), ...fields]))].join("\n"));
+    return invoke(end, end, ...(baseline ? ["--baseline", start, start] : []), "--timed-traffic", path);
+  }
+  it("reports timed traffic with inclusive receipt and exclusive control thresholds", async () => {
+    const capture = body({ recordedAttempts: 20, admitted: 20, attributedSettlements: 20 });
+    const rows = Array.from({ length: 19 }, () => ["admitted", "succeeded", 299, 5000, 2]);
+    const result = await timed(capture, [...rows, ["admitted", "failed", 300, 5001, 3]], true);
+    expect(result.stdout).not.toContain("0".repeat(64));
+    expect(JSON.parse(result.stdout).traffic.timings).toEqual({
+      controlMs: { samples: 20, missing: 0, p95: 299, atLeast300: 1 },
+      receiptMs: { samples: 20, missing: 0, p95: 5000, over5000: 1 },
+      outcomes: { succeeded: 19, failed: 1, cancelled: 0, pending: 0, notAdmitted: 0 },
+      maxObservedConcurrency: 3, measurementsVerified: false
+    });
+  });
+  it("keeps missing timings separate from pending and refused traffic", async () => {
+    const result = await timed(two, [["admitted", "cancelled", null, null, 1],
+      ["admitted", "pending", 0, null, 1], ["otherRefusals", "notAdmitted", 1, null, 1]]).catch(e => e);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout).traffic).toMatchObject({ requiresReview: true, timings: {
+      controlMs: { samples: 2, missing: 1, p95: 1 }, receiptMs: { samples: 0, missing: 1, p95: null },
+      outcomes: { cancelled: 1, pending: 1, notAdmitted: 1 }
+    } });
+  });
+  it("rejects inconsistent or invalid timed traffic without a partial report", async () => {
+    for (const fields of [["admitted", "pending", 1, 2, 1], ["admitted", "notAdmitted", 1, null, 1],
+      ["otherRefusals", "failed", 1, 2, 1], ["admitted", "failed", -1, 0, 1],
+      ["admitted", "failed", 1, 0.1, 1], ["admitted", "failed", 1, 0, 0]]) {
+      await expect(timed(admitted, [fields])).rejects.toMatchObject({ code: 2, stdout: "" });
+    }
+  });
+
   it("separates two client cohorts without treating their labels as proof of independence", async () => {
     const result = await run(two, two, [header(two, two), ...pair].join("\n"), true, true);
     expect(result.stdout).not.toContain("a".repeat(64));

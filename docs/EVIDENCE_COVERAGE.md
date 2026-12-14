@@ -124,6 +124,33 @@ bills settled. The report includes opening counters and digests under
 outcome buckets can change for older attempts. Verify tenant, capture order
 and continuity separately; counts cannot rule out a reset followed by growth.
 
+### Measure observed timings
+
+Replace `--traffic` with `--timed-traffic` for either cumulative or windowed
+comparisons. Keep the same digest header and unique observation hashes. Write
+each row in compact JSON.stringify form:
+
+```text
+[observationHash,classification,outcome,controlMs,receiptMs,concurrent]
+```
+
+For `admitted` use `succeeded`, `failed`, `cancelled` or `pending`; otherwise use
+`notAdmitted` (no Gateway admission claimed). Measure Gateway control time
+excluding warehouse, model and human waits. Measure receipt time from job
+finalization to first availability of its terminal receipt, not from dispatch.
+Use nonnegative safe integer milliseconds, or null for missing measurements.
+Pending and non-admitted rows must have null receipt time. Supply a positive
+safe integer count of concurrent requests including this one at entry.
+
+`traffic.timings` reports outcome counts, maximum observed concurrency and
+nearest-rank P95 (null without samples). Control time covers all observations;
+receipt time covers only terminal admissions, including failures. Missing
+eligible measurements are counted separately and require review (exit 1).
+Counts at or above 300 ms control time and above 5000 ms receipt time are
+descriptive, not exit conditions. Exit 0 does not certify performance.
+Retain hardware, workload, timing methodology and raw observations separately:
+the tool cannot verify clocks, outcomes or completeness from aggregate captures.
+
 ### Compare two client cohorts
 
 Replace `--traffic` with `--client-traffic` for cumulative or windowed reports.
