@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { deliverNextControlEvent as deliver, deliverControlBatch as drain } from "../lib/control-audit-delivery";
+import { deliverNextControlEvent as deliver, deliverControlBatch as drain,
+  RetryableAuditSinkError } from "../lib/control-audit-delivery";
 import { persistControlObject } from "../lib/control-storage";
 import { jobDatabase, jobSqlite } from "./fixtures/job-sqlite";
 
@@ -55,6 +56,61 @@ describe("tenant audit stream checkpoint", () => {
   },30000);
   beforeEach(async () => { source = join(dir,"source.db"); await copyFile(baseline,source); });
   afterAll(async () => { if (dir) await rm(dir,{recursive:true,force:true}); });
+
+  it("shares a bounded retry budget across events and retains committed progress", async () => {
+    const offers: string[] = [];
+    await expect(drain(a, "archive", async event => {
+      offers.push(event.objectId);
+      if (offers.length === 2) return event;
+      throw new RetryableAuditSinkError();
+    }, 2)).rejects.toBeInstanceOf(RetryableAuditSinkError);
+    expect(offers).toEqual(["one", "one", "two", "two"]);
+    const sink = vi.fn(accept);
+    expect(await drain(a, "archive", sink, 1)).toEqual({ acknowledged: 1, reason: "limit" });
+    expect(sink.mock.calls[0][0].objectId).toBe("two");
+  }, 30000);
+
+  it("does not retry a source failure even if it has the sink error type", async () => {
+    const error = new RetryableAuditSinkError();
+    const prepare = vi.fn(() => { throw error; });
+    const sink = vi.fn(accept);
+    await expect(drain({ ...a, db: { ...a.db, prepare } }, "archive", sink, 1)).rejects.toBe(error);
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(sink).not.toHaveBeenCalled();
+  });
+
+  it("rechecks ownership before a retry and leaves the cursor untouched on loss", async () => {
+    const sink = vi.fn(async () => {
+      await sql("UPDATE control_memberships SET active=0 WHERE tenant_id='a' AND principal_id='owner'");
+      throw new RetryableAuditSinkError();
+    });
+    await expect(drain(a, "archive", sink, 2)).rejects.toThrow("unavailable");
+    expect(sink).toHaveBeenCalledOnce();
+    expect(await cursor()).toBeNull();
+  }, 30000);
+
+  it("never redirects a retry to the next event after another worker advances", async () => {
+    const sink = vi.fn(async () => {
+      await deliver(a, "archive", accept);
+      throw new RetryableAuditSinkError();
+    });
+    expect(await drain(a, "archive", sink, 2)).toEqual({ acknowledged: 0, reason: "cursor_changed" });
+    expect(sink).toHaveBeenCalledOnce();
+  }, 30000);
+
+  it("cancels a retry without acknowledging and never retries a mismatched key", async () => {
+    const controller = new AbortController();
+    const sink = vi.fn(async () => {
+      controller.abort();
+      throw new RetryableAuditSinkError();
+    });
+    expect(await drain(a, "archive", sink, 1, controller.signal)).toEqual({ acknowledged: 0, reason: "aborted" });
+    expect(sink).toHaveBeenCalledOnce();
+    const mismatch = vi.fn<typeof accept>(async event => ({ ...event, sequence: "wrong" }));
+    await expect(drain(a, "archive", mismatch, 1)).rejects.toThrow("not confirmed");
+    expect(mismatch).toHaveBeenCalledOnce();
+    expect(await cursor()).toBeNull();
+  }, 30000);
 
   it("resumes a failed batch at the first unacknowledged tenant event", async () => {
     const offered: string[] = [];

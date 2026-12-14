@@ -4,6 +4,9 @@ type DeliveryKey = Readonly<{ tenantId: string; consumerId: string; sequence: st
 type ControlEvent = DeliveryKey & Readonly<{ objectKind: string; objectId: string; actor: string; recordedAt: string }>;
 type CursorRow = { previous: string | null; sequence: string | null; objectKind: string; objectId: string; actor: string; recordedAt: string };
 
+export class RetryableAuditSinkError extends Error {}
+const retryDelaysMs = [100, 400];
+
 // Internal, at-least-once delivery. The trusted sink must durably accept (or deduplicate)
 // the event before returning its key. No request may supply a sink or an acknowledged sequence.
 export async function deliverNextControlEvent({db, tenantId, principalId}: ControlAccess, consumerId: string,
@@ -45,10 +48,35 @@ export async function deliverControlBatch(access: ControlAccess, consumerId: str
   const { db, tenantId, principalId } = access;
   const scope = { db, tenantId, principalId };
   // Check cancellation only between offers; never race a sink commit against an abort.
-  for (let acknowledged = 0; acknowledged < limit; acknowledged++) {
+  let acknowledged = 0, retries = 0;
+  let retrySequence: string | undefined;
+  const changed = new Error("Audit retry cursor changed");
+  while (acknowledged < limit) {
     if (signal?.aborted) return { acknowledged, reason: "aborted" };
-    const result = await deliverNextControlEvent(scope, consumerId, accept);
-    if (result !== "acknowledged") return { acknowledged, reason: result };
+    let transient: RetryableAuditSinkError | undefined;
+    try {
+      const result = await deliverNextControlEvent(scope, consumerId, async event => {
+        if (retrySequence !== undefined && retrySequence !== event.sequence) throw changed;
+        try {
+          return await accept(event);
+        } catch (error) {
+          if (error instanceof RetryableAuditSinkError) {
+            transient = error;
+            retrySequence = event.sequence;
+          }
+          throw error;
+        }
+      });
+      if (result !== "acknowledged") return { acknowledged, reason: retrySequence ? "cursor_changed" : result };
+      retrySequence = undefined;
+      acknowledged++;
+    } catch (error) {
+      if (error === changed) return { acknowledged, reason: "cursor_changed" };
+      // Only a sink rejection is retryable, never a checkpoint write or read error.
+      if (!transient || error !== transient || retries >= retryDelaysMs.length) throw error;
+      const delay = retryDelaysMs[retries++];
+      if (!signal?.aborted) await new Promise(resolve => setTimeout(resolve, delay));
+    }
   }
   return { acknowledged: limit, reason: "limit" };
 }

@@ -52,10 +52,20 @@ count excludes progress made by competing consumers.
   not interrupt an in-flight read, sink or checkpoint write. Bound sink
   latency separately. A final successful offer at the limit returns `limit`.
 
-An exception rejects the batch without rolling back earlier acknowledgments.
-After resolving the failure, retry with the same consumer and deduplicating
-sink. The stored checkpoint, not a local counter, determines the next event.
-The caller is responsible for scheduling and backoff.
+Only a trusted sink throwing `RetryableAuditSinkError` opts into short
+in-process retries. The entire batch shares two extra offers, after 100 ms
+and 400 ms respectively. These do not count toward the acknowledgment limit.
+Each retry reads current ownership and the next event again. A changed or
+exhausted cursor ends the batch with `cursor_changed`; an abort during a
+delay is checked before the next read. The single-event API never retries.
+
+Use this error only for transient delivery failures with a deduplicating
+sink, including a lost response after durable acceptance. Never mark a
+content conflict as transient. Other exceptions, invalid acknowledgments,
+source failures and exhausted retries reject the batch without rolling back
+earlier acknowledgments. The stored checkpoint, not a local counter,
+determines the next event on restart. The caller still schedules later
+batches and longer backoff; no retry timer survives process death.
 
 ## Compare a restored checkpoint
 
