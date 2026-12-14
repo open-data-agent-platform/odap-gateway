@@ -5,6 +5,9 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { proveDelegation } from "../lib/agent-delegations";
+import { issueDelegatedContract } from "../lib/delegated-issuance";
+import { admitDelegatedContract } from "../lib/delegated-admission";
+import { revokeContract } from "../lib/contract-lifecycle";
 import { delegationFixture } from "./fixtures/delegation";
 import { jobDatabase, jobSqlite } from "./fixtures/job-sqlite";
 
@@ -13,9 +16,9 @@ let dir: string, id: string, signature: string, alternate: string;
 const file=(name: string)=>join(dir,name+".sqlite");
 const sql=(name: string,query: string,params: string[]=[])=>jobSqlite(file(name),"run",query,params);
 const prove=(name: string)=>proveDelegation(jobDatabase(()=>file(name)),"test-gateway","t",id,signature);
-async function compare(restored: string,reference: string,code=0,tenant="t") {
+async function compare(restored: string,reference: string,code=0,tenant="t",admissions=false) {
   const result=await exec(python,["-B","scripts/check-restore-delegations.py","--restored",file(restored),
-    "--reference",file(reference),"--tenant",tenant]).then(r=>({...r,code:0}),
+    "--reference",file(reference),"--tenant",tenant,...(admissions?["--include-admissions"]:[])]).then(r=>({...r,code:0}),
     (e:{code:number;stdout:string;stderr:string})=>e);
   expect(result.code).toBe(code);
   if(code===2){
@@ -79,6 +82,75 @@ describe("offline delegated authority restore comparison",{timeout:25000},()=>{
   afterAll(async()=>{
     expect(globalThis.fetch).not.toHaveBeenCalled();vi.restoreAllMocks();
     if(dir)await rm(dir,{recursive:true,force:true});
+  });
+  describe("delegated admission recovery",()=>{
+    const check=(a:string,b:string,code=0,tenant="t")=>compare(a,b,code,tenant,true);
+    beforeAll(async()=>{
+      await copyFile(file("proven"),file("ready"));
+      await jobSqlite(file("ready"),"apply-contract-issuance");
+      await jobSqlite(file("ready"),"apply-delegated-budget");
+      await sql("ready",`INSERT INTO bigquery_scan_policies VALUES('t','orders','p1','demo-project','US','on_demand',
+        5000000,100000000,strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes'),'fixture')`);
+      await sql("ready","INSERT INTO delegated_budget_policies VALUES('t','orders','p1','b',80)");
+      const reader=(name:string)=>({db:jobDatabase(()=>file(name)),principalId:"google:reader",tenantId:"t"});
+      await copyFile(file("ready"),file("issued"));
+      const issued=await issueDelegatedContract(reader("issued"),"test-gateway",id);
+      if(!issued) throw new Error("Missing test contract");
+      await copyFile(file("issued"),file("revoked-contract"));
+      expect(await revokeContract({...reader("revoked-contract"),principalId:"google:owner"},
+        issued.contractId,"private-reason")).toBe(true);
+      await copyFile(file("issued"),file("admitted"));
+      expect(await admitDelegatedContract(reader("admitted"),"test-gateway",issued.contractId)).toBeTruthy();
+    },30000);
+    it("finds lost issuance, admission and contract revocation hidden by the proof-only inventory",async()=>{
+      expect((await compare("issued","revoked-contract")).delegationComparison).toBe("equal");
+      expect(await check("ready","issued",1)).toMatchObject({
+        scope:"recorded-tenant-delegation-and-admission-history",differences:{issuances:{referenceOnly:1}}});
+      expect(await check("issued","admitted",1)).toMatchObject({differences:{admissions:{referenceOnly:1},
+        lifecycles:{changed:1}},executionAuthorized:false,retryAuthorized:false});
+      const revoked=await check("revoked-contract","issued",1);
+      expect(revoked.differences.lifecycles).toEqual({restoredOnly:0,referenceOnly:0,changed:1});
+      expect(JSON.stringify(revoked)).not.toContain("private-reason");
+      expect((await check("issued","admitted",0,"peer")).restored).toMatchObject({issuances:0,admissions:0});
+    });
+    it("retains admission history after later delegation withdrawal and key disablement",async()=>{
+      await copyFile(file("admitted"),file("after-admission"));
+      expect((await check("admitted","after-admission")).delegationComparison).toBe("equal");
+      await sql("after-admission","UPDATE agent_delegations SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");
+      await sql("after-admission","UPDATE agent_verification_keys SET active=0");
+      const before=await readFile(file("after-admission"));
+      const report=await check("admitted","after-admission",1);
+      expect(report.differences).toMatchObject({delegations:{changed:1},issuances:{changed:0},admissions:{changed:0}});
+      expect(report.reference).toMatchObject({issuances:1,admissions:1,lifecycles:1});
+      expect((await readFile(file("after-admission"))).equals(before)).toBe(true);
+    });
+    it.each([
+      ["missing issuance",["DROP TRIGGER issuance_no_delete","DELETE FROM delegated_contract_issuances"]],
+      ["missing admission",["DROP TRIGGER delegated_admission_no_delete","DELETE FROM delegated_admissions"]],
+      ["missing proof",["DROP TRIGGER delegation_proof_no_delete","DELETE FROM agent_delegation_proofs"]],
+      ["grantor",[grantUpdate,"UPDATE contract_human_grants SET granted_by='another-owner'"]],
+      ["project",[grantUpdate,"UPDATE contract_human_grants SET project_id='other-project'"]],
+      ["revision",["DROP TRIGGER candidate_revision_no_update","UPDATE semantic_candidate_revisions SET definition_json=definition_json||' '"]],
+      ["issuer scope",["DROP TRIGGER issuance_no_update","UPDATE delegated_contract_issuances SET audience='peer'"]],
+      ["admitting principal",["DROP TRIGGER delegated_admission_no_update","UPDATE delegated_admissions SET requested_by='other'"]],
+      ["reservation",["DROP TRIGGER issuance_no_update","UPDATE delegated_contract_issuances SET reservation_id='other'"]],
+      ["action",[requestUpdate,"UPDATE contract_requests SET action_digest='sha256:"+"0".repeat(64)+"'"]],
+      ["policy",["DROP TRIGGER delegated_budget_no_update","UPDATE delegated_budget_policies SET per_read_micro_usd=81"]],
+      ["expired admission",["DROP TRIGGER intent_no_update","UPDATE execution_intents SET created_at='2099-01-01T00:00:00.000Z' WHERE id IN (SELECT intent_id FROM delegated_admissions)"]],
+      ["consumption event",["DELETE FROM contract_lifecycle_events WHERE contract_id IN (SELECT contract_id FROM delegated_admissions) AND state='consumed'"]],
+      ["extra lifecycle event",["INSERT INTO contract_lifecycle_events(tenant_id,contract_id,state,actor,reason) SELECT tenant_id,contract_id,'revoked','owner','private' FROM delegated_admissions"]],
+      ["contract payload",["DROP TRIGGER contract_immutable_update","UPDATE approval_contracts SET payload=json_set(payload,'$.authority.reference','other') WHERE id IN (SELECT contract_id FROM delegated_admissions)"]],
+      ["duplicate admission",["ALTER TABLE delegated_admissions RENAME TO saved","CREATE TABLE delegated_admissions AS SELECT * FROM saved UNION ALL SELECT * FROM saved"]]
+    ])("refuses invalid history even if both copies match: %s",async(name,queries)=>{
+      const altered="admission-"+name;
+      await corrupt(altered,queries as string[],"admitted");
+      await copyFile(file(altered),file(altered+"-copy"));
+      await check(altered,altered+"-copy",2);
+    });
+    it("requires the admission tables rather than treating the old schema as empty",async()=>{
+      await check("proven","ready",2,"peer");
+      await expect(metrics("ready","--include-admissions")).rejects.toMatchObject({code:2,stdout:""});
+    });
   });
   describe("grant metrics",()=>{
     const at=["--as-of","2026-01-02T01:00:00.000Z","--stale-after-hours","1"];

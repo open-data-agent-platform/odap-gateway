@@ -467,6 +467,32 @@ This does not check the entire semantic/policy graph, current expiry/eligibility
 dispatch claims or independently establish reference freshness. Keep copies isolated;
 do not erase proof/revocation history or reenable keys to repair a discrepancy.
 
+### Compare delegated issuance and admission
+
+For schema 0022 or later, extend the delegation comparison through BigQuery
+budget admission:
+
+```sh
+python -B scripts/check-restore-delegations.py --restored restored.sqlite --reference later-ledger.sqlite --tenant tenant-id --include-admissions
+```
+
+This adds three count comparisons: `issuances`, `lifecycles` and `admissions`.
+The checker follows the historical proof, grant and request to the promoted
+definition and issued contract, including the original owner, action, audience,
+reservation and expiry. An authorized contract can remain unused or be revoked.
+A consumed contract must have a matching admission, execution intent, original
+budget policy amount and lifecycle transition. Later delegation withdrawal
+or key disablement does not hide that use. The checker compares lifecycle event
+sequences, times, actors and reasons without printing those values.
+
+Exit 1 includes a lost revocation even when both copies have identical proof
+records. Exit 2 withholds comparison for broken links or conflicting histories,
+even in two identical copies. This check starts with retained issuance and
+admission rows; it cannot reconstruct history omitted from both snapshots.
+It does not determine current eligibility, prove dispatch or reconcile bills.
+Without the flag, the original schema 0020 comparison still ends at proof.
+The flag cannot be combined with grant timing metrics.
+
 ### Measure BigQuery request and grant delays
 
 For one detached snapshot, use the same tenant and delegation history checks:
@@ -594,7 +620,11 @@ later), run:
 python -B scripts/check-restore-gateway.py --restored restored.sqlite --reference later-ledger.sqlite --tenant tenant-id
 ```
 
-Membership and dispatch claim comparisons cover **all tenants**. Stops,
+Membership and dispatch claim comparisons cover **all tenants**. The
+delegation check includes issuance and admission history by default.
+`delegationAdmissionsCompared: true` means that comparison ran; inspect
+`checks.delegations` for its result. A missing or false flag does not
+establish coverage of these links. Stops,
 costs, delegations, retirements, withdrawals, cancellation requests,
 receipt corrections and missing-release denials use the selected tenant. Older reports without a
 `checks.corrections` entry do not establish that annotations survived.

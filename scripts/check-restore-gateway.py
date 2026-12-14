@@ -42,12 +42,16 @@ def compare(name, paths, tenant, result_key):
         command.append("--tenant=" + tenant)
     if name == "postgresql":
         command.extend(["--include-catalog", "--include-receipts"])
+    if name == "delegations":
+        command.append("--include-admissions")
     try:
         result = subprocess.run(command, capture_output=True, timeout=120)
         if result.returncode not in (0, 1) or result.stderr:
             return "unavailable"
         report = json.loads(result.stdout)
         if not isinstance(report, dict) or report.get(result_key) not in ("equal", "different"):
+            return "unavailable"
+        if name == "delegations" and report.get("scope") != "recorded-tenant-delegation-and-admission-history":
             return "unavailable"
         if name == "postgresql" and report.get("scope") != (
                 "postgresql-attempt-accounting-and-controls-and-catalog-and-requests-and-receipts"):
@@ -90,6 +94,7 @@ def main():
         return 2
     complete = "unavailable" not in checks.values()
     print(json.dumps(dict(checks=checks, complete=complete, servingAuthorized=False,
+                          delegationAdmissionsCompared=checks["delegations"] != "unavailable",
                           executionAuthorized=False, retryAuthorized=False, settlementAuthorized=False)))
     return int(any(state != "equal" for state in checks.values())) if complete else 2
 

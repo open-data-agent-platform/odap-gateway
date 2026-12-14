@@ -24,6 +24,7 @@ async function compare(restored: string, reference: string, code: number, audit 
   expect(result.stderr).toBe("");
   expect(result.stdout).not.toMatch(/owner|sha256:|sqlite|"user"/);
   const report = JSON.parse(result.stdout);
+  expect(report.delegationAdmissionsCompared).toBe(report.checks.delegations!=="unavailable");
   expect(report).toMatchObject({ complete: code !== 2, servingAuthorized: false,
     executionAuthorized: false, retryAuthorized: false, settlementAuthorized: false });
   expect(Object.keys(report.checks)).toHaveLength(audit ? 13 : 12);
@@ -85,6 +86,8 @@ it("keeps differences visible even when another comparison is unavailable", asyn
     expect((await compare(a, b, 1)).stops).toBe("different");
     await jobSqlite(a, "run", "DROP TABLE bigquery_cancellation_requests");
     expect(await compare(a, b, 2)).toMatchObject({ stops: "different", cancellations: "unavailable" });
+    await jobSqlite(a, "run", "DROP TABLE delegated_admissions");
+    expect(await compare(a, b, 2)).toMatchObject({ stops: "different", delegations: "unavailable" });
   } finally { await rm(dir, { recursive: true, force: true }); }
 }, 60000);
 
