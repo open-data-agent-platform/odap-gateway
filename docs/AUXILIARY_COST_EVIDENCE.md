@@ -66,16 +66,16 @@ A detached snapshot can remain consistent after new bills/components are added.
 Its verifier cannot prove freshness, detect every omitted/unrecorded operation
 without an external inventory, authenticate provider billing or recover missing
 data. Retaining a pin separately detects changes to the retained snapshot, not
-changes to the live database. The SQL-only coverage API and verifier are unchanged;
-do not add these totals to SQL figures without proving disjoint attribution and
-completeness for the intended scope.
+changes to the live database. The [paired inventory check](SETTLED_EVIDENCE.md#check-paired-cost-exports)
+compares shared intent fields and checks for repeated records across exports.
+It keeps amounts separate. Do not add these totals to SQL figures without
+proving disjoint attribution and completeness for the intended scope.
 
 ## Verification boundary
 
 Tests exercise actual SQLite/native-D1 reads and detached CLI use with synthetic
 data: current-owner/tenant checks, unknown and late bills, exact sums, immutable
 older snapshots, duplicate/missing audit records, bounded export, tampering and
-invalid files. The legacy settled-evidence CLI uses the same bounded file reader
-and keeps its existing arguments, output and failure behavior. These are author
+invalid files. Both CLIs use the same bounded file reader. These are author
 tests, not independent acceptance, live provider integration or a production
 migration authorization.

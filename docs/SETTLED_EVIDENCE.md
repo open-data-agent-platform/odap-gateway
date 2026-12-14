@@ -293,7 +293,10 @@ after building the verifier. Supply 1 to 100 bundle paths in inventory order.
 Keep the inventory separately from the archive. It is UTF-8 JSON Lines (64 KiB
 maximum), one array per file: `["intent-id","sha256:<64 lowercase hex digits>",null]`.
 Replace null with the expected audience string for delegated evidence. Each
-intent may appear only once. The inventory never supplies filesystem paths.
+intent may appear only once. All inventory modes require one tenant ledger:
+different intents may not reuse a contract ID, SQL reservation ID or BigQuery
+bill reference, even when each file matches its own pin. The inventory never
+supplies filesystem paths.
 
 Missing, extra, reordered or repeated inputs, mismatched scopes and invalid
 bundles fail the entire check without a partial report. Success reports outcome
@@ -315,6 +318,34 @@ checking the bundles. A mismatch exits 1 without a report. Success adds
 `inventoryDigest` to the counts. Neither mode proves the original list was
 complete, authenticates the issuer, establishes retention duration or
 reconciles a provider invoice.
+
+### Check paired cost exports
+
+To check both profiles without a running Gateway, retain a separate inventory
+pin as above. Supply 1 to 100 ordered pairs of settled SQL and
+[auxiliary cost](AUXILIARY_COST_EVIDENCE.md) bundles from the same tenant
+ledger, even when an auxiliary bundle records zero components:
+
+```sh
+npm run --silent evidence:verify -- --paired-inventory inventory.sha256 pairs.jsonl TENANT sql1.json aux1.json sql2.json aux2.json
+```
+
+Each line is `[intentId,sqlDigest,audienceOrNull,auxiliaryDigest]` with the
+same SQL audience rules as above and both digests required. Pin the exact
+JSON Lines bytes, not a reserialization. The same 64 KiB inventory and 4 MiB
+per-file limits apply. The CLI verifies each profile, matches tenant, intent,
+contract, principal, SQL reservation and action digest, then checks that
+auxiliary reservation IDs, operation references, auxiliary billing references
+and audit sequence numbers are unique across the set. A mismatch rejects
+the batch without emitting partial totals. Do not mix deployments.
+
+Success reports SQL outcomes and `sqlActualMicroUsd` separately from
+`auxiliary.settledActualMicroUsd`, pending holds (`pendingReservedMicroUsd`),
+component counts and `intentsWithPendingComponents`. Pending is not zero cost;
+a valid pinned snapshot may still have pending holds. The two profiles do
+not establish disjoint provider charges, a common capture time, or complete
+workflow cost. A later auxiliary settlement needs a newly retained bundle
+and inventory pin; preserve the original pair for historical verification.
 
 ## Cancellation with a nonzero bill
 
