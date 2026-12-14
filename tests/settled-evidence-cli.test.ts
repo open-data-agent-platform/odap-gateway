@@ -36,6 +36,42 @@ async function settlement(intentId: string) {
   return data;
 }
 
+async function historyRow(id: string, sequence: number, amount: number | null, finalSequence = sequence + 1) {
+  const sql = await settlement(id), aux = auxiliaryEvidence();
+  Object.assign(aux.intent, sql.intent);
+  const c = aux.components[0];
+  c.id = c.reservationEvents[0].objectId = c.settlementEvents[0].objectId = "model-" + id;
+  c.operationRef = c.settlement.operationRef = "operation:" + id;
+  c.settlement.billingRef = "charge:" + id;
+  c.reservationEvents[0].sequence = sequence;
+  c.settlementEvents[0].sequence = finalSequence;
+  c.settlement.actualMicroUsd = amount ?? 0;
+  const item = amount === null ? { ...c, settlement: null, settlementEvents: [] } : c;
+  return { id, sql, aux: { ...aux, components: [item] } };
+}
+
+async function pairedArchive(name: string, ...rows: Awaited<ReturnType<typeof historyRow>>[]) {
+  const list = join(dir, name + ".jsonl"), lines = [], paths = [];
+  for (const [index, row] of rows.entries()) {
+    const sql = canonicalControlJson(row.sql), aux = canonicalControlJson(row.aux);
+    const file = list + "." + index;
+    await writeFile(file, sql);
+    await writeFile(file + ".aux", aux);
+    paths.push({ id: row.id, sql: file, aux: file + ".aux" });
+    lines.push(JSON.stringify([row.id, await sha256Text(sql), null, await sha256Text(aux)]));
+  }
+  const text = lines.join("\r\n") + "\r\n", digest = await sha256Text(text);
+  await writeFile(list, text);
+  await writeFile(list + ".sha256", digest + "\n");
+  return { list, pin: list + ".sha256", digest, paths };
+}
+
+type Archive = Awaited<ReturnType<typeof pairedArchive>>;
+const paired = (a: Archive) => invoke("--paired-inventory", a.pin, a.list, "t", ...a.paths.flatMap(p => [p.sql, p.aux]));
+const historyArgs = (before: Archive, after: Archive) => ["--paired-history", after.pin, after.list,
+  before.pin, before.list, "t", ...after.paths.flatMap(p => [p.sql, p.aux, before.paths.find(old => old.id === p.id)?.aux ?? p.aux])];
+const mismatch = { code: 1, stdout: "", stderr: "Evidence history mismatch\n" };
+
 describe("detached file verifier", () => {
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), "odap-detached-"));
@@ -235,6 +271,106 @@ describe("detached file verifier", () => {
     }
   }, 30_000);
 
+  it("matches reordered paired histories by intent and separates late bills from new components", async () => {
+    const a = await historyRow("alpha", 1, null), b = await historyRow("beta", 2, null);
+    const c = await historyRow("gamma", 3, 5), empty = await historyRow("delta", 5, 7);
+    empty.aux.components = [];
+    const before = await pairedArchive("older", a, b, c, empty);
+    const reordered = await pairedArchive("reordered", empty, c, b, a);
+    expect(JSON.parse((await invoke(...historyArgs(before, reordered))).stdout)).toMatchObject({
+      history: "unchanged", extendedIntents: 0, previousInventoryDigest: before.digest, inventoryDigest: reordered.digest
+    });
+    const after = await pairedArchive("newer", await historyRow("beta", 2, 2, 9), c,
+      await historyRow("delta", 5, 7), await historyRow("alpha", 1, Number.MAX_SAFE_INTEGER, 8));
+    const current = JSON.parse((await paired(after)).stdout);
+    const result = await invoke(...historyArgs(before, after));
+    expect(JSON.parse(result.stdout)).toEqual({ ...current, previousInventoryDigest: before.digest,
+      history: "extended", extendedIntents: 3,
+      lateSettlements: { components: 2, actualMicroUsd: "9007199254740993" },
+      addedComponents: { recorded: 1, settled: 1, settledActualMicroUsd: "7" } });
+    expect(current.auxiliary.settledActualMicroUsd).toBe("9007199254741005");
+    expect(result.stdout).not.toMatch(/alpha|beta|gamma|delta|charge:|operation:/);
+    await expect(invoke(...historyArgs(after, before))).rejects.toMatchObject(mismatch);
+  });
+
+  it.each(["SQL", "auxiliary", "budget", "substitution", "missing", "extra"])(
+    "rejects a paired history %s change between independently valid sets", async change => {
+      const a = await historyRow("a", 1, 4), b = await historyRow("b", 3, 5);
+      a.sql.bill.actualMicroUsd = a.sql.settlement.actualMicroUsd = 6;
+      const prior = await pairedArchive("earlier", a, b);
+      if (change === "SQL") {
+        a.sql.bill.actualMicroUsd = a.sql.settlement.actualMicroUsd = 0;
+        b.sql.bill.actualMicroUsd = b.sql.settlement.actualMicroUsd = 6;
+      }
+      if (change === "auxiliary") {
+        a.aux.components[0].settlement!.actualMicroUsd = 5;
+        b.aux.components[0].settlement!.actualMicroUsd = 4;
+      }
+      if (change === "budget") b.aux.intent.budgetId = "other";
+      const extra = await historyRow("c", 5, 1);
+      const rows = change === "missing" ? [a] : change === "extra" ? [a, b, extra] :
+        change === "substitution" ? [a, extra] : [a, b];
+      const current = await pairedArchive("later", ...rows);
+      for (const file of [prior, current]) expect(JSON.parse((await paired(file)).stdout).verified).toBe(file.paths.length);
+      await expect(invoke(...historyArgs(prior, current))).rejects.toMatchObject(mismatch);
+    });
+
+  it.each(["sequence", "time"])("rejects backfills below another intent's previous %s", async field => {
+    const b = await historyRow("b", 10, 0);
+    if (field === "time") {
+      const component = b.aux.components[0];
+      component.settlement!.recordedAt = component.settlementEvents[0].recordedAt = "2026-11-08T00:00:00.000Z";
+    }
+    const prior = await pairedArchive("prior", await historyRow("a", 1, null), b);
+    const late = await historyRow("a", 1, 0, field === "sequence" ? 9 : 20);
+    for (const rows of [[late, b], [b, late]]) {
+      const current = await pairedArchive("backfill", ...rows);
+      expect(JSON.parse((await paired(current)).stdout).verified).toBe(2);
+      await expect(invoke(...historyArgs(prior, current))).rejects.toMatchObject(mismatch);
+    }
+  });
+
+  it("checks both inventory pins and every historical file before printing totals", async () => {
+    const a = await historyRow("private-a", 1, 2), b = await historyRow("private-b", 3, null);
+    const before = await pairedArchive("prior-pins", a, b);
+    const after = await pairedArchive("later-pins", a, await historyRow("private-b", 3, 1));
+    const args = historyArgs(before, after);
+    for (const index of [1, 3]) {
+      const wrong = [...args];
+      wrong[index] = index === 1 ? before.pin : after.pin;
+      await expect(invoke(...wrong)).rejects.toMatchObject({ code: 1, stdout: "", stderr: "Inventory checksum mismatch\n" });
+    }
+    await expect(invoke(...args.slice(0, -1), before.paths[0].aux))
+      .rejects.toMatchObject({ code: 1, stdout: "", stderr: "Evidence scope mismatch\n" });
+    await expect(invoke(...args.slice(0, -1), after.paths[1].aux))
+      .rejects.toMatchObject({ code: 1, stdout: "", stderr: "Evidence checksum mismatch\n" });
+    await rm(before.paths[1].aux);
+    await expect(invoke(...args)).rejects.toMatchObject({ code: 1, stdout: "", stderr: "Unreadable or invalid evidence input\n" });
+  });
+
+  it("rejects changed audiences and duplicate earlier rows even with matching inventory pins", async () => {
+    const a = await historyRow("a", 1, 1), b = await historyRow("b", 3, 2);
+    const before = await pairedArchive("old-audience", a, b);
+    const after = await pairedArchive("new-audience", b, a);
+    const [first, second] = (await readFile(before.list, "utf8")).trimEnd().split("\r\n");
+    const row = JSON.parse(first);
+    row[2] = "private-audience";
+    for (const [line, stderr] of [[JSON.stringify(row), "Evidence history mismatch\n"],
+      [second, "Unreadable or invalid evidence input\n"]]) {
+      const text = line + "\n" + second;
+      await writeFile(before.list, text);
+      await writeFile(before.pin, await sha256Text(text));
+      await expect(invoke(...historyArgs(before, after))).rejects.toMatchObject({ code: 1, stdout: "", stderr });
+    }
+  });
+
+  it("requires complete triples for a bounded paired history", async () => {
+    const start = ["--paired-history", "p", "c", "q", "b", "t"];
+    for (const n of [0, 1, 2, 4, 303])
+      await expect(invoke(...start, ...Array(n).fill("f"))).rejects.toMatchObject({ code: 2, stdout: "" });
+    await expect(invoke("--diagnose-transfers", ...start, "f", "g", "h")).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
+
   it("verifies paired SQLite exports before and after a late model charge", async () => {
     const db = join(dir, "paired.sqlite");
     await jobSqlite(db, "setup");
@@ -272,6 +408,8 @@ describe("detached file verifier", () => {
     await reserveAuxiliaryCost(owner, reservation);
     await pinList(["i", sql.digest, null, await capture()]);
     expect(JSON.parse((await run()).stdout).auxiliary).toMatchObject({ pendingComponents: 1, pendingReservedMicroUsd: "30" });
+    const old = list + ".previous", oldPin = retained + ".previous", oldAux = auxPath + ".previous";
+    for (const [src, dest] of [[list, old], [retained, oldPin], [auxPath, oldAux]]) await writeFile(dest, await readFile(src));
     await settleAuxiliaryCost(owner, reservation.id, bill);
     const late = await capture();
     await expect(invoke("--diagnose-transfers", "--paired-inventory", retained, list, "t", sqlPath, auxPath))
@@ -279,6 +417,9 @@ describe("detached file verifier", () => {
         stderr: '{"error":"transfer_mismatch","sqlLines":[],"auxiliaryLines":[1]}\n' });
     await expect(run()).rejects.toMatchObject({ code: 1, stdout: "", stderr: "Evidence checksum mismatch\n" });
     await pinList(["i", sql.digest, null, late]);
+    const compared = await invoke("--paired-history", retained, list, oldPin, old, "t", sqlPath, auxPath, oldAux);
+    expect(JSON.parse(compared.stdout)).toMatchObject({ history: "extended", extendedIntents: 1,
+      lateSettlements: { components: 1, actualMicroUsd: "12" }, sqlActualMicroUsd: "0" });
     expect(JSON.parse((await run()).stdout).auxiliary).toMatchObject({
       pendingComponents: 0, pendingReservedMicroUsd: "0", settledActualMicroUsd: "12"
     });

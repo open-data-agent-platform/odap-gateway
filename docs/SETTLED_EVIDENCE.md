@@ -353,6 +353,42 @@ not establish disjoint provider charges, a common capture time, or complete
 workflow cost. A later auxiliary settlement needs a newly retained bundle
 and inventory pin; preserve the original pair for historical verification.
 
+### Reconcile a batch after late bills
+
+Use `--paired-history` to compare **the same 1 to 100 settled intents** in
+two independently pinned paired inventories from one tenant ledger:
+
+```sh
+npm run --silent evidence:verify -- --paired-history current.sha256 current.jsonl earlier.sha256 earlier.jsonl TENANT \
+  sql1.json current-aux1.json earlier-aux1.json \
+  sql2.json current-aux2.json earlier-aux2.json
+```
+
+Supply one triple per **current** line: the shared SQL file, the current
+auxiliary file, then the earlier auxiliary file for that intent. The older
+inventory may list the intents in a different order. Each intent must have
+the same SQL digest and audience in both inventories. A missing, additional,
+duplicate or substituted intent fails the comparison. Use separate checks
+for different sets. To check two physical copies of the SQL archive, run
+`--paired-inventory` separately on each copy.
+
+The [single-intent history rules](AUXILIARY_COST_EVIDENCE.md#compare-retained-snapshots)
+apply across the batch. Every added auxiliary event must have a sequence
+above **all** earlier auxiliary sequences and a database time at least as
+late as the latest earlier event, even on another intent. Overlapping
+captures or a clock rollback can therefore fail the check. Preserve both
+original inventories; do not change their pins to make them agree.
+
+Success returns current paired totals plus `previousInventoryDigest`,
+`history` (`unchanged` or `extended`), and `extendedIntents` (number of
+intents with appended records). `lateSettlements` covers earlier holds
+now billed; `addedComponents` covers only new IDs. Their amounts are
+already included in the current auxiliary totals. Reordering alone is
+unchanged. This does not establish completeness, simultaneous capture,
+issuer identity or total workflow cost. A conflict exits 1 without partial
+totals. Incomplete triples or combining this mode with
+`--diagnose-transfers` exits 2.
+
 ### Locate incomplete transfers
 
 Prefix either pinned inventory command with `--diagnose-transfers`. Keep
