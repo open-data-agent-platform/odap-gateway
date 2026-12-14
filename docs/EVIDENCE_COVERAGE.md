@@ -174,20 +174,30 @@ amounts fail the test. Excluded: setup, approval, admission, HTTP, provider
 execution, polling delay and waiting for a final charge. Use the output only
 after normal process exit with all cases passing.
 
-Standalone Windows x64 run, Intel Core i7-1065G7, 8 logical processors,
+Standalone Windows x64 runs, Intel Core i7-1065G7, 8 logical processors,
 16 GB RAM, Node 24.22.1, SQLite 3.53.4 (WAL, FULL). Each row covers 40
 attempts: 24 successes, 8 failures and 8 cancellations with explicit zero
 charges. Values are nearest-rank P95 milliseconds, not additive.
 
-| Batch width | Prepare | Handoff | Observe | Settle and read | Control | Receipt |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 234.05 | 273.03 | 10.31 | 15.19 | 490.53 | 23.66 |
-| 4 | 660.12 | 913.68 | 496.59 | 49.42 | 1725.98 | 516.51 |
+| Schema | Batch width | Prepare | Handoff | Observe | Settle and read | Control | Receipt |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0039 | 1 | 234.05 | 273.03 | 10.31 | 15.19 | 490.53 | 23.66 |
+| 0039 | 4 | 660.12 | 913.68 | 496.59 | 49.42 | 1725.98 | 516.51 |
+| 0040 | 1 | 23.00 | 31.33 | 9.78 | 15.31 | 72.54 | 23.76 |
+| 0040 | 4 | 59.44 | 109.97 | 90.56 | 47.97 | 256.26 | 114.41 |
 
-All 80 control measurements exceeded the 300 ms target. All 80 matching
-receipts were visible within five seconds under immediate synthetic billing.
-Neither result establishes D1, BigQuery or production performance. Timing
-thresholds are reported, not asserted in CI.
+Control measurements at or above 300 ms: 80/80 on 0039 and 0/80 on 0040
+in these runs. All receipts matched and were visible within five seconds
+under immediate synthetic billing. These local observations do not establish
+D1, BigQuery or production performance. CI does not assert timing thresholds.
+
+[Migration 0040](../db/migrations/0040_scoped_delegable_grants.sql) replaces
+only the `current_delegable_grants` view. It looks up the request by tenant,
+requester and request ID, then checks live eligibility using a correlated
+`EXISTS`. This limits SQLite query planning work without caching an earlier
+decision. No rows are backfilled. Apply the two statements together in one
+transaction only on an authorized schema 0039 target after backup and
+restore verification. The Worker does not run this migration.
 
 ### Compare two client cohorts
 

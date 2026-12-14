@@ -4,9 +4,10 @@ import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { D1Database, D1PreparedStatement, D1Result, D1Value } from "../../lib/d1";
 
-// Canonical SQLite schema produced by repository migrations 0001-0039, without
-// seeded identities or business data. Tests rebuild it from the migration files.
-export const POSTGRES_CONTROL_SCHEMA_DIGEST = "sha256:0b619162afc44374daa3a9fbfbea7850ecea2ad0057e066b16424f1c352bfe94";
+// 0040 only changes a BigQuery grant view. Pin both full schemas so existing
+// 0039 control stores can still open without an automatic migration.
+const SCHEMA_0039 = "sha256:0b619162afc44374daa3a9fbfbea7850ecea2ad0057e066b16424f1c352bfe94";
+export const POSTGRES_CONTROL_SCHEMA_DIGEST = "sha256:d6b9cf5547b793be008dfe84bb32a4be3b2082defad7b8340cb9748679a9da4f";
 const { DatabaseSync, constants } = process.getBuiltinModule("node:sqlite");
 type NativeStatement = ReturnType<Database["prepare"]> & { close(): void };
 type NativeDatabase = Database & { setAuthorizer(callback: (action: number, name: string | null, argument: string | null) => number): void };
@@ -51,7 +52,8 @@ export function openPostgresSqliteControl(path: string): { db: D1Database; close
     let rows;
     try { rows = schema.all().map(row => ({ ...row, sql: typeof row.sql === "string" ? row.sql.replaceAll("\r\n", "\n") : row.sql })); }
     finally { schema.close(); }
-    if ("sha256:" + createHash("sha256").update(JSON.stringify(rows)).digest("hex") !== POSTGRES_CONTROL_SCHEMA_DIGEST) fail();
+    const digest = "sha256:" + createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+    if (digest !== POSTGRES_CONTROL_SCHEMA_DIGEST && digest !== SCHEMA_0039) fail();
     native.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
     const check = native.prepare("SELECT (SELECT journal_mode FROM pragma_journal_mode) AS journal,(SELECT synchronous FROM pragma_synchronous) AS sync,(SELECT foreign_keys FROM pragma_foreign_keys) AS fk") as NativeStatement;
     try {

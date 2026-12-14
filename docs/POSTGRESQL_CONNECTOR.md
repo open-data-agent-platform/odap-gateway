@@ -122,8 +122,11 @@ Only Node **24.22.1** is accepted. The built-in `node:sqlite` API is release-can
 software; other versions need separate compatibility verification.
 [Node SQLite API](https://nodejs.org/download/release/v24.22.1/docs/api/sqlite.html).
 
-The opener requires an existing, nonempty regular local file and the exact schema
-fingerprint produced by migrations 0001-0039. Missing, symbolic-link or drifted
+The opener requires an existing, nonempty regular local file with one of two
+exact schema fingerprints: migrations 0001-0039 or 0001-0040. Migration
+[0040](EVIDENCE_COVERAGE.md#time-the-local-delegated-bigquery-path) changes
+a BigQuery grant view; PostgreSQL does not require that upgrade. Older
+0039-only builds cannot open a 0040 file. Missing, symbolic-link or drifted
 files fail closed. It never creates, migrates or seeds a control database, reads
 credentials, or configures an administrator. Provisioning and schema upgrades
 still require their own approval. No production database has been migrated.
@@ -378,7 +381,7 @@ external TLS-proxy deployment or a verified third-party Agent product integratio
 Before enabling traffic, verify the exact engine/driver version, TLS trust,
 read-only role/RLS, schema migration level and explicit source/budget/concurrency
 rows. Apply migrations 0035-0039 in order only on an authorized target after
-backup/restore validation. This release adds no migration. Never apply a schema
+backup/restore validation. Never apply a schema
 file merely to make a health check pass on an existing production database.
 
 For upgrades, stop new execution admission at the host, allow in-flight operations

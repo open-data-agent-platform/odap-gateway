@@ -11,6 +11,17 @@ import metric from "./revenue-metric.json";
 type Backend = { db: ReturnType<typeof jobDatabase>; sql: (q: string, params?: string[]) => ReturnType<typeof jobSqlite>;
   first: (q: string) => ReturnType<typeof jobSqlite>; migrate: (mode: string) => Promise<unknown> };
 
+// For tests that install the entire control schema before exercising the services.
+export async function installedDelegationFixture(db: Backend["db"]) {
+  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+  const sql = (q: string, params: string[] = []) => db.prepare(q).bind(...params).run();
+  await sql("INSERT INTO control_tenants VALUES('t','Tenant')");
+  await sql("INSERT INTO control_budgets(tenant_id,id,limit_units) VALUES('t','b',100)");
+  return delegationFixture(() => { throw new Error("No SQLite fallback"); }, () => pair, {
+    db, sql, first: q => db.prepare(q).first(), migrate: async () => {}
+  });
+}
+
 export function delegationFixture(file: () => string, enrolled: () => CryptoKeyPair, backend?: Backend) {
   const db = backend?.db ?? jobDatabase(file);
   const env = { DB: db, AUTH_COOKIE_SECRET: "synthetic-delegation-test-secret", ODAP_DELEGATION_AUDIENCE: "test-gateway",

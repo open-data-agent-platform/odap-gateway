@@ -9,7 +9,7 @@ import { reconcileDelegatedBill } from "../lib/delegated-billing";
 import { handoffDelegatedRead } from "../lib/delegated-handoff";
 import { prepareDelegatedJob } from "../lib/delegated-job-preparation";
 import { observeDelegatedClaim } from "../lib/delegated-job-recovery";
-import { delegationFixture } from "./fixtures/delegation";
+import { installedDelegationFixture } from "./fixtures/delegation";
 import { initializePostgresLocalFixture } from "./fixtures/postgresql-local-store";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
@@ -25,13 +25,7 @@ async function setup(path: string, index: number, cleanup: (() => void)[]) {
   // Reuse the local control binding and schema only. Neither warehouse is contacted.
   const { db, close } = openPostgresSqliteControl(path);
   cleanup.push(close);
-  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
-  const sql = (q: string, params: string[] = []) => db.prepare(q).bind(...params).run();
-  await sql("INSERT INTO control_tenants VALUES('t','Tenant')");
-  await sql("INSERT INTO control_budgets(tenant_id,id,limit_units) VALUES('t','b',100)");
-  const fixture = delegationFixture(() => path, () => pair, {
-    db, sql, first: q => db.prepare(q).first(), migrate: async () => {} // Already installed the full schema.
-  });
+  const fixture = await installedDelegationFixture(db);
   const { intentId, contractId } = await fixture.seedAdmittedDelegation();
   const owner = { db, tenantId: "t", principalId: "google:operator" };
   const reader = new DatabaseSync(path, { readOnly: true });
