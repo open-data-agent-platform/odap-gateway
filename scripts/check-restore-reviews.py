@@ -58,6 +58,16 @@ def backlog(history, withdrawn, as_of, hours):
                 awaitingPromotion=stage_age(history["approvals"], closed))
 
 
+def latency_ms(starts, completions):
+    durations = sorted((timestamp(at) - timestamp(starts[rev][-1])) // timedelta(milliseconds=1)
+                       for rev, at in completions)
+    total = len(durations)
+    if not total:
+        return None
+    return dict(samples=total, p50=durations[(total - 1) // 2],
+                p95=durations[(95 * total - 1) // 100])
+
+
 def review_metrics(db, tenant, history, as_of, hours):
     revisions, approvals = history["revisions"], history["approvals"]
     validated, promoted = len(history["validations"]), len(history["promotions"])
@@ -73,18 +83,17 @@ def review_metrics(db, tenant, history, as_of, hours):
         require(timestamp(approvals[key][-1]) <= withdrawn[key])
 
     # Historical approvals remain observations even after withdrawal.
-    durations = sorted((timestamp(at) - timestamp(revisions[rev][-1])) // timedelta(milliseconds=1)
-                       for rev, _, at in approvals.values())
-    total = len(durations)
-    latency = None
-    if total:
-        latency = dict(samples=total, p50=durations[(total - 1) // 2],
-                       p95=durations[(95 * total - 1) // 100])
+    validations = history["validations"]
+    approved = [(rev, at) for rev, _, at in approvals.values()]
+    total = len(approved)
     report = dict(proposals=len(revisions), awaitingValidation=len(revisions) - validated,
                   awaitingApproval=validated - total, approvals=total, promotions=promoted,
                   awaitingPromotion=total - promoted - len(withdrawn), withdrawals=len(withdrawn),
                   withdrawalShare=dict(numerator=len(withdrawn), denominator=total) if total else None,
-                  approvalLatencyMs=latency, pilotAcceptance=False, publicationAuthorized=False)
+                  approvalLatencyMs=latency_ms(revisions, approved),
+                  validationLatencyMs=latency_ms(revisions, ((rev, row[-1]) for rev, row in validations.items())),
+                  validationToApprovalMs=latency_ms(validations, approved),
+                  pilotAcceptance=False, publicationAuthorized=False)
     if as_of is not None:
         report["backlog"] = backlog(history, withdrawn, as_of, hours)
     return report

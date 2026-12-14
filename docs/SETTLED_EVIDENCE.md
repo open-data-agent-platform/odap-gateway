@@ -594,7 +594,12 @@ execution grants. `approvalLatencyMs` uses elapsed time from proposal to
 approval, including validation time, with nearest-rank P50 and P95. Each
 approved revision counts once, even after promotion or withdrawal.
 `withdrawalShare` divides recorded approval withdrawals by historical approvals.
-Both metrics are null when there are no approvals. Unvalidated, validated
+Both metrics are null when there are no approvals.
+`validationLatencyMs` covers proposal to validation, including revisions still
+awaiting approval. `validationToApprovalMs` covers validation to approval for
+approved revisions only. Each stage reports its own sample count and nearest-rank
+P50/P95 in milliseconds, or null without completed samples. Do not add stage
+percentiles to estimate total latency. Unvalidated, validated
 but unapproved, and approved but neither withdrawn nor promoted revisions
 are counted separately. These are recorded stages, not proof of abandonment
 or current eligibility. No IDs or reasons are printed. Invalid review links

@@ -254,7 +254,8 @@ it("measures review latency and withdrawal share without counting open reviews a
       expect(result.stdout).not.toMatch(/private|owner|fixture|sha256:|sqlite|orders/);
       return JSON.parse(result.stdout);
     };
-    expect(await report()).toMatchObject({ proposals: 0, approvalLatencyMs: null, withdrawalShare: null });
+    expect(await report()).toMatchObject({ proposals: 0, approvalLatencyMs: null, withdrawalShare: null,
+      validationLatencyMs: null, validationToApprovalMs: null });
     await expect(exec(python, [...args, "--reference", path])).rejects.toMatchObject({ code: 2, stdout: "" });
     await jobSqlite(path, "run", "INSERT INTO semantic_source_heads VALUES('t','orders','demo-project','analytics','orders','s1')");
     for (const revisionId of ["one", "two", "open"]) {
@@ -262,7 +263,8 @@ it("measures review latency and withdrawal share without counting open reviews a
         provenanceRef: "fixture:catalog", definitionJson: JSON.stringify(metric) });
       if (revisionId === "open") continue;
       await recordSemanticValidation(owner, revisionId, definitionDigest, "fixture:review");
-      if (revisionId === "one") expect(await report()).toMatchObject({ awaitingApproval: 1, approvalLatencyMs: null });
+      if (revisionId === "one") expect(await report()).toMatchObject({ awaitingApproval: 1, approvalLatencyMs: null,
+        validationLatencyMs: { samples: 1 }, validationToApprovalMs: null });
       await approveSemanticRevision(owner, { revisionId, approvalId: revisionId, reviewedDigest: definitionDigest,
         evidenceRef: "fixture:review" });
     }
@@ -276,12 +278,15 @@ it("measures review latency and withdrawal share without counting open reviews a
         DROP TRIGGER candidate_validation_no_update;
         DROP TRIGGER candidate_approval_no_update;
         UPDATE semantic_candidate_revisions SET proposed_at='2001-01-01T00:00:00.000Z';
-        UPDATE semantic_candidate_validations SET validated_at='2001-01-01T00:00:00.000Z';
+        UPDATE semantic_candidate_validations SET validated_at=CASE revision_id WHEN 'one' THEN '2001-01-01T00:00:00.001Z'
+          ELSE '2001-01-01T12:00:00.000Z' END;
         UPDATE semantic_candidate_approvals SET approved_at=CASE id WHEN 'one' THEN '2001-01-01T00:00:00.001Z'
           ELSE '2001-01-02T00:00:00.002Z' END;`);
     } finally { db.close(); }
     expect(await report()).toMatchObject({ proposals: 3, awaitingValidation: 1, awaitingApproval: 0,
       approvals: 2, promotions: 1, awaitingPromotion: 0, withdrawalShare: { numerator: 1, denominator: 2 },
+      validationLatencyMs: { samples: 2, p50: 1, p95: 43200000 },
+      validationToApprovalMs: { samples: 2, p50: 0, p95: 43200002 },
       approvalLatencyMs: { samples: 2, p50: 1, p95: 86400002 }, pilotAcceptance: false });
     const aged = await exec(python, [...args, "--as-of", "2099-01-01T00:00:00.000Z", "--stale-after-hours", "24"]);
     expect(JSON.parse(aged.stdout).backlog.awaitingPromotion).toEqual({ count: 0, stale: 0, oldestMs: null });
