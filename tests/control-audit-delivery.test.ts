@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { deliverNextControlEvent as deliver } from "../lib/control-audit-delivery";
+import { deliverNextControlEvent as deliver, deliverControlBatch as drain } from "../lib/control-audit-delivery";
 import { persistControlObject } from "../lib/control-storage";
 import { jobDatabase, jobSqlite } from "./fixtures/job-sqlite";
 
@@ -55,6 +55,59 @@ describe("tenant audit stream checkpoint", () => {
   },30000);
   beforeEach(async () => { source = join(dir,"source.db"); await copyFile(baseline,source); });
   afterAll(async () => { if (dir) await rm(dir,{recursive:true,force:true}); });
+
+  it("resumes a failed batch at the first unacknowledged tenant event", async () => {
+    const offered: string[] = [];
+    await expect(drain(a, "archive", async event => {
+      offered.push(event.objectId);
+      if (event.objectId === "two") throw new Error("sink offline");
+      return event;
+    }, 5)).rejects.toThrow("sink offline");
+    expect(offered).toEqual(["one", "two"]);
+    expect(await drain(a, "archive", async event => {
+      offered.push(event.objectId);
+      return event;
+    }, 5)).toEqual({ acknowledged: 1, reason: "idle" });
+    expect(offered).toEqual(["one", "two", "two"]);
+  }, 30000);
+
+  it("keeps the original batch scope if the caller reuses its access object", async () => {
+    const scope = { ...a };
+    const offered: string[] = [];
+    expect(await drain(scope, "archive", async event => {
+      offered.push(event.objectId);
+      scope.tenantId = b.tenantId;
+      return event;
+    }, 3)).toEqual({ acknowledged: 2, reason: "idle" });
+    expect(offered).toEqual(["one", "two"]);
+  }, 30000);
+
+  it("limits each batch and finishes an in-flight acknowledgment before stopping", async () => {
+    const controller = new AbortController();
+    const sink = vi.fn(accept);
+    for (const limit of [0, -1, 0.5, 21, NaN, Infinity])
+      await expect(drain(a, "archive", sink, limit)).rejects.toThrow("batch limit");
+    expect(await drain(a, "archive", async event => {
+      controller.abort();
+      return event;
+    }, 20, controller.signal)).toEqual({ acknowledged: 1, reason: "aborted" });
+    expect(await drain(a, "archive", sink, 2, controller.signal)).toEqual({ acknowledged: 0, reason: "aborted" });
+    expect(sink).not.toHaveBeenCalled();
+    expect(await drain(a, "archive", sink, 1)).toEqual({ acknowledged: 1, reason: "limit" });
+    expect(sink.mock.calls.map(([event]) => event.objectId)).toEqual(["two"]);
+    expect(await deliver(a, "archive", accept)).toBe("idle");
+  }, 30000);
+
+  it("yields a batch on cursor contention without attributing another worker's progress", async () => {
+    const result = await drain(a, "archive", async event => {
+      expect(await deliver(a, "archive", accept)).toBe("acknowledged");
+      return event;
+    }, 5);
+    expect(result).toEqual({ acknowledged: 0, reason: "cursor_changed" });
+    const sink = vi.fn(accept);
+    expect(await drain(a, "archive", sink, 5)).toEqual({ acknowledged: 1, reason: "idle" });
+    expect(sink.mock.calls[0][0].objectId).toBe("two");
+  }, 30000);
 
   it("compares retained events before the first acknowledgment without assuming delivery", async () => {
     await newSink("first.db");

@@ -37,3 +37,18 @@ export async function deliverNextControlEvent({db, tenantId, principalId}: Contr
   if (!write.success || (write.meta?.changes !== 1 && write.meta?.changes !== 0)) throw new Error("Audit checkpoint not confirmed");
   return write.meta.changes === 1 ? "acknowledged" : "cursor_changed";
 }
+
+export async function deliverControlBatch(access: ControlAccess, consumerId: string,
+  accept: (event: ControlEvent) => Promise<DeliveryKey>, limit: number, signal?: AbortSignal):
+  Promise<{ acknowledged: number; reason: "idle" | "limit" | "aborted" | "cursor_changed" }> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new Error("Invalid audit batch limit");
+  const { db, tenantId, principalId } = access;
+  const scope = { db, tenantId, principalId };
+  // Check cancellation only between offers; never race a sink commit against an abort.
+  for (let acknowledged = 0; acknowledged < limit; acknowledged++) {
+    if (signal?.aborted) return { acknowledged, reason: "aborted" };
+    const result = await deliverNextControlEvent(scope, consumerId, accept);
+    if (result !== "acknowledged") return { acknowledged, reason: result };
+  }
+  return { acknowledged: limit, reason: "limit" };
+}

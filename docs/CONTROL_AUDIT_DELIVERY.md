@@ -38,6 +38,25 @@ separate local SQLite sink. Its child consumer exits after the durable sink
 commit; a new process replays the same event and drains the remaining row.
 No network destination is involved.
 
+## Consume a bounded batch
+
+`deliverControlBatch(access, consumerId, accept, limit, signal?)` calls the
+single-event primitive sequentially, with a fixed tenant and principal.
+Use an integer limit from 1 to 20. Each offer rechecks ownership and advances
+its own durable checkpoint before the next read. The returned `acknowledged`
+count excludes progress made by competing consumers.
+
+- `reason: "limit"` means the bound was reached. No extra read checks for more work.
+- `idle` and `cursor_changed` end the batch immediately, as described above.
+- `aborted` means the optional AbortSignal stopped the next offer. This does
+  not interrupt an in-flight read, sink or checkpoint write. Bound sink
+  latency separately. A final successful offer at the limit returns `limit`.
+
+An exception rejects the batch without rolling back earlier acknowledgments.
+After resolving the failure, retry with the same consumer and deduplicating
+sink. The stored checkpoint, not a local counter, determines the next event.
+The caller is responsible for scheduling and backoff.
+
 ## Compare a restored checkpoint
 
 Keep both inputs detached, closed and from the intended source/sink pair.
