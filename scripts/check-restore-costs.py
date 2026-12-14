@@ -104,8 +104,11 @@ def validate_jobs(db, tables, tenant):
 BILL_PROVENANCE = ("attributed_project", "attributed_location", "delegation_audience", "claim_body_digest")
 
 
-def snapshot(path, tenant, *, include_jobs=False):
+def snapshot(path, tenant, *, include_jobs=False, include_requests=False):
     sources = TABLES.copy()
+    if include_requests:
+        sources["bigquery_cancellation_requests"] = "intent_id,job_id,delegation_audience,claim_body_digest"
+        include_jobs = True
     if include_jobs:
         sources.update(bigquery_job_bindings="intent_id,project_id,location,job_id,action_tag,receipt_id",
                        dispatch_claims="intent_id,delegation_audience,compiled_body_digest",
@@ -117,6 +120,7 @@ def snapshot(path, tenant, *, include_jobs=False):
         if db.execute("SELECT id FROM main.control_tenants WHERE id=? COLLATE BINARY", (tenant,)).fetchmany(2) != [(tenant,)]:
             raise ValueError("missing tenant")
         optional = {"bigquery_billing_evidence": BILL_PROVENANCE,
+                    "bigquery_cancellation_requests": ("delegation_audience", "claim_body_digest"),
                     "bigquery_terminal_observations": ("billed_bytes", "delegation_audience", "claim_body_digest"),
                     "dispatch_claims": ("delegation_audience", "compiled_body_digest")}
         tables = {name: inventory(db, name, columns, tenant, nullable=optional.get(name, ()))
@@ -356,6 +360,42 @@ def hold_variance(tables):
     return dict(aboveHoldIntents=len(affected), recordedBudgetOverrunMicroUsd=str(overrun), **groups)
 
 
+def bigquery_backlog(tables):
+    jobs, claims = tables["bigquery_job_bindings"], tables["dispatch_claims"]
+    requests = tables["bigquery_cancellation_requests"]
+    for key, request in requests.items():
+        if key not in claims or request["job_id"] != jobs[key]["job_id"]:
+            raise ValueError("unbound cancellation request")
+        attribution = request["delegation_audience"], request["claim_body_digest"]
+        if attribution != (None, None) and (None in attribution or attribution != (
+                claims[key]["delegation_audience"], claims[key]["compiled_body_digest"])):
+            raise ValueError("inconsistent cancellation attribution")
+
+    # validate_jobs already established agreement between both byte witnesses.
+    outcomes = {key: row["outcome"] for (key, _), row in tables["bigquery_terminal_observations"].items()}
+    stages = ("noJobBinding", "prepared", "awaitingOutcome", "cancelRequested",
+              "succeededAwaitingBill", "failedAwaitingBill", "cancelledAwaitingBill")
+    groups = {stage: dict(intents=0, heldMicroUsd=0) for stage in stages}
+    for key, intent in tables["execution_intents"].items():
+        if key in tables["cost_settlements"]:
+            continue
+        if key in outcomes:
+            stage = outcomes[key] + "AwaitingBill"
+        elif key in requests:
+            stage = "cancelRequested"
+        elif key in claims:
+            stage = "awaitingOutcome"
+        elif key in jobs:
+            stage = "prepared"
+        else:
+            stage = "noJobBinding"
+        groups[stage]["intents"] += 1
+        groups[stage]["heldMicroUsd"] += intent["reserved_units"]
+    for group in groups.values():
+        group["heldMicroUsd"] = str(group["heldMicroUsd"])
+    return groups
+
+
 def coverage(tables, report):
     by_kind = {kind: dict(operations=0, pending=0, pendingMicroUsd=0, actualMicroUsd=0)
                for kind in ("sql", "model", "tool")}
@@ -401,7 +441,10 @@ def main():
     parser.add_argument("--hold-variance", action="store_true", help="compare settled bills with their original holds")
     parser.add_argument("--auxiliary-bills", type=Path, help="compare a detached tenant model/tool statement")
     parser.add_argument("--bigquery-bills", type=Path, help="compare detached tenant BigQuery charges")
+    parser.add_argument("--bigquery-backlog", action="store_true", help="group pending SQL holds by job stage")
     args = parser.parse_args()
+    if args.bigquery_backlog and not args.metrics_snapshot:
+        parser.error("--bigquery-backlog requires --metrics-snapshot")
     if args.bigquery_bills and not args.metrics_snapshot:
         parser.error("--bigquery-bills requires --metrics-snapshot")
     if args.auxiliary_bills and not args.metrics_snapshot:
@@ -418,8 +461,10 @@ def main():
             raise ValueError("invalid tenant")
         if args.metrics_snapshot:
             tables, report = snapshot(args.metrics_snapshot.resolve(strict=True), args.tenant,
-                                      include_jobs=bool(args.bigquery_bills))
+                                      include_jobs=bool(args.bigquery_bills), include_requests=args.bigquery_backlog)
             metrics = coverage(tables, report)
+            if args.bigquery_backlog:
+                metrics["bigQueryBacklog"] = bigquery_backlog(tables)
             discrepancies = False
             if args.auxiliary_bills:
                 metrics["auxiliaryBills"], discrepancies = auxiliary_bills(args.auxiliary_bills, args.tenant, tables)

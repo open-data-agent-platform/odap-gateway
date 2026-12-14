@@ -182,6 +182,45 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
     await coverage("early-bill",2,"t",flags);
   }, 30000);
 
+  it("partitions pending SQL holds by BigQuery lifecycle without treating a cancel request as an outcome", async () => {
+    await copyFile(file("sql-hold"),file("backlog-job"));
+    const flags = ["--bigquery-backlog"];
+    const owner = access("backlog-job");
+    async function check(stage: string | null) {
+      const report = await coverage("backlog-job",0,"t",flags);
+      for (const [name, value] of Object.entries(report.bigQueryBacklog)) {
+        expect(value).toEqual(name === stage ? {intents:1,heldMicroUsd:"20"} : {intents:0,heldMicroUsd:"0"});
+      }
+      if (stage) expect(report.bigQueryBacklog[stage].intents).toBe(1);
+      expect(JSON.stringify(report)).not.toMatch(/demo-project|odap_|fixture:/);
+    }
+    await check("noJobBinding");
+    const { identity: { jobReference } } = await prepareIntentJob(owner,"i",
+      {BIGQUERY_PROJECT_ID:"demo-project",BIGQUERY_LOCATION:"US"});
+    await check("prepared");
+    await sql("backlog-job","INSERT INTO dispatch_claims(tenant_id,intent_id,claimed_by,maximum_bytes_billed) VALUES('t','i','owner',1024)");
+    await check("awaitingOutcome");
+    await sql("backlog-job","INSERT INTO bigquery_cancellation_requests(tenant_id,intent_id,job_id,requested_by) SELECT tenant_id,intent_id,job_id,'owner' FROM bigquery_job_bindings");
+    await check("cancelRequested");
+    for (const outcome of ["failed","cancelled"]) {
+      const name = "backlog-" + outcome;
+      await changed(name,[`INSERT INTO bigquery_terminal_observations(tenant_id,intent_id,outcome,observed_by,has_bytes) VALUES('t','i','${outcome}','owner',0)`],"backlog-job");
+      const groups = (await coverage(name,0,"t",flags)).bigQueryBacklog;
+      expect(groups[outcome+"AwaitingBill"]).toEqual({intents:1,heldMicroUsd:"20"});
+      expect(groups.cancelRequested.intents).toBe(0);
+    }
+    await changed("wrong-cancel",["DROP TRIGGER cancellation_request_no_update",
+      "UPDATE bigquery_cancellation_requests SET job_id='other'"],"backlog-job");
+    await coverage("wrong-cancel",2,"t",flags);
+    await sql("backlog-job","INSERT INTO bigquery_terminal_observations(tenant_id,intent_id,outcome,observed_by,has_bytes) VALUES('t','i','succeeded','owner',0)");
+    await check("succeededAwaitingBill");
+    await sql("backlog-job","INSERT INTO bigquery_terminal_observations(tenant_id,intent_id,outcome,observed_by,has_bytes,billed_bytes) VALUES('t','i','succeeded','owner',1,0)");
+    await check("succeededAwaitingBill");
+    await reconcileBigQueryBill(owner,"i",async () => ({tenantId:"t",jobReference,
+      reference:"fixture:free",status:"final",unit:"micro-USD",amount:0}));
+    await check(null);
+  }, 30000);
+
   it("compares BigQuery terminal witnesses before billing and checks the final outcome", async () => {
     await copyFile(file("sql-hold"),file("terminal"));
     const owner = access("terminal");
@@ -426,6 +465,8 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
       "UPDATE control_budgets SET reserved_units=50 WHERE tenant_id='t'"],"pending");
     await copyFile(file("zero-hold"),file("zero-hold-copy"));
     expect(await coverage("zero-hold")).toMatchObject({byKind:{sql:{pending:1,pendingMicroUsd:"0"}}});
+    expect((await coverage("zero-hold",0,"t",["--bigquery-backlog"])).bigQueryBacklog.noJobBinding)
+      .toEqual({intents:1,heldMicroUsd:"0"});
     expect(await compare("zero-hold","zero-hold-copy")).toMatchObject({countersConsistent:true,
       restored:{pendingSqlIntents:1,pendingSqlMicroUsd:"0",sqlSettlements:0}});
   });

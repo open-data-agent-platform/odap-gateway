@@ -126,6 +126,27 @@ Exit 0 means counters reconcile, not that all bills have arrived. Exit 1
 reports inconsistent budgets alongside the recorded counts; exit 2 gives no
 metrics for invalid inputs. This is not a pilot acceptance result.
 
+### Locate pending SQL holds
+
+Add `--bigquery-backlog` to the metrics command. Each pending SQL intent
+counts once in `bigQueryBacklog`, including zero holds. Each stage reports
+`intents` and `heldMicroUsd` (a decimal string), not incurred charges.
+
+- `noJobBinding`: no BigQuery binding, possibly another SQL source.
+- `prepared`: bound but no dispatch claim.
+- `awaitingOutcome`: claimed, with neither terminal evidence nor a cancellation request.
+- `cancelRequested`: a local request exists without a terminal observation.
+  This does not establish delivery or cancellation.
+- `succeededAwaitingBill`, `failedAwaitingBill`, `cancelledAwaitingBill`:
+  the observed outcome takes precedence over a request. A later byte count
+  does not create a second hold.
+
+A final SQL settlement, including a zero charge, removes the intent from
+these counts even if model/tool costs remain open. This breakdown alone
+does not change the exit status for pending holds. Invalid job links or
+conflicting request attribution yield exit 2. It does not contact BigQuery,
+authorize retries or release funds.
+
 ### Compare a detached model/tool statement
 
 Add `--auxiliary-bills statement.json` to the metrics command. Supply a
