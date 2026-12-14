@@ -8,6 +8,7 @@ import { reserveAuxiliaryCost, settleAuxiliaryCost } from "../lib/auxiliary-cost
 import { exportAuxiliaryCostEvidence } from "../lib/auxiliary-cost-evidence-export";
 import { settleIntentCost } from "../lib/cost-settlement";
 import { prepareIntentJob } from "../lib/bigquery-job-storage";
+import { intentJobIdentity } from "../lib/bigquery-job-identity";
 import { reconcileBigQueryBill } from "../lib/bigquery-billing";
 import { bill, receipt, reservation } from "./fixtures/auxiliary-cost-cases";
 import { jobDatabase, jobSqlite, jobTransactionalDatabase } from "./fixtures/job-sqlite";
@@ -284,6 +285,126 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
       "UPDATE bigquery_billing_evidence SET actor='other'"],"billed");
     await compare("wrong-actor","billed",2);
   }, 30000);
+
+  describe("receipt-backed BigQuery usage", () => {
+    const start = "2023-12-31T23:59:59.998Z", sunday = "2023-12-31T23:59:59.999Z";
+    const monday = "2024-01-01T00:00:00.000Z";
+    const flags = ["--bigquery-usage"];
+    const usage = async (name: string) => (await coverage(name,0,"t",flags)).bigQueryUsage;
+    const editReceipt = "DROP TRIGGER receipt_immutable_update", event = "DROP TRIGGER control_event_no_update";
+    beforeAll(async () => {
+      const name = "usage";
+      await changed(name,["DROP TRIGGER intent_no_update",`UPDATE execution_intents SET created_at='${start}'`],"sql-hold");
+      const { action_digest: actionDigest } = await jobSqlite(file(name),"readonly-first","SELECT action_digest FROM execution_intents");
+      const db = access(name).db;
+      const save = (label: string) => copyFile(file(name),file(label));
+      async function bind(intentId: string, principal = "user") {
+        const { jobReference: { jobId }, labels } = await intentJobIdentity({
+          tenantId:"t",intentId,actionDigest,projectId:"demo-project",location:"US"
+        });
+        const statements = intentId === "i" ? [] : [
+          db.prepare(`INSERT INTO approval_contracts(tenant_id,id,release_id,payload,created_by)
+            SELECT tenant_id,?,release_id,json_set(payload,'$.id',?,'$.reservationId',?,'$.principalId',?),created_by
+            FROM approval_contracts WHERE id='c'`).bind("c"+intentId,"c"+intentId,"s"+intentId,principal),
+          db.prepare(`INSERT INTO execution_intents VALUES('t',?,?,'b',?,?,?,20,?)`)
+            .bind(intentId,"c"+intentId,"s"+intentId,principal,actionDigest,start)
+        ];
+        statements.push(db.prepare(`INSERT INTO bigquery_job_bindings
+          (tenant_id,intent_id,project_id,location,job_id,action_tag,receipt_id,prepared_by,created_at)
+          VALUES('t',?,'demo-project','US',?,?,?,'owner',?)`).bind(intentId,jobId,labels.odap_action,"pending_"+jobId,start));
+        await db.batch!(statements);
+      }
+      const claim = (id: string) => db.prepare(`INSERT INTO dispatch_claims
+        (tenant_id,intent_id,claimed_by,maximum_bytes_billed,claimed_at) VALUES('t',?,'owner',1024,?)`).bind(id,start);
+      const observe = (id: string, outcome: string, at: string) => db.prepare(`INSERT INTO bigquery_terminal_observations
+        (tenant_id,intent_id,outcome,observed_by,has_bytes,observed_at) VALUES('t',?,?,'owner',0,?)`).bind(id,outcome,at);
+      const settle = (id: string) => db.prepare(`INSERT INTO bigquery_billing_evidence
+        (tenant_id,intent_id,receipt_id,evidence_ref,actual_micro_usd,actor)
+        SELECT tenant_id,intent_id,'final_'||job_id,'fixture:'||intent_id,0,'owner'
+        FROM bigquery_job_bindings WHERE intent_id=?`).bind(id);
+      await bind("i");
+      await save("usage-prepared");
+      await claim("i").run();
+      await save("usage-claimed");
+      await observe("i","succeeded",sunday).run();
+      await save("usage-unbilled");
+      await sql(name,`INSERT INTO bigquery_terminal_observations
+        (tenant_id,intent_id,outcome,observed_by,has_bytes,billed_bytes,observed_at)
+        VALUES('t','i','succeeded','owner',1,0,'${monday}')`);
+      await settle("i").run();
+      await save("usage-one");
+      for (const [id,principal,outcome,at] of [
+        ["second","user","succeeded",monday], ["third","owner","succeeded","2024-01-15T00:00:00.000Z"],
+        ["error","user","failed","2024-01-22T00:00:00.000Z"], ["stop","owner","cancelled","2024-01-29T00:00:00.000Z"]
+      ]) {
+        await bind(id,principal);
+        await db.batch!([claim(id),observe(id,outcome,at),settle(id)]);
+      }
+    },30000);
+
+    it("counts first observed success once across a UTC year boundary, independent of billing and byte enrichment", async () => {
+      const before = await readFile(file("usage"));
+      expect(await usage("usage-one")).toMatchObject({boundJobs:1,activeWeeks:1,firstSuccessMs:1,byStage:{succeeded:1}});
+      const report = await usage("usage");
+      expect(report).toEqual({boundJobs:5,unboundIntents:0,firstSuccessMs:1,activeWeeks:3,successfulRequesters:2,
+        repeatWeeklyRequesters:1,consecutiveWeeklyRequesters:1,longestRequesterStreakWeeks:2,
+        byStage:{unclaimed:0,awaitingOutcome:0,terminalWithoutBill:0,unlinkedSettlement:0,succeeded:3,failed:1,cancelled:1},
+        providerVerified:false,pilotAcceptance:false});
+      expect(JSON.stringify(report)).not.toMatch(/fixture:|demo-project|odap_|owner|user|202[34]-/);
+      expect((await readFile(file("usage"))).equals(before)).toBe(true);
+    });
+    it("separates unbound intents and empty tenants from prepared, submitted-unknown and unbilled jobs", async () => {
+      expect(await usage("sql-hold")).toMatchObject({boundJobs:0,unboundIntents:1,firstSuccessMs:null});
+      expect((await coverage("usage",1,"peer",flags)).bigQueryUsage).toMatchObject({
+        boundJobs:0,unboundIntents:0,activeWeeks:0,firstSuccessMs:null});
+      for (const [name,stage] of [["prepared","unclaimed"],["claimed","awaitingOutcome"],["unbilled","terminalWithoutBill"]])
+        expect(await usage("usage-"+name)).toMatchObject({byStage:{[stage]:1},activeWeeks:0,firstSuccessMs:null});
+      await corrupted("usage-no-bill",["DROP TRIGGER bigquery_bill_no_delete","DELETE FROM bigquery_billing_evidence"],"usage-one");
+      expect(await usage("usage-no-bill")).toMatchObject({byStage:{unlinkedSettlement:1},firstSuccessMs:null});
+    });
+    it.each([
+      ["missing pending",["DROP TRIGGER receipt_immutable_delete","DELETE FROM evidence_receipts WHERE id GLOB 'pending_*'"]],
+      ["pending intent",[editReceipt,"UPDATE evidence_receipts SET payload=json_set(payload,'$.intentId','other') WHERE id GLOB 'pending_*'"]],
+      ["pending state",[editReceipt,"UPDATE evidence_receipts SET payload=json_set(payload,'$.outcome','succeeded') WHERE id GLOB 'pending_*'"]],
+      ["wrong actor",[editReceipt,"UPDATE evidence_receipts SET created_by='other' WHERE id GLOB 'final_*'"]],
+      ["final time",[editReceipt,"UPDATE evidence_receipts SET payload=json_set(payload,'$.recordedAt','2000-01-01T00:00:00.000Z') WHERE id GLOB 'final_*'"]],
+      ["duplicate field",[editReceipt,`UPDATE evidence_receipts SET payload=substr(payload,1,length(payload)-1)||',"outcome":"succeeded"}' WHERE id GLOB 'final_*'`]],
+      ["wrong principal",["UPDATE execution_intents SET principal_id='another'"]],
+      ["missing release",["DROP TRIGGER release_immutable_delete","DELETE FROM semantic_releases"]],
+      ["changed revision",["DROP TRIGGER release_immutable_update","UPDATE semantic_releases SET payload=json_set(payload,'$.sourceRevision','other')"]],
+      ["missing event",["DROP TRIGGER control_event_no_delete","DELETE FROM control_object_events WHERE object_id GLOB 'pending_*'"]],
+      ["duplicate event",["DROP TRIGGER control_event_append_guard",
+        `INSERT INTO control_object_events(tenant_id,object_kind,object_id,actor,recorded_at)
+        SELECT tenant_id,object_kind,object_id,actor,recorded_at FROM control_object_events WHERE object_id GLOB 'final_*'`]],
+      ["reordered audit",[event,"UPDATE control_object_events SET sequence=99999 WHERE object_id GLOB 'pending_*'"]],
+      ["audit time",[event,"UPDATE control_object_events SET recorded_at='2000-01-01T00:00:00.000Z' WHERE object_id GLOB 'final_*'"]]
+    ] as [string,string[]][])("rejects matching snapshots with inconsistent job evidence: %s",async (label,queries) => {
+      const name = "usage-"+label;
+      await corrupted(name,queries,"usage-one");
+      await copyFile(file(name),file(name+"-copy"));
+      await compare(name,name+"-copy",2);
+      await coverage(name,2,"t",flags);
+    });
+    it("detects different receipt bytes without printing them or changing recorded costs", async () => {
+      await changed("reformatted",[editReceipt,"UPDATE evidence_receipts SET payload=payload||' ' WHERE id GLOB 'pending_*'"],"usage-one");
+      const result = await compare("usage-one","reformatted",1);
+      expect(result.differences.bigquery_receipts).toEqual({referenceOnly:0,restoredOnly:0,changed:1});
+      expect(result.restored).toEqual(result.reference);
+      expect(JSON.stringify(result)).not.toMatch(/fixture:|odap_|owner|user|[0-9a-f]{64}/);
+    });
+    it("rejects impossible usage chronology and later evidence than the supplied capture", async () => {
+      for (const [name,trigger,query] of [
+        ["early","dispatch_claim_no_update","UPDATE dispatch_claims SET claimed_at='2023-01-01T00:00:00.000Z'"],
+        ["late","terminal_observation_no_update","UPDATE bigquery_terminal_observations SET observed_at='2098-01-01T00:00:00.000Z'"],
+        ["order","terminal_observation_no_update","UPDATE bigquery_terminal_observations SET observed_at='2024-01-02T00:00:00.000Z' WHERE has_bytes=0"]
+      ]) {
+        await corrupted("usage-"+name,["DROP TRIGGER "+trigger,query],"usage-one");
+        await coverage("usage-"+name,2,"t",flags);
+      }
+      await coverage("usage-unbilled",2,"t",[...flags,"--as-of",start,"--stale-after-hours","1"]);
+      await coverage("usage",0,"t",[...flags,"--bigquery-backlog","--as-of","2099-01-01T00:00:00.000Z","--stale-after-hours","1"]);
+    });
+  });
 
   it("compares detached BigQuery bills by full job identity and checks local evidence", async () => {
     const path = join(dir,"jobs.json");

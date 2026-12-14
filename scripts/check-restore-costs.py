@@ -1,13 +1,14 @@
 """Compare recorded SQL/model/tool accounting in two detached Gateway snapshots."""
 import argparse
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
 import sqlite3
 import sys
 
-from restore_snapshot import distinct_snapshots, job_identity, open_snapshot
+from restore_snapshot import distinct_snapshots, job_identity, open_snapshot, weekly_usage
 
 
 MAX_ROWS = 10000
@@ -52,6 +53,59 @@ def unique(rows, column):
         raise ValueError("duplicate binding")
 
 
+def job_receipts(db, tables, tenant, outcomes):
+    jobs, bills = tables["bigquery_job_bindings"], tables["bigquery_billing_evidence"]
+    expected = {row["receipt_id"]: (key, "pending", row["prepared_by"], row["created_at"])
+                for key, row in jobs.items()}
+    expected.update({row["receipt_id"]: (key, outcomes[key], row["actor"], row["recorded_at"])
+                     for key, row in bills.items()})
+    # Resolve only the receipt IDs pinned by jobs and bills, never arbitrary receipts with the same intent.
+    rows = db.execute("""
+        SELECT r.id,r.contract_id,r.release_id,r.created_by,r.created_at,r.payload,c.payload,s.payload,
+               e.sequence,e.actor,e.recorded_at
+        FROM main.evidence_receipts r
+        JOIN main.approval_contracts c ON c.tenant_id COLLATE BINARY=r.tenant_id
+          AND c.id COLLATE BINARY=r.contract_id AND c.release_id COLLATE BINARY=r.release_id
+        JOIN main.semantic_releases s ON s.tenant_id COLLATE BINARY=r.tenant_id AND s.id COLLATE BINARY=r.release_id
+        JOIN main.control_object_events e ON e.tenant_id COLLATE BINARY=r.tenant_id
+          AND e.object_kind COLLATE BINARY='receipt' AND e.object_id COLLATE BINARY=r.id
+        WHERE r.tenant_id=? COLLATE BINARY AND r.id COLLATE BINARY IN (
+          SELECT receipt_id COLLATE BINARY FROM main.bigquery_job_bindings WHERE tenant_id=? COLLATE BINARY
+          UNION ALL SELECT receipt_id COLLATE BINARY FROM main.bigquery_billing_evidence WHERE tenant_id=? COLLATE BINARY)
+        """, (tenant, tenant, tenant))
+    pins, sequences = {}, set()
+    for rid, contract, release, creator, created, raw, approval, published, seq, actor, at in rows:
+        if (rid not in expected or rid in pins or type(seq) is not int or seq < 1 or seq in sequences
+                or not all(isinstance(v, str) and v.strip() for v in (release, created, raw, approval, published))):
+            raise ValueError("invalid job receipt")
+        sequences.add(seq)
+        key, outcome, owner, recorded = expected[rid]
+        intent = tables["execution_intents"][key]
+        auth = json.loads(approval, object_pairs_hook=unique_fields)
+        parent = json.loads(published, object_pairs_hook=unique_fields)
+        if (not isinstance(parent, dict) or parent.get("id") != release or parent.get("tenantId") != tenant
+                or parent.get("schemaVersion") != "0.1" or parent.get("state") != "released"
+                or not isinstance(parent.get("sourceRevision"), str) or not parent["sourceRevision"].strip()):
+            raise ValueError("invalid job release")
+        links = dict(schemaVersion="0.1", id=contract, tenantId=tenant, semanticReleaseId=release,
+                     sourceRevision=parent["sourceRevision"], principalId=intent["principal_id"],
+                     actionDigest=intent["action_digest"], reservationId=intent["reservation_id"], state="authorized")
+        reason = ("BigQuery job identity prepared; submission not confirmed" if outcome == "pending"
+                  else "BigQuery terminal observation and final job charge")
+        receipt = dict(schemaVersion="0.1", id=rid, tenantId=tenant, contractId=contract, semanticReleaseId=release,
+                       intentId=key, outcome=outcome, recordedAt=recorded, reason=reason)
+        if (contract != intent["contract_id"] or not isinstance(auth, dict)
+                or any(auth.get(k) != v for k, v in links.items())
+                or (creator, actor, at) != (owner, owner, created)
+                or json.loads(raw, object_pairs_hook=unique_fields) != receipt):
+            raise ValueError("inconsistent job receipt")
+        pins[rid] = (seq, timestamp(created), hashlib.sha256(raw.encode()).digest())
+    if len(pins) != len(jobs) + len(bills) or any(
+            pins[jobs[key]["receipt_id"]][0] >= pins[bill["receipt_id"]][0] for key, bill in bills.items()):
+        raise ValueError("missing or reordered job receipts")
+    return pins
+
+
 def validate_jobs(db, tables, tenant):
     jobs, claims = tables["bigquery_job_bindings"], tables["dispatch_claims"]
     bills, settlements = tables["bigquery_billing_evidence"], tables["cost_settlements"]
@@ -74,12 +128,6 @@ def validate_jobs(db, tables, tenant):
             raise ValueError("inconsistent terminal observation")
     if not bills.keys() <= outcomes.keys():
         raise ValueError("missing terminal observation")
-    if db.execute("""SELECT 1 FROM main.bigquery_billing_evidence b
-        JOIN main.bigquery_terminal_observations o ON o.tenant_id=b.tenant_id AND o.intent_id=b.intent_id
-        JOIN main.evidence_receipts r ON r.tenant_id=b.tenant_id AND r.id=b.receipt_id
-        WHERE b.tenant_id=? COLLATE BINARY AND json_extract(r.payload,'$.outcome') IS NOT o.outcome LIMIT 1""",
-                  (tenant,)).fetchone():
-        raise ValueError("terminal receipt mismatch")
     for key, local in bills.items():
         job, settled = jobs[key], settlements[key]
         if (local["receipt_id"] != "final_" + job["job_id"] or local["receipt_id"] != settled["receipt_id"]
@@ -92,6 +140,7 @@ def validate_jobs(db, tables, tenant):
                     or local["delegation_audience"] != claims[key]["delegation_audience"]
                     or local["claim_body_digest"] != claims[key]["compiled_body_digest"]):
                 raise ValueError("inconsistent job attribution")
+    tables["bigquery_receipts"] = job_receipts(db, tables, tenant, outcomes)
 
 
 BILL_PROVENANCE = ("attributed_project", "attributed_location", "delegation_audience", "claim_body_digest")
@@ -103,13 +152,15 @@ def snapshot(path, tenant, *, include_jobs=False, include_requests=False):
         sources["bigquery_cancellation_requests"] = "intent_id,job_id,delegation_audience,claim_body_digest"
         include_jobs = True
     if include_jobs:
-        sources.update(bigquery_job_bindings="intent_id,project_id,location,job_id,action_tag,receipt_id",
-                       dispatch_claims="intent_id,delegation_audience,compiled_body_digest",
+        sources.update(bigquery_job_bindings="intent_id,project_id,location,job_id,action_tag,receipt_id,prepared_by,created_at",
+                       dispatch_claims="intent_id,delegation_audience,compiled_body_digest,claimed_at",
                        bigquery_terminal_observations="intent_id,has_bytes,billed_bytes,outcome,observed_by,"
                        "observed_at,delegation_audience,claim_body_digest",
                        bigquery_billing_evidence="intent_id,receipt_id,evidence_ref,actual_micro_usd,actor,recorded_at,"
                        + ",".join(BILL_PROVENANCE))
-    with open_snapshot(path, "control_tenants", "control_object_events", "evidence_receipts", "approval_contracts", *sources) as db:
+    parents = ("semantic_releases",) if include_jobs else ()
+    with open_snapshot(path, "control_tenants", "control_object_events", "evidence_receipts", "approval_contracts",
+                       *parents, *sources) as db:
         if db.execute("SELECT id FROM main.control_tenants WHERE id=? COLLATE BINARY", (tenant,)).fetchmany(2) != [(tenant,)]:
             raise ValueError("missing tenant")
         optional = {"bigquery_billing_evidence": BILL_PROVENANCE,
@@ -353,6 +404,49 @@ def hold_variance(tables):
     return dict(aboveHoldIntents=len(affected), recordedBudgetOverrunMicroUsd=str(overrun), **groups)
 
 
+def bigquery_usage(tables, as_of):
+    jobs, claims = tables["bigquery_job_bindings"], tables["dispatch_claims"]
+    bills, settlements = tables["bigquery_billing_evidence"], tables["cost_settlements"]
+    observations = tables["bigquery_terminal_observations"]
+    end = timestamp(as_of) if as_of else datetime.max.replace(tzinfo=timezone.utc)
+    if any(created > end for _, created, _ in tables["bigquery_receipts"].values()):
+        raise ValueError("receipt after capture")
+    stages = dict.fromkeys(("unclaimed", "awaitingOutcome", "terminalWithoutBill", "unlinkedSettlement",
+                            "succeeded", "failed", "cancelled"), 0)
+    starts, successes = [], []
+    for key, job in jobs.items():
+        intent = tables["execution_intents"][key]
+        start, prepared = timestamp(intent["created_at"]), timestamp(job["created_at"])
+        starts.append(start)
+        if not start <= prepared <= end:
+            raise ValueError("invalid preparation time")
+        claimed = timestamp(claims[key]["claimed_at"]) if key in claims else None
+        if claimed is not None and not prepared <= claimed <= end:
+            raise ValueError("invalid claim time")
+        # Unknown bytes can be enriched later. Use the first observation, never the billing date.
+        witnesses = [observations[key, flag] for flag in (0, 1) if (key, flag) in observations]
+        times = [timestamp(row["observed_at"]) for row in witnesses]
+        if times and (claimed is None or not claimed <= times[0] <= times[-1] <= end):
+            raise ValueError("invalid observation time")
+        if key in bills:
+            if not times[0] <= timestamp(bills[key]["recorded_at"]) <= timestamp(settlements[key]["recorded_at"]) <= end:
+                raise ValueError("invalid charge time")
+            stage = witnesses[0]["outcome"]
+            if stage == "succeeded":
+                successes.append((intent["principal_id"], times[0]))
+        elif key in settlements:
+            stage = "unlinkedSettlement"
+        elif witnesses:
+            stage = "terminalWithoutBill"
+        else:
+            stage = "awaitingOutcome" if key in claims else "unclaimed"
+        stages[stage] += 1
+    elapsed = (min(at for _, at in successes) - min(starts)) // timedelta(milliseconds=1) if successes else None
+    return dict(boundJobs=len(jobs), unboundIntents=len(tables["execution_intents"]) - len(jobs),
+                byStage=stages, firstSuccessMs=elapsed, **weekly_usage(successes),
+                providerVerified=False, pilotAcceptance=False)
+
+
 def bigquery_backlog(tables):
     jobs, claims = tables["bigquery_job_bindings"], tables["dispatch_claims"]
     requests = tables["bigquery_cancellation_requests"]
@@ -435,7 +529,10 @@ def main():
     parser.add_argument("--auxiliary-bills", type=Path, help="compare a detached tenant model/tool statement")
     parser.add_argument("--bigquery-bills", type=Path, help="compare detached tenant BigQuery charges")
     parser.add_argument("--bigquery-backlog", action="store_true", help="group pending SQL holds by job stage")
+    parser.add_argument("--bigquery-usage", action="store_true", help="count receipt-backed job outcomes and weekly reuse")
     args = parser.parse_args()
+    if args.bigquery_usage and not args.metrics_snapshot:
+        parser.error("--bigquery-usage requires --metrics-snapshot")
     if args.bigquery_backlog and not args.metrics_snapshot:
         parser.error("--bigquery-backlog requires --metrics-snapshot")
     if args.bigquery_bills and not args.metrics_snapshot:
@@ -454,8 +551,11 @@ def main():
             raise ValueError("invalid tenant")
         if args.metrics_snapshot:
             tables, report = snapshot(args.metrics_snapshot.resolve(strict=True), args.tenant,
-                                      include_jobs=bool(args.bigquery_bills), include_requests=args.bigquery_backlog)
+                                      include_jobs=bool(args.bigquery_bills or args.bigquery_usage),
+                                      include_requests=args.bigquery_backlog)
             metrics = coverage(tables, report)
+            if args.bigquery_usage:
+                metrics["bigQueryUsage"] = bigquery_usage(tables, args.as_of)
             if args.bigquery_backlog:
                 metrics["bigQueryBacklog"] = bigquery_backlog(tables)
             discrepancies = False

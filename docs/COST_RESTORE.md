@@ -51,8 +51,15 @@ It preserves both an initial unknown byte count and a later known count
 `differences.bigquery_terminal_observations`. Conflicting outcomes, invalid
 byte presence, claim attribution mismatches, or a bill without a matching
 terminal outcome and final receipt make the snapshot unusable (exit 2).
-The same linkage checks apply to `--bigquery-bills`. A terminal observation
-alone never settles a hold or establishes a monetary charge.
+Every job binding requires the pending receipt, even before dispatch. Every
+identified job bill requires its final receipt. The checker links each to
+the intent, requester, contract, release and source revision, verifies the
+trigger-written payload and creator, and requires one matching creation
+event, pending before final. `differences.bigquery_receipts` includes changes
+to the original receipt bytes, creation time or event sequence. A missing
+link invalidates even two identical copies. These checks also run with
+`--bigquery-bills`, `--bigquery-backlog` and `--bigquery-usage`. A terminal
+observation alone never settles a hold or establishes a monetary charge.
 
 It also verifies same-tenant budget/intent/component links, SQL settlement receipt linkage,
 unique attribution references, and exactly one matching auxiliary audit event
@@ -146,6 +153,36 @@ these counts even if model/tool costs remain open. This breakdown alone
 does not change the exit status for pending holds. Invalid job links or
 conflicting request attribution yield exit 2. It does not contact BigQuery,
 authorize retries or release funds.
+
+### Measure receipt-backed BigQuery usage
+
+```sh
+python -B scripts/check-restore-costs.py --metrics-snapshot retained.sqlite --tenant tenant-id --bigquery-usage
+```
+
+`bigQueryUsage.boundJobs` counts the tenant's retained job bindings.
+`unboundIntents` are excluded, not assumed to be BigQuery traffic. Each
+bound job counts once in `byStage`: a settlement without identified job
+billing evidence is `unlinkedSettlement`; otherwise jobs without bills are
+`unclaimed`, `awaitingOutcome` or `terminalWithoutBill`. Only bill-linked
+settlements with matching receipts count as `succeeded`, `failed` or
+`cancelled`. An explicit zero bill counts. Pending auxiliary costs remain
+visible in the surrounding report.
+
+`firstSuccessMs` measures from the earliest bound intent creation to the
+first recorded successful observation with a linked final bill (null if
+none). It excludes setup before admission and is not warehouse run time.
+The first observation fixes the week, even if byte enrichment or the bill
+arrives later. Weeks start Monday at 00:00 UTC. `activeWeeks` counts distinct
+successful weeks across requesters. `successfulRequesters` counts distinct
+intent principals; `repeatWeeklyRequesters` requires two or more weeks and
+`consecutiveWeeklyRequesters` requires adjacent weeks for the same principal.
+`longestRequesterStreakWeeks` is zero without successes.
+
+Malformed or reversed job times invalidate usage metrics. With both backlog
+timing flags, job evidence later than capture is also rejected. These are
+local records, not proof of provider execution, historical eligibility,
+independent user identities or pilot acceptance.
 
 ### Compare a detached model/tool statement
 

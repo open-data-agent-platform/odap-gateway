@@ -15,6 +15,30 @@ def job_identity(tenant, intent, action):
     return job, digest("odap.action.v1", job, action)[:48]
 
 
+def weekly_usage(successes):
+    active_weeks, requester_weeks = set(), {}
+    for requester, at in successes:
+        # Monday ordinals stay seven days apart across ISO year boundaries.
+        week = at.toordinal() - at.weekday()
+        active_weeks.add(week)
+        requester_weeks.setdefault(requester, set()).add(week)
+
+    def longest_streak(weeks):
+        previous = None
+        current = longest = 0
+        for monday in sorted(weeks):
+            current = current + 1 if previous is not None and monday - previous == 7 else 1
+            longest = max(longest, current)
+            previous = monday
+        return longest
+
+    streaks = [longest_streak(weeks) for weeks in requester_weeks.values()]
+    return dict(activeWeeks=len(active_weeks), successfulRequesters=len(requester_weeks),
+                repeatWeeklyRequesters=sum(len(weeks) >= 2 for weeks in requester_weeks.values()),
+                consecutiveWeeklyRequesters=sum(length >= 2 for length in streaks),
+                longestRequesterStreakWeeks=max(streaks, default=0))
+
+
 def distinct_snapshots(restored, reference):
     paths = restored.resolve(strict=True), reference.resolve(strict=True)
     if paths[0].samefile(paths[1]):
