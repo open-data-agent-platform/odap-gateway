@@ -322,6 +322,7 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
         (tenant_id,intent_id,receipt_id,evidence_ref,actual_micro_usd,actor)
         SELECT tenant_id,intent_id,'final_'||job_id,'fixture:'||intent_id,0,'owner'
         FROM bigquery_job_bindings WHERE intent_id=?`).bind(id);
+      await save("usage-intent");
       await bind("i");
       await save("usage-prepared");
       await claim("i").run();
@@ -331,6 +332,7 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
       await sql(name,`INSERT INTO bigquery_terminal_observations
         (tenant_id,intent_id,outcome,observed_by,has_bytes,billed_bytes,observed_at)
         VALUES('t','i','succeeded','owner',1,0,'${monday}')`);
+      await save("usage-enriched");
       await settle("i").run();
       await save("usage-one");
       for (const [id,principal,outcome,at] of [
@@ -361,6 +363,95 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
         expect(await usage("usage-"+name)).toMatchObject({byStage:{[stage]:1},activeWeeks:0,firstSuccessMs:null});
       await corrupted("usage-no-bill",["DROP TRIGGER bigquery_bill_no_delete","DELETE FROM bigquery_billing_evidence"],"usage-one");
       expect(await usage("usage-no-bill")).toMatchObject({byStage:{unlinkedSettlement:1},firstSuccessMs:null});
+    });
+    const timingAt = (at: string) => [...flags,"--bigquery-receipt-timing","--as-of",at,"--stale-after-hours","1"];
+    const timingFlags = timingAt("2024-01-29T00:00:08.000Z");
+    it("matches trigger-generated receipt clocks at the exact settlement boundary", async () => {
+      const name = "trigger-clocks";
+      await copyFile(file("usage-intent"),file(name));
+      const owner = access(name);
+      const { identity: { jobReference } } = await prepareIntentJob(owner,"i",
+        {BIGQUERY_PROJECT_ID:"demo-project",BIGQUERY_LOCATION:"US"});
+      await sql(name,"INSERT INTO dispatch_claims(tenant_id,intent_id,claimed_by,maximum_bytes_billed) VALUES('t','i','owner',1024)");
+      await sql(name,`INSERT INTO bigquery_terminal_observations(tenant_id,intent_id,outcome,has_bytes,billed_bytes,observed_by)
+        VALUES('t','i','succeeded',1,700,'owner')`);
+      await reconcileBigQueryBill(owner,"i",async () => ({tenantId:"t",jobReference,
+        reference:"fixture:timing",status:"final",unit:"micro-USD",amount:7}));
+      const {observed,created,settled} = await jobSqlite(file(name),"readonly-first",
+        `SELECT o.observed_at AS observed,r.created_at AS created,s.recorded_at AS settled
+         FROM cost_settlements s JOIN bigquery_terminal_observations o USING(tenant_id,intent_id)
+         JOIN evidence_receipts r ON r.tenant_id=s.tenant_id AND r.id=s.receipt_id`);
+      const result = await coverage(name,0,"t",timingAt(settled));
+      const delay = Date.parse(created)-Date.parse(observed);
+      expect(result.bigQueryUsage.receiptTiming.finalized).toEqual({
+        samples:1,p50Ms:delay,p95Ms:delay,maxMs:delay,above5000Ms:Number(delay>5000)
+      });
+      await coverage(name,2,"t",timingAt(new Date(Date.parse(settled)-1).toISOString()));
+    });
+
+    // Put the trigger-generated receipt and settlement clocks on the fixture's historical timeline.
+    const clocks = [
+      editReceipt, event, "DROP TRIGGER bigquery_bill_no_update", "DROP TRIGGER settlement_no_update",
+      `UPDATE bigquery_billing_evidence SET recorded_at=(SELECT min(observed_at) FROM bigquery_terminal_observations
+        WHERE intent_id=bigquery_billing_evidence.intent_id)`,
+      `UPDATE evidence_receipts SET payload=json_set(payload,'$.recordedAt',
+        (SELECT recorded_at FROM bigquery_billing_evidence WHERE receipt_id=evidence_receipts.id))
+        WHERE id GLOB 'final_*'`,
+      `UPDATE evidence_receipts SET created_at=CASE WHEN id GLOB 'pending_*' THEN '${start}'
+        ELSE CASE json_extract(payload,'$.intentId')
+          WHEN 'i' THEN '2024-01-01T00:00:05.000Z' WHEN 'second' THEN '${monday}'
+          WHEN 'third' THEN '2024-01-15T00:00:05.000Z' WHEN 'error' THEN '2024-01-22T00:00:07.000Z'
+          WHEN 'stop' THEN '2024-01-29T00:00:04.000Z' END END`,
+      `UPDATE cost_settlements SET recorded_at='2024-01-29T00:00:08.000Z'`
+    ];
+    const syncAudit = `UPDATE control_object_events SET recorded_at=
+      (SELECT created_at FROM evidence_receipts WHERE id=object_id) WHERE object_kind='receipt'`;
+    it("measures final receipt creation from first terminal observation across outcomes", async () => {
+      await corrupted("timed",[...clocks,syncAudit],"usage");
+      const before = await readFile(file("timed"));
+      const report = (await coverage("timed",0,"t",timingFlags)).bigQueryUsage.receiptTiming;
+      expect(report).toEqual({
+        scope:"first-terminal-observation-to-final-receipt-creation",
+        finalized:{samples:5,p50Ms:5000,p95Ms:7000,maxMs:7000,above5000Ms:2},
+        byOutcome:{
+          succeeded:{samples:3,p50Ms:5000,p95Ms:5001,maxMs:5001,above5000Ms:1},
+          failed:{samples:1,p50Ms:7000,p95Ms:7000,maxMs:7000,above5000Ms:1},
+          cancelled:{samples:1,p50Ms:4000,p95Ms:4000,maxMs:4000,above5000Ms:0}
+        },
+        awaitingBill:{jobs:0,oldestMs:null,above5000Ms:0}
+      });
+      expect((await readFile(file("timed"))).equals(before)).toBe(true);
+    });
+    it("ages unbilled terminal jobs at capture without counting enrichment or unmatched settlements as receipts", async () => {
+      const empty = {samples:0,p50Ms:null,p95Ms:null,maxMs:null,above5000Ms:0};
+      await corrupted("waiting",[...clocks,syncAudit],"usage-enriched");
+      for (const [milliseconds,above] of [[4999,0],[5000,1]]) {
+        const at = new Date(Date.parse(monday)+milliseconds).toISOString();
+        const report = await coverage("waiting",0,"t",timingAt(at));
+        expect(report.bigQueryUsage.receiptTiming).toMatchObject({
+          finalized:empty,byOutcome:{succeeded:empty},awaitingBill:{jobs:1,oldestMs:milliseconds+1,above5000Ms:above}
+        });
+      }
+      await corrupted("timed-unlinked",[...clocks,syncAudit,"DROP TRIGGER bigquery_bill_no_delete",
+        "DELETE FROM bigquery_billing_evidence"],"usage-one");
+      const unlinked = await coverage("timed-unlinked",0,"t",timingFlags);
+      expect(unlinked.bigQueryUsage).toMatchObject({byStage:{unlinkedSettlement:1},
+        receiptTiming:{finalized:empty,awaitingBill:{jobs:0,oldestMs:null,above5000Ms:0}}});
+      expect((await coverage("waiting",1,"peer",timingFlags)).bigQueryUsage.receiptTiming).toMatchObject({
+        finalized:empty,awaitingBill:{jobs:0,oldestMs:null,above5000Ms:0}
+      });
+    });
+    it("requires a capture and refuses inconsistent receipt clocks even with matching audit events", async () => {
+      await coverage("usage",2,"t",timingFlags.slice(1));
+      await coverage("usage",2,"t",timingFlags.slice(0,2));
+      for (const [label,query] of [
+        ["early-receipt",`UPDATE evidence_receipts SET created_at='${start}' WHERE id GLOB 'final_*'`],
+        ["late-receipt",`UPDATE cost_settlements SET recorded_at='${monday}'`],
+        ["late-pending",`UPDATE evidence_receipts SET created_at='${monday}' WHERE id GLOB 'pending_*'`]
+      ]) {
+        await corrupted(label,[...clocks,query,syncAudit],"usage-one");
+        await coverage(label,2,"t",timingFlags);
+      }
     });
     it.each([
       ["missing pending",["DROP TRIGGER receipt_immutable_delete","DELETE FROM evidence_receipts WHERE id GLOB 'pending_*'"]],

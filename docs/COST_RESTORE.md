@@ -184,6 +184,37 @@ timing flags, job evidence later than capture is also rejected. These are
 local records, not proof of provider execution, historical eligibility,
 independent user identities or pilot acceptance.
 
+### Measure recorded BigQuery receipt delays
+
+```sh
+python -B scripts/check-restore-costs.py --metrics-snapshot retained.sqlite --tenant tenant-id \
+  --bigquery-usage --bigquery-receipt-timing --as-of 2026-01-31T23:59:59.999Z --stale-after-hours 24
+```
+
+Supply the actual detached capture time, not the time of analysis. The
+timing option requires usage and both backlog flags. In
+`bigQueryUsage.receiptTiming`, `finalized` measures milliseconds from the
+first terminal observation to the creation of the matching final receipt
+(also checked against its audit event). The payload's `recordedAt` is the
+bill time, not the end of this interval. Later byte enrichment does not
+restart the clock. Each bill-linked job contributes once, including zero
+charges. `byOutcome` splits these same samples by success, failure and
+cancellation. Each group reports `samples`, nearest-rank `p50Ms` and
+`p95Ms`, `maxMs` (all three null without samples) and `above5000Ms` (strictly
+over five seconds). The backlog's hour threshold does not change this count.
+
+`awaitingBill` covers only `byStage.terminalWithoutBill`: job count, oldest
+wait at capture (null when empty) and count already over five seconds.
+These unfinished waits, unlinked settlements and jobs without a terminal
+observation never enter the percentiles. Pending receipt creation must
+fall between preparation and claim (or capture if unclaimed), and final
+receipt creation between billing and settlement. Reversed clocks or
+post-capture records invalidate the report (exit 2).
+
+This interval includes waiting for billing. It excludes the time from
+warehouse completion to observation and from receipt creation to client
+visibility. It cannot establish end-to-end latency or a service-level pass.
+
 ### Compare a detached model/tool statement
 
 Add `--auxiliary-bills statement.json` to the metrics command. Supply a

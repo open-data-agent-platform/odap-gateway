@@ -404,7 +404,15 @@ def hold_variance(tables):
     return dict(aboveHoldIntents=len(affected), recordedBudgetOverrunMicroUsd=str(overrun), **groups)
 
 
-def bigquery_usage(tables, as_of):
+def receipt_delays(values):
+    ordered = sorted(values)
+    n = len(ordered)
+    return dict(samples=n, p50Ms=ordered[(n - 1) // 2] if n else None,
+                p95Ms=ordered[(95 * n - 1) // 100] if n else None,
+                maxMs=ordered[-1] if n else None, above5000Ms=sum(ms > 5000 for ms in ordered))
+
+
+def bigquery_usage(tables, as_of, receipt_timing):
     jobs, claims = tables["bigquery_job_bindings"], tables["dispatch_claims"]
     bills, settlements = tables["bigquery_billing_evidence"], tables["cost_settlements"]
     observations = tables["bigquery_terminal_observations"]
@@ -414,6 +422,8 @@ def bigquery_usage(tables, as_of):
     stages = dict.fromkeys(("unclaimed", "awaitingOutcome", "terminalWithoutBill", "unlinkedSettlement",
                             "succeeded", "failed", "cancelled"), 0)
     starts, successes = [], []
+    delays = {outcome: [] for outcome in ("succeeded", "failed", "cancelled")}
+    waiting = []
     for key, job in jobs.items():
         intent = tables["execution_intents"][key]
         start, prepared = timestamp(intent["created_at"]), timestamp(job["created_at"])
@@ -423,28 +433,49 @@ def bigquery_usage(tables, as_of):
         claimed = timestamp(claims[key]["claimed_at"]) if key in claims else None
         if claimed is not None and not prepared <= claimed <= end:
             raise ValueError("invalid claim time")
+        if receipt_timing:
+            pending = tables["bigquery_receipts"][job["receipt_id"]][1]
+            if not prepared <= pending <= (claimed or end):
+                raise ValueError("invalid pending receipt time")
         # Unknown bytes can be enriched later. Use the first observation, never the billing date.
         witnesses = [observations[key, flag] for flag in (0, 1) if (key, flag) in observations]
         times = [timestamp(row["observed_at"]) for row in witnesses]
         if times and (claimed is None or not claimed <= times[0] <= times[-1] <= end):
             raise ValueError("invalid observation time")
         if key in bills:
-            if not times[0] <= timestamp(bills[key]["recorded_at"]) <= timestamp(settlements[key]["recorded_at"]) <= end:
+            billed, settled = timestamp(bills[key]["recorded_at"]), timestamp(settlements[key]["recorded_at"])
+            if not times[0] <= billed <= settled <= end:
                 raise ValueError("invalid charge time")
             stage = witnesses[0]["outcome"]
+            if receipt_timing:
+                # The payload's recordedAt is the bill clock, not the receipt creation event.
+                created = tables["bigquery_receipts"][bills[key]["receipt_id"]][1]
+                if not billed <= created <= settled:
+                    raise ValueError("invalid final receipt time")
+                delays[stage].append((created - times[0]) // timedelta(milliseconds=1))
             if stage == "succeeded":
                 successes.append((intent["principal_id"], times[0]))
         elif key in settlements:
             stage = "unlinkedSettlement"
         elif witnesses:
             stage = "terminalWithoutBill"
+            if receipt_timing:
+                waiting.append((end - times[0]) // timedelta(milliseconds=1))
         else:
             stage = "awaitingOutcome" if key in claims else "unclaimed"
         stages[stage] += 1
     elapsed = (min(at for _, at in successes) - min(starts)) // timedelta(milliseconds=1) if successes else None
-    return dict(boundJobs=len(jobs), unboundIntents=len(tables["execution_intents"]) - len(jobs),
-                byStage=stages, firstSuccessMs=elapsed, **weekly_usage(successes),
-                providerVerified=False, pilotAcceptance=False)
+    report = dict(boundJobs=len(jobs), unboundIntents=len(tables["execution_intents"]) - len(jobs),
+                  byStage=stages, firstSuccessMs=elapsed, **weekly_usage(successes),
+                  providerVerified=False, pilotAcceptance=False)
+    if receipt_timing:
+        report["receiptTiming"] = dict(
+            scope="first-terminal-observation-to-final-receipt-creation",
+            finalized=receipt_delays(ms for group in delays.values() for ms in group),
+            byOutcome={stage: receipt_delays(group) for stage, group in delays.items()},
+            awaitingBill=dict(jobs=len(waiting), oldestMs=max(waiting, default=None),
+                              above5000Ms=sum(ms > 5000 for ms in waiting)))
+    return report
 
 
 def bigquery_backlog(tables):
@@ -530,7 +561,11 @@ def main():
     parser.add_argument("--bigquery-bills", type=Path, help="compare detached tenant BigQuery charges")
     parser.add_argument("--bigquery-backlog", action="store_true", help="group pending SQL holds by job stage")
     parser.add_argument("--bigquery-usage", action="store_true", help="count receipt-backed job outcomes and weekly reuse")
+    parser.add_argument("--bigquery-receipt-timing", action="store_true",
+                        help="measure recorded terminal-to-receipt delays and outstanding waits at capture")
     args = parser.parse_args()
+    if args.bigquery_receipt_timing and not (args.bigquery_usage and args.as_of):
+        parser.error("--bigquery-receipt-timing requires --bigquery-usage, --as-of and --stale-after-hours")
     if args.bigquery_usage and not args.metrics_snapshot:
         parser.error("--bigquery-usage requires --metrics-snapshot")
     if args.bigquery_backlog and not args.metrics_snapshot:
@@ -555,7 +590,7 @@ def main():
                                       include_requests=args.bigquery_backlog)
             metrics = coverage(tables, report)
             if args.bigquery_usage:
-                metrics["bigQueryUsage"] = bigquery_usage(tables, args.as_of)
+                metrics["bigQueryUsage"] = bigquery_usage(tables, args.as_of, args.bigquery_receipt_timing)
             if args.bigquery_backlog:
                 metrics["bigQueryBacklog"] = bigquery_backlog(tables)
             discrepancies = False
