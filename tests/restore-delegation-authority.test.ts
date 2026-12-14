@@ -151,6 +151,85 @@ describe("offline delegated authority restore comparison",{timeout:25000},()=>{
       await check("proven","ready",2,"peer");
       await expect(metrics("ready","--include-admissions")).rejects.toMatchObject({code:2,stdout:""});
     });
+    describe("grant to admission stages",()=>{
+      const report=async(name:string,at:string)=>
+        (await metrics(name,"--admission-stages","--as-of",at,"--stale-after-hours","1")).admissionStages;
+      const expired="2099-01-01T00:00:00.000Z";
+      const capture=async(name:string)=>(await jobSqlite(file(name),"readonly-first",
+        "SELECT max(recorded_at) AS at FROM contract_lifecycle_events")).at as string;
+
+      it("distinguishes waiting for delegation, proof and issuance at an inclusive age boundary",async()=>{
+        for(const [source,stage] of [["enrolled","noDelegation"],["unused","noProof"],["proven","noContract"]]){
+          const name="stage-"+source;
+          await corrupt(name,[requestUpdate,grantUpdate,
+            "UPDATE contract_requests SET requested_at='2026-01-01T00:00:00.000Z'",
+            "UPDATE contract_human_grants SET granted_at='2026-01-01T00:00:00.001Z',expires_at='2026-01-02T00:00:00.000Z'",
+            proofUpdate,"UPDATE agent_delegation_proofs SET verified_at='2026-01-01T00:00:00.001Z'"],source);
+          await jobSqlite(file(name),"apply-contract-issuance");
+          await jobSqlite(file(name),"apply-delegated-budget");
+          expect(await report(name,"2026-01-01T01:00:00.001Z")).toMatchObject({
+            grants:1,byStage:{[stage]:1},waiting:1,stale:1,oldestWaitMs:3600000,grantToAdmissionMs:null});
+          expect(await report(name,"2026-01-01T01:00:00.000Z")).toMatchObject({stale:0,oldestWaitMs:3599999});
+          expect(await report(name,"2026-01-02T00:00:00.000Z")).toMatchObject({
+            byStage:{expired:1},waiting:0,stale:0,oldestWaitMs:null});
+        }
+      });
+      it("keeps revocations and disabled keys out of the waiting count even after expiry",async()=>{
+        expect(await report("issued",await capture("issued"))).toMatchObject({byStage:{issuedUnused:1},waiting:1});
+        await corrupt("stage-disabled",["UPDATE agent_verification_keys SET active=0"],"issued");
+        await corrupt("stage-withdrawn",["UPDATE agent_delegations SET revoked_at='2098-01-01T00:00:00.000Z'",
+          "UPDATE agent_verification_keys SET active=0"],"issued");
+        for(const [name,stage] of [["revoked-contract","contractRevoked"],["stage-disabled","keyDisabled"],
+          ["stage-withdrawn","delegationRevoked"],["issued","expired"]]){
+          const result=await report(name,expired);
+          expect(result).toMatchObject({waiting:0,byStage:{[stage]:1},grantToAdmissionMs:null});
+          expect(Object.values(result.byStage).filter(Boolean)).toEqual([1]);
+          expect(JSON.stringify(result)).not.toContain("private-reason");
+        }
+      });
+      it("times only admitted contracts, preserving consumption after key disablement, revocation and expiry",async()=>{
+        await corrupt("stage-admitted",["UPDATE agent_verification_keys SET active=0",
+          "UPDATE agent_delegations SET revoked_at='2098-01-01T00:00:00.000Z'"],"admitted");
+        const before=await readFile(file("stage-admitted"));
+        const {granted_at}=await jobSqlite(file("stage-admitted"),"readonly-first","SELECT granted_at FROM contract_human_grants");
+        const latency=Date.parse(await capture("stage-admitted"))-Date.parse(granted_at);
+        expect(await report("stage-admitted",expired)).toMatchObject({
+          grants:1,byStage:{admitted:1},waiting:0,stale:0,oldestWaitMs:null,
+          grantToAdmissionMs:{samples:1,p50:latency,p95:latency}});
+        expect((await readFile(file("stage-admitted"))).equals(before)).toBe(true);
+      });
+      it("partitions grants once and separates the two waiting clocks in a mixed cohort",async()=>{
+        await corrupt("mixed-stages",[
+          ...["recent","lapsed","waiting"].map(req=>
+            `INSERT INTO contract_requests SELECT tenant_id,principal_id,'${req}',release_id,requested_agent_id,
+              action_digest,'2098-12-31T22:00:00.000Z' FROM contract_requests WHERE id='req'`),
+          ...["recent","lapsed"].map(req=>
+            `INSERT INTO contract_human_grants SELECT tenant_id,'${req}',requester_id,'${req}',granted_by,
+              policy_revision,project_id,location,'2098-12-31T23:30:00.000Z',
+              '${req==="recent"?"2099-01-01T01:00:00.000Z":expired}' FROM contract_human_grants WHERE id='grant'`)
+        ],"admitted");
+        const result=await metrics("mixed-stages","--admission-stages","--as-of",expired,"--stale-after-hours","1");
+        expect(result).toMatchObject({scope:"recorded-tenant-grants-and-admissions",requests:4,grants:3,withoutGrant:1,
+          backlog:{oldestMs:7200000,stale:1},admissionStages:{grants:3,waiting:1,stale:0,oldestWaitMs:1800000,
+            byStage:{admitted:1,noDelegation:1,expired:1},grantToAdmissionMs:{samples:1}}});
+        expect(Object.values(result.admissionStages.byStage).filter(Boolean)).toEqual([1,1,1]);
+      });
+      it("reports zero stages for a tenant without grants and does not include unrelated intents",async()=>{
+        const {stdout}=await exec(python,["-B","scripts/check-restore-delegations.py","--tenant","peer",
+          "--metrics-snapshot",file("admitted"),"--admission-stages","--as-of",expired,"--stale-after-hours","1"]);
+        const result=JSON.parse(stdout);
+        expect(result).toMatchObject({grants:0,admissionStages:{grants:0,waiting:0,oldestWaitMs:null,
+          grantToAdmissionMs:null},executionAuthorized:false,pilotAcceptance:false});
+        expect(Object.values(result.admissionStages.byStage).every(v=>v===0)).toBe(true);
+      });
+      it("refuses future contract events, partial history and an unspecified capture time",async()=>{
+        await corrupt("future-revoke",["UPDATE contract_lifecycle_events SET recorded_at='2099-01-01T00:00:00.001Z' WHERE state='revoked'"],"revoked-contract");
+        await corrupt("lost-consumption",["DELETE FROM contract_lifecycle_events WHERE state='consumed'"],"admitted");
+        for(const name of ["future-revoke","lost-consumption","proven"])
+          await expect(report(name,expired)).rejects.toMatchObject({code:2,stdout:"",stderr:expect.stringMatching(/^No comparison:/)});
+        await expect(metrics("admitted","--admission-stages")).rejects.toMatchObject({code:2,stdout:""});
+      });
+    });
   });
   describe("grant metrics",()=>{
     const at=["--as-of","2026-01-02T01:00:00.000Z","--stale-after-hours","1"];

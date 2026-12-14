@@ -240,19 +240,63 @@ def snapshot(path, tenant, include_admissions=False):
     return tables, counts
 
 
+def latency_ms(durations):
+    values = sorted(durations)
+    n = len(values)
+    return dict(samples=n, p50=values[(n - 1) // 2], p95=values[(95 * n - 1) // 100]) if n else None
+
+
+def admission_stages(history, end, hours):
+    # The validated history has at most one delegation per grant and one contract per delegation.
+    delegations = {d["grant_id"]: d for d in history["delegations"].values()}
+    contracts = {issue["delegation_id"]: issue["contract_id"] for issue in history["issuances"].values()}
+    stages = dict.fromkeys(("admitted", "contractRevoked", "delegationRevoked", "keyDisabled", "expired",
+                            "noDelegation", "noProof", "noContract", "issuedUnused"), 0)
+    ages, delays = [], []
+    for grant in history["grants"].values():
+        start = timestamp(grant["granted_at"])
+        delegation = delegations.get(grant["id"])
+        contract = contracts.get(delegation["id"]) if delegation else None
+        if contract:
+            state, _, _, at, _ = history["lifecycles"][contract][-1]
+            if at > end:
+                raise ValueError("contract event after capture")
+            if state == "consumed":
+                stages["admitted"] += 1
+                delays.append((at - start) // timedelta(milliseconds=1))
+                continue
+            if state == "revoked":
+                stages["contractRevoked"] += 1
+                continue
+        if delegation and delegation["revoked_at"] is not None:
+            stages["delegationRevoked"] += 1
+        elif delegation and not history["keys"][delegation["agent_id"], delegation["key_id"]]["active"]:
+            stages["keyDisabled"] += 1
+        elif timestamp(grant["expires_at"]) <= end:
+            stages["expired"] += 1
+        else:
+            ages.append((end - start) // timedelta(milliseconds=1))
+            if not delegation:
+                stages["noDelegation"] += 1
+            elif (delegation["id"],) not in history["proofs"]:
+                stages["noProof"] += 1
+            else:
+                stages["issuedUnused" if contract else "noContract"] += 1
+    return dict(grants=len(history["grants"]), byStage=stages, waiting=len(ages), oldestWaitMs=max(ages, default=None),
+                stale=sum(age >= hours * 3600000 for age in ages), grantToAdmissionMs=latency_ms(delays))
+
+
 def grant_metrics(history, as_of, hours):
     requests = {key: timestamp(row["requested_at"]) for key, row in history["requests"].items()}
     # Request IDs can repeat across principals in the same tenant.
     grants = {(row["requester_id"], row["request_id"]): timestamp(row["granted_at"])
               for row in history["grants"].values()}
-    durations = sorted((at - requests[key]) // timedelta(milliseconds=1) for key, at in grants.items())
-    total = len(durations)
+    durations = ((at - requests[key]) // timedelta(milliseconds=1) for key, at in grants.items())
     waiting = requests.keys() - grants.keys()
-    report = dict(scope="recorded-tenant-human-grants-only", requests=len(requests), grants=total,
+    report = dict(scope="recorded-tenant-human-grants-only", requests=len(requests), grants=len(grants),
                   withoutGrant=len(waiting), executionAuthorized=False, pilotAcceptance=False,
                   withoutGrantShare=dict(numerator=len(waiting), denominator=len(requests)) if requests else None,
-                  grantLatencyMs=dict(samples=total, p50=durations[(total - 1) // 2],
-                                      p95=durations[(95 * total - 1) // 100]) if total else None)
+                  grantLatencyMs=latency_ms(durations))
     if as_of is not None:
         end = timestamp(as_of)
         # Expiry is a deadline, not an observed event. Do not replay a later snapshot as an earlier one.
@@ -264,6 +308,9 @@ def grant_metrics(history, as_of, hours):
         ages = [(end - requests[key]) // timedelta(milliseconds=1) for key in waiting]
         report["backlog"] = dict(asOf=as_of, staleAfterHours=hours, oldestMs=max(ages, default=None),
                                  stale=sum(age >= hours * 3600000 for age in ages))
+        if "admissions" in history:
+            report["scope"] = "recorded-tenant-grants-and-admissions"
+            report["admissionStages"] = admission_stages(history, end, hours)
     return report
 
 
@@ -276,6 +323,8 @@ def main():
     parser.add_argument("--tenant", required=True)
     parser.add_argument("--include-admissions", action="store_true",
                         help="also compare delegated issuance, lifecycle and admission history (0022+)")
+    parser.add_argument("--admission-stages", action="store_true",
+                        help="measure post-grant stages at capture time (0022+)")
     parser.add_argument("--as-of", help="snapshot capture time in UTC with milliseconds")
     parser.add_argument("--stale-after-hours", type=int, help="inclusive wait threshold in whole hours")
     args = parser.parse_args()
@@ -283,14 +332,14 @@ def main():
         parser.error("--restored and --reference must be supplied together")
     if args.include_admissions and not args.restored:
         parser.error("--include-admissions requires a snapshot comparison")
-    if args.as_of is not None or args.stale_after_hours is not None:
+    if args.admission_stages or args.as_of is not None or args.stale_after_hours is not None:
         if not args.metrics_snapshot or not args.as_of or (args.stale_after_hours or 0) < 1:
             parser.error("backlog requires --metrics-snapshot, --as-of and positive --stale-after-hours")
     try:
         if not text(args.tenant, 256):
             raise ValueError("invalid tenant")
         if args.metrics_snapshot:
-            history, _ = snapshot(args.metrics_snapshot.resolve(strict=True), args.tenant)
+            history, _ = snapshot(args.metrics_snapshot.resolve(strict=True), args.tenant, args.admission_stages)
             print(json.dumps(grant_metrics(history, args.as_of, args.stale_after_hours)))
             return 0
         restored, reference = distinct_snapshots(args.restored, args.reference)

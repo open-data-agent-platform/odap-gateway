@@ -517,6 +517,27 @@ The capture time is supplied, not verified. A long wait does not establish
 abandonment or current eligibility. Grant latency is not contract issuance
 or query latency. No report authorizes execution or establishes pilot acceptance.
 
+To distinguish a delay **after** a human grant, add `--admission-stages`
+to the timed report (schema 0022+, both timing flags required):
+
+```sh
+python -B scripts/check-restore-delegations.py --metrics-snapshot snapshot.sqlite --tenant tenant-id --as-of 2026-01-02T12:00:00.000Z --stale-after-hours 24 --admission-stages
+```
+
+`admissionStages.byStage` counts each grant once. Recorded admission takes
+precedence over later changes, followed by contract revocation, delegation
+revocation, a disabled key, then grant expiry (including the deadline).
+The remaining grants count toward `waiting`: no delegation, no proof,
+no issuance after proof, or an unused issued contract. `oldestWaitMs` and
+`stale` use age since grant, not time in the latest stage. The separate
+top-level backlog still covers only requests without a grant.
+
+`grantToAdmissionMs` gives nearest-rank P50/P95 for admitted grants only
+(null without samples). A missing link or a recorded contract event later
+than capture invalidates the report. Key state has no change timestamp;
+use the actual snapshot, not a reconstructed earlier date. Waiting does
+not imply eligibility or abandonment. Admission does not prove a query ran.
+
 ### Retain release retirement history
 
 An older snapshot can lose a release retirement while membership, delegation,
