@@ -32,7 +32,7 @@ def inventory(db, table, columns, tenant, extra=""):
     for values in rows:
         row = dict(zip(names, values))
         for key, value in row.items():
-            if key.endswith("_units") or key == "sequence":
+            if key.endswith("_units") or key in ("sequence", "actual_micro_usd"):
                 if type(value) is not int or not 0 <= value <= MAX_UNITS:
                     raise ValueError("invalid counter")
             elif not isinstance(value, str) or not value.strip() or len(value) > 4096 or "\0" in value:
@@ -49,11 +49,22 @@ def unique(rows, column):
         raise ValueError("duplicate binding")
 
 
-def snapshot(path, tenant):
-    with open_snapshot(path, "control_tenants", "control_object_events", "evidence_receipts", "approval_contracts", *TABLES) as db:
+def snapshot(path, tenant, *, include_jobs=False):
+    sources = TABLES.copy()
+    if include_jobs:
+        sources.update(bigquery_job_bindings="intent_id,project_id,location,job_id",
+                       dispatch_claims="intent_id",
+                       bigquery_billing_evidence="intent_id,receipt_id,evidence_ref,actual_micro_usd,actor")
+    with open_snapshot(path, "control_tenants", "control_object_events", "evidence_receipts", "approval_contracts", *sources) as db:
         if db.execute("SELECT id FROM main.control_tenants WHERE id=? COLLATE BINARY", (tenant,)).fetchmany(2) != [(tenant,)]:
             raise ValueError("missing tenant")
-        tables = {name: inventory(db, name, columns, tenant) for name, columns in TABLES.items()}
+        tables = {name: inventory(db, name, columns, tenant) for name, columns in sources.items()}
+        if include_jobs and db.execute("""SELECT 1 FROM main.bigquery_billing_evidence b
+            JOIN main.bigquery_job_bindings j ON b.tenant_id=j.tenant_id AND b.intent_id=j.intent_id
+            WHERE b.tenant_id=? COLLATE BINARY AND (b.attributed_project IS NOT NULL OR b.attributed_location IS NOT NULL)
+              AND (b.attributed_project IS NOT j.project_id OR b.attributed_location IS NOT j.location) LIMIT 1""",
+                                       (tenant,)).fetchone():
+            raise ValueError("inconsistent job attribution")
         events = inventory(db, "control_object_events", "sequence,object_kind,object_id,actor,recorded_at", tenant,
                            "AND object_kind IN ('auxiliary_cost_reserved','auxiliary_cost_settled')")
         if db.execute("""SELECT 1 FROM main.cost_settlements s WHERE s.tenant_id=? COLLATE BINARY
@@ -177,7 +188,7 @@ def unique_fields(pairs):
     return fields
 
 
-def auxiliary_bills(path, tenant, tables):
+def statement_rows(path, tenant):
     limit = 8 * 1024 * 1024
     if not path.is_file():
         raise ValueError("invalid statement")
@@ -189,8 +200,62 @@ def auxiliary_bills(path, tenant, tables):
     if (not isinstance(data, dict) or set(data) != {"tenantId", "bills"} or data["tenantId"] != tenant
             or not isinstance(data["bills"], list) or len(data["bills"]) > MAX_ROWS):
         raise ValueError("invalid statement scope")
+    return data["bills"]
+
+
+def bigquery_bills(path, tenant, tables):
     statement, references = {}, set()
-    for bill in data["bills"]:
+    for bill in statement_rows(path, tenant):
+        if (not isinstance(bill, dict) or set(bill) != {"tenantId", "jobReference", "reference", "amount", "unit", "status"}
+                or bill["tenantId"] != tenant or bill["status"] != "final" or bill["unit"] != "micro-USD"):
+            raise ValueError("invalid job charge")
+        job, ref, amount = bill["jobReference"], bill["reference"], bill["amount"]
+        if (not isinstance(job, dict) or set(job) != {"projectId", "location", "jobId"}
+                or not all(isinstance(v, str) and v.strip() and len(v) <= 4096 and "\0" not in v for v in job.values())
+                or not re.fullmatch(r"odap_[0-9a-f]{64}", job["jobId"])
+                or not isinstance(ref, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9:._-]{0,127}", ref)
+                or type(amount) is not int or not 0 <= amount <= MAX_UNITS):
+            raise ValueError("invalid job bill")
+        identity = job["projectId"], job["location"], job["jobId"]
+        if identity in statement or ref in references:
+            raise ValueError("duplicate job bill")
+        references.add(ref)
+        statement[identity] = ref, amount
+
+    jobs, claims = tables["bigquery_job_bindings"], tables["dispatch_claims"]
+    bills, settlements = tables["bigquery_billing_evidence"], tables["cost_settlements"]
+    unique(bills, "evidence_ref")
+    unique(jobs, "job_id")
+    if (not bills.keys() <= claims.keys() <= jobs.keys() <= tables["execution_intents"].keys()
+            or not bills.keys() <= settlements.keys()):
+        raise ValueError("unbound job evidence")
+    counts = dict(matched=0, changed=0, ledgerOnly=0, pendingWithBill=0, pendingWithoutBill=0,
+                  unclaimed=len(jobs) - len(claims), unboundSettlements=len(settlements) - len(bills))
+    for key in claims:
+        job = jobs[key]
+        if key in settlements and key not in bills:
+            continue  # No evidence to bind a statement row to this settlement.
+        external = statement.pop((job["project_id"], job["location"], job["job_id"]), None)
+        if key not in bills:
+            counts["pendingWithoutBill" if external is None else "pendingWithBill"] += 1
+            continue
+        local, settled = bills[key], settlements[key]
+        if (local["receipt_id"] != "final_" + job["job_id"] or local["receipt_id"] != settled["receipt_id"]
+                or local["actor"] != settled["actor"] or local["actual_micro_usd"] != settled["actual_units"]):
+            raise ValueError("inconsistent job settlement")
+        if external is None:
+            counts["ledgerOnly"] += 1
+        elif external == (local["evidence_ref"], local["actual_micro_usd"]):
+            counts["matched"] += 1
+        else:
+            counts["changed"] += 1
+    counts["statementOnly"] = len(statement)
+    return dict(counts, issuerAuthenticated=False), any(n for k, n in counts.items() if k not in ("matched", "unclaimed"))
+
+
+def auxiliary_bills(path, tenant, tables):
+    statement, references = {}, set()
+    for bill in statement_rows(path, tenant):
         if (not isinstance(bill, dict) or set(bill) != {"operationRef", "reference", "actualMicroUsd", "unit", "status"}
                 or bill["status"] != "final" or bill["unit"] != "micro-USD"):
             raise ValueError("invalid statement row")
@@ -285,7 +350,10 @@ def main():
     parser.add_argument("--stale-after-hours", type=int)
     parser.add_argument("--hold-variance", action="store_true", help="compare settled bills with their original holds")
     parser.add_argument("--auxiliary-bills", type=Path, help="compare a detached tenant model/tool statement")
+    parser.add_argument("--bigquery-bills", type=Path, help="compare detached tenant BigQuery charges")
     args = parser.parse_args()
+    if args.bigquery_bills and not args.metrics_snapshot:
+        parser.error("--bigquery-bills requires --metrics-snapshot")
     if args.auxiliary_bills and not args.metrics_snapshot:
         parser.error("--auxiliary-bills requires --metrics-snapshot")
     if args.hold_variance and not args.metrics_snapshot:
@@ -299,11 +367,15 @@ def main():
         if not args.tenant.strip() or len(args.tenant) > 256 or "\0" in args.tenant:
             raise ValueError("invalid tenant")
         if args.metrics_snapshot:
-            tables, report = snapshot(args.metrics_snapshot.resolve(strict=True), args.tenant)
+            tables, report = snapshot(args.metrics_snapshot.resolve(strict=True), args.tenant,
+                                      include_jobs=bool(args.bigquery_bills))
             metrics = coverage(tables, report)
             discrepancies = False
             if args.auxiliary_bills:
                 metrics["auxiliaryBills"], discrepancies = auxiliary_bills(args.auxiliary_bills, args.tenant, tables)
+            if args.bigquery_bills:
+                metrics["bigQueryBills"], job_diff = bigquery_bills(args.bigquery_bills, args.tenant, tables)
+                discrepancies = discrepancies or job_diff
             if args.hold_variance:
                 metrics["holdVariance"] = hold_variance(tables)
             if args.as_of:

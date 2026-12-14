@@ -126,8 +126,33 @@ reference or amount is `changed`. A settlement without a statement row is
 Open reservations are `pendingWithBill` or `pendingWithoutBill`, with an
 explicit zero bill counting as present. Any non-match, including pending,
 also triggers exit 1. No identifiers are printed and no ledger is changed.
-Exit 0 does not authenticate the issuer, compare SQL bills or detect
+This option alone does not authenticate the issuer, compare SQL bills or detect
 operations absent from both inputs.
+
+### Compare detached BigQuery charges
+
+Add `--bigquery-bills jobs.json` to the metrics command, alone or together
+with `--auxiliary-bills`. Use the same tenant, retained period and file limits
+as above. Each normalized final charge has the shape used by the job adapter:
+
+```json
+{"tenantId":"tenant-id","bills":[{"tenantId":"tenant-id","jobReference":{"projectId":"demo-project","location":"US","jobId":"odap_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},"reference":"bill:1","amount":0,"unit":"micro-USD","status":"final"}]}
+```
+
+`bigQueryBills` matches exact project, location and job ID within the tenant.
+Both that tuple and the charge reference must be unique. References start
+with an ASCII letter or digit, followed by up to 127 letters, digits or
+`: . _ -`. Amounts use the same integer range as above. Invalid statements
+or inconsistent local evidence (including receipt, actor or amount) exit 2.
+
+Prepared jobs without a dispatch claim are `unclaimed` and do not by
+themselves fail comparison. Claimed jobs awaiting settlement count as
+`pendingWithBill` or `pendingWithoutBill`. SQL settlements without BigQuery
+evidence count as `unboundSettlements`, including other SQL sources in a
+mixed snapshot. Neither unclaimed jobs nor unbound settlements consume
+statement rows. Pending, unbound, `ledgerOnly`, `statementOnly` or `changed`
+(reference or amount) counts trigger exit 1. A match does not authenticate
+the issuer or prove completeness. This check never fetches or settles bills.
 
 Regression coverage: `tests/restore-cost-accounting.test.ts` creates actual
 migrated synthetic SQLite databases, takes point-in-time copies across pending,

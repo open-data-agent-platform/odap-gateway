@@ -7,6 +7,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { reserveAuxiliaryCost, settleAuxiliaryCost } from "../lib/auxiliary-costs";
 import { exportAuxiliaryCostEvidence } from "../lib/auxiliary-cost-evidence-export";
 import { settleIntentCost } from "../lib/cost-settlement";
+import { prepareIntentJob } from "../lib/bigquery-job-storage";
+import { reconcileBigQueryBill } from "../lib/bigquery-billing";
 import { bill, receipt, reservation } from "./fixtures/auxiliary-cost-cases";
 import { jobDatabase, jobSqlite, jobTransactionalDatabase } from "./fixtures/job-sqlite";
 
@@ -178,6 +180,48 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
     await changed("early-bill",["DROP TRIGGER settlement_no_update",
       "UPDATE cost_settlements SET recorded_at='2000-01-01T00:00:00.000Z'"], "dated-final");
     await coverage("early-bill",2,"t",flags);
+  }, 30000);
+
+  it("compares detached BigQuery bills by full job identity and checks local evidence", async () => {
+    const path = join(dir,"jobs.json");
+    const flags = ["--bigquery-bills",path];
+    const save = (bills: unknown[]) => writeFile(path,JSON.stringify({tenantId:"t",bills}));
+    await copyFile(file("sql-hold"),file("jobs"));
+    const owner = access("jobs");
+    const { identity: { jobReference } } = await prepareIntentJob(owner,"i",
+      {BIGQUERY_PROJECT_ID:"demo-project",BIGQUERY_LOCATION:"US"});
+    const charge = {tenantId:"t",jobReference,reference:"fixture:charge-01",status:"final",unit:"micro-USD",amount:0};
+    await save([]);
+    expect((await coverage("jobs",0,"t",flags)).bigQueryBills.unclaimed).toBe(1);
+    expect((await coverage("final",1,"t",flags)).bigQueryBills.unboundSettlements).toBe(1);
+    await sql("jobs","INSERT INTO dispatch_claims(tenant_id,intent_id,claimed_by,maximum_bytes_billed) VALUES('t','i','owner',1024)");
+    expect((await coverage("jobs",1,"t",flags)).bigQueryBills.pendingWithoutBill).toBe(1);
+    await save([charge]);
+    expect((await coverage("jobs",1,"t",flags)).bigQueryBills.pendingWithBill).toBe(1);
+    await sql("jobs","INSERT INTO bigquery_terminal_observations(tenant_id,intent_id,outcome,has_bytes,billed_bytes,observed_by) VALUES('t','i','succeeded',1,700,'owner')");
+    await reconcileBigQueryBill(owner,"i",async () => charge);
+    const before = await readFile(file("jobs"));
+    const report = await coverage("jobs",0,"t",flags);
+    expect(report.bigQueryBills).toMatchObject({matched:1,issuerAuthenticated:false});
+    expect(JSON.stringify(report)).not.toMatch(/fixture:|demo-project|odap_/);
+    expect((await readFile(file("jobs"))).equals(before)).toBe(true);
+    for (const drift of [{location:"EU"},{projectId:"other-project"}]) {
+      await save([{...charge,jobReference:{...jobReference,...drift}}]);
+      expect((await coverage("jobs",1,"t",flags)).bigQueryBills).toMatchObject({ledgerOnly:1,statementOnly:1});
+    }
+    for (const drift of [{amount:1},{reference:"fixture:different"}]) {
+      await save([{...charge,...drift}]);
+      expect((await coverage("jobs",1,"t",flags)).bigQueryBills.changed).toBe(1);
+    }
+    for (const rows of [[charge,charge],[{...charge,tenantId:"peer"}],[{...charge,amount:false}],
+      [charge,{...charge,jobReference:{...jobReference,location:"EU"}}]]) {
+      await save(rows);
+      await coverage("jobs",2,"t",flags);
+    }
+    await save([charge]);
+    await changed("bad-job",["DROP TRIGGER bigquery_bill_no_update",
+      "UPDATE bigquery_billing_evidence SET actual_micro_usd=1"],"jobs");
+    await coverage("bad-job",2,"t",flags);
   }, 30000);
 
   it("compares detached auxiliary bills by operation, not aggregate spend", async () => {
