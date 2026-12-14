@@ -91,9 +91,11 @@ Use only trusted server configuration. Opening requires an existing regular
 file with the exact dedicated schema. Each offer checks tenant and consumer,
 rechecks the schema inside a write transaction and returns its key only after
 commit with synchronous FULL. An identical replay increments the attempt
-counter; conflicting payload bytes reject the transaction. SQLite errors
-propagate without automatic retries. Resolve contention or storage errors
-before resuming. Do not share one archive across unrelated source lineages.
+counter; conflicting payload bytes reject the transaction. Only SQLite
+`SQLITE_BUSY` (5) at `BEGIN IMMEDIATE` with no open transaction uses the
+batch's shared retry budget. Other errors, including contention at commit,
+propagate without automatic retries. Resolve persistent contention or storage
+errors before resuming. Do not share one archive across unrelated source lineages.
 The adapter does not schedule delivery, authenticate backups, prove independent
 custody or establish power-loss durability on a particular filesystem.
 

@@ -90,6 +90,51 @@ describe("tenant audit stream checkpoint", () => {
     expect(await jobSqlite(sink,"readonly-first","SELECT count(*) n FROM accepted")).toEqual({ n: 0 });
   }, 30000);
 
+  it("rolls back SQLite sink commit contention without a second offer", async () => {
+    await newSink("reader.db");
+    const archive = openAuditSink(sink, "a", "archive");
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const reader = new DatabaseSync(sink);
+    const offer = vi.fn(archive.accept);
+    try {
+      reader.exec("BEGIN; SELECT * FROM accepted");
+      await expect(drain(a, "archive", offer, 1)).rejects.toMatchObject({ errcode: 5 });
+      expect(offer).toHaveBeenCalledTimes(1);
+      expect(await cursor()).toBeNull();
+      reader.exec("ROLLBACK");
+      expect(reader.prepare("SELECT count(*) n FROM accepted").get()?.n).toBe(0);
+      await expect(deliver(a, "archive", archive.accept)).resolves.toBe("acknowledged");
+    } finally { reader.close(); archive.close(); }
+  }, 30000);
+
+  it("bounds SQLite sink writer contention and retries the same unacknowledged event", async () => {
+    await newSink("busy.db");
+    const archive = openAuditSink(sink, "a", "archive");
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const lock = new DatabaseSync(sink);
+    const offers: string[] = [];
+    try {
+      lock.exec("BEGIN IMMEDIATE");
+      await expect(drain(a, "archive", async event => {
+        offers.push(event.objectId);
+        return archive.accept(event);
+      }, 1)).rejects.toBeInstanceOf(RetryableAuditSinkError);
+      expect(offers).toEqual(["one", "one", "one"]);
+      expect(await cursor()).toBeNull();
+      expect(lock.prepare("SELECT count(*) n FROM accepted").get()?.n).toBe(0);
+
+      const recovered = await drain(a, "archive", async event => {
+        offers.push(event.objectId);
+        try { return await archive.accept(event); }
+        finally { if (lock.isTransaction) lock.exec("ROLLBACK"); }
+      }, 1);
+      expect(recovered.acknowledged).toBe(1);
+      expect(offers).toEqual(["one", "one", "one", "one", "one"]);
+      expect(lock.prepare("SELECT attempts FROM accepted").all()).toEqual([{ attempts: 1 }]);
+      expect(await cursor()).not.toBeNull();
+    } finally { lock.close(); archive.close(); }
+  }, 30000);
+
   it("shares a bounded retry budget across events and retains committed progress", async () => {
     const offers: string[] = [];
     await expect(drain(a, "archive", async event => {

@@ -1,6 +1,6 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import type { deliverNextControlEvent } from "../../lib/control-audit-delivery";
+import { RetryableAuditSinkError, type deliverNextControlEvent } from "../../lib/control-audit-delivery";
 
 type Accept = Parameters<typeof deliverNextControlEvent>[2];
 export const auditSinkSchema = `CREATE TABLE accepted(tenant TEXT,consumer TEXT,seq TEXT,payload TEXT,attempts INTEGER,
@@ -32,7 +32,16 @@ export function openAuditSink(path: string, tenantId: string, consumerId: string
           ![objectKind, objectId, actor, recordedAt].every(value => typeof value === "string" && value.length))
         throw new Error("Invalid audit event");
       const payload = JSON.stringify({ tenantId, consumerId, sequence, objectKind, objectId, actor, recordedAt });
-      db.exec("BEGIN IMMEDIATE");
+      try {
+        db.exec("BEGIN IMMEDIATE");
+      } catch (error) {
+        // Only SQLITE_BUSY before acquiring the writer lock is safe to retry here.
+        if (!db.isTransaction && error && typeof error === "object" &&
+            "code" in error && error.code === "ERR_SQLITE_ERROR" &&
+            "errcode" in error && error.errcode === 5)
+          throw new RetryableAuditSinkError("Audit writer busy", { cause: error });
+        throw error;
+      }
       try {
         checkSchema();
         if (save.run(tenantId, consumerId, sequence, payload).changes !== 1) throw new Error("Audit delivery conflict");
