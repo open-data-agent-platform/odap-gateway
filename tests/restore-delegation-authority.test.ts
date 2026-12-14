@@ -40,6 +40,14 @@ const keyUpdate="DROP TRIGGER agent_key_disable_only",delegationUpdate="DROP TRI
 const grantUpdate="DROP TRIGGER human_grant_no_update",requestUpdate="DROP TRIGGER contract_request_no_update";
 const proofUpdate="DROP TRIGGER delegation_proof_no_update";
 
+async function metrics(name: string, ...options: string[]) {
+  const {stdout,stderr}=await exec(python,["-B","scripts/check-restore-delegations.py",
+    "--metrics-snapshot",file(name),"--tenant","t",...options]);
+  expect(stderr).toBe("");
+  expect(stdout).not.toMatch(/google:|reporter|test-gateway|sha256:|public_hex|SELECT |\.sqlite|[0-9a-f]{64}/);
+  return JSON.parse(stdout);
+}
+
 describe("offline delegated authority restore comparison",{timeout:25000},()=>{
   beforeAll(async()=>{
     vi.spyOn(globalThis,"fetch").mockRejectedValue(new Error("No network in restore comparison"));
@@ -71,6 +79,58 @@ describe("offline delegated authority restore comparison",{timeout:25000},()=>{
   afterAll(async()=>{
     expect(globalThis.fetch).not.toHaveBeenCalled();vi.restoreAllMocks();
     if(dir)await rm(dir,{recursive:true,force:true});
+  });
+  describe("grant metrics",()=>{
+    const at=["--as-of","2026-01-02T01:00:00.000Z","--stale-after-hours","1"];
+    it("keeps peer data out of an empty denominator and does not infer abandonment",async()=>{
+      const {stdout}=await exec(python,["-B","scripts/check-restore-delegations.py",
+        "--metrics-snapshot",file("proven"),"--tenant","peer",...at]);
+      expect(JSON.parse(stdout)).toEqual({scope:"recorded-tenant-human-grants-only",requests:0,grants:0,
+        withoutGrant:0,withoutGrantShare:null,grantLatencyMs:null,executionAuthorized:false,pilotAcceptance:false,
+        backlog:{asOf:at[1],staleAfterHours:1,stale:0,oldestMs:null}});
+    });
+    it("matches grants by requester and request, with inclusive age and cross-day millisecond latency",async()=>{
+      await corrupt("queue",[requestUpdate,grantUpdate,
+        "UPDATE contract_requests SET requested_at='2026-01-01T00:00:00.000Z'",
+        "UPDATE contract_human_grants SET granted_at='2026-01-02T00:00:00.002Z',expires_at='2026-01-03T00:00:00.000Z'",
+        "INSERT INTO contract_requests SELECT tenant_id,'other',id,release_id,requested_agent_id,action_digest,'2026-01-02T00:00:00.000Z' FROM contract_requests",
+        "INSERT INTO contract_requests SELECT tenant_id,principal_id,'recent',release_id,requested_agent_id,action_digest,'2026-01-02T00:00:00.001Z' FROM contract_requests WHERE principal_id='other'",
+        "INSERT INTO contract_requests SELECT tenant_id,principal_id,'fast',release_id,requested_agent_id,action_digest,'2026-01-02T00:00:00.001Z' FROM contract_requests WHERE id='recent'",
+        "INSERT INTO contract_human_grants SELECT tenant_id,'second','other','fast',granted_by,policy_revision,project_id,location,granted_at,expires_at FROM contract_human_grants"
+      ],"enrolled");
+      const before=await readFile(file("queue"));
+      expect(await metrics("queue",...at)).toEqual({scope:"recorded-tenant-human-grants-only",requests:4,grants:2,
+        withoutGrant:2,withoutGrantShare:{numerator:2,denominator:4},grantLatencyMs:{samples:2,p50:1,p95:86400002},
+        backlog:{asOf:at[1],staleAfterHours:1,stale:1,oldestMs:3600000},executionAuthorized:false,pilotAcceptance:false});
+      expect((await readFile(file("queue"))).equals(before)).toBe(true);
+    });
+    it("keeps grants after revocation and reports no fabricated latency for a wholly ungranted cohort",async()=>{
+      const report=await metrics("ineligible");
+      expect(report).toMatchObject({requests:1,grants:1,withoutGrant:0,grantLatencyMs:{samples:1}});
+      expect(report).not.toHaveProperty("backlog");
+      await corrupt("waiting",["DROP TRIGGER human_grant_no_delete","DELETE FROM contract_human_grants"],"enrolled");
+      expect(await metrics("waiting")).toMatchObject({requests:1,grants:0,withoutGrant:1,
+        withoutGrantShare:{numerator:1,denominator:1},grantLatencyMs:null});
+    });
+    it("rejects impossible capture times, incomplete flags and mixed comparison mode",async()=>{
+      await corrupt("future-proof",[proofUpdate,grantUpdate,requestUpdate,
+        "UPDATE contract_requests SET requested_at='2026-01-01T00:00:00.000Z'",
+        "UPDATE contract_human_grants SET granted_at='2026-01-02T01:00:00.000Z',expires_at='2026-01-03T00:00:00.000Z'",
+        "UPDATE agent_delegation_proofs SET verified_at='2026-01-02T01:00:00.001Z'"]);
+      for(const args of [at,at.slice(0,2),at.slice(2),[...at.slice(0,3),"0"],["--reference",file("unused")],
+        ["--as-of","2026-02-30T00:00:00.000Z",...at.slice(2)]])
+        await expect(metrics("future-proof",...args)).rejects.toMatchObject({code:2,stdout:""});
+      expect(await metrics("future-proof","--as-of","2026-01-02T01:00:00.001Z",...at.slice(2)))
+        .toMatchObject({backlog:{stale:0,oldestMs:null}});
+    });
+    it("refuses missing links and sidecars without disclosing the file or a partial report",async()=>{
+      await corrupt("no-request",["DROP TRIGGER contract_request_no_delete","DELETE FROM contract_requests"]);
+      await copyFile(file("unused"),file("journal"));
+      await writeFile(file("journal")+"-wal","synthetic journal");
+      for(const name of ["journal","no-request","pre20"])
+        await expect(metrics(name)).rejects.toMatchObject({code:2,stdout:"",
+          stderr:expect.stringMatching(/^No comparison: unusable standalone snapshots, tenant or delegation bindings\.\r?\n$/)});
+    });
   });
   it("compares retained history without changing bytes or creating sidecars",async()=>{
     await copyFile(file("withdrawn"),file("restored"));

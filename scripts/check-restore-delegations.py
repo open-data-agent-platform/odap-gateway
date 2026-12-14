@@ -1,6 +1,6 @@
-"""Compare recorded delegation history in detached snapshots, without restoring authority."""
+"""Compare delegation history or measure recorded human grants, without restoring authority."""
 import argparse
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import re
@@ -106,15 +106,55 @@ def snapshot(path, tenant):
     return tables, counts
 
 
+def grant_metrics(history, as_of, hours):
+    requests = {key: timestamp(row["requested_at"]) for key, row in history["requests"].items()}
+    # Request IDs can repeat across principals in the same tenant.
+    grants = {(row["requester_id"], row["request_id"]): timestamp(row["granted_at"])
+              for row in history["grants"].values()}
+    durations = sorted((at - requests[key]) // timedelta(milliseconds=1) for key, at in grants.items())
+    total = len(durations)
+    waiting = requests.keys() - grants.keys()
+    report = dict(scope="recorded-tenant-human-grants-only", requests=len(requests), grants=total,
+                  withoutGrant=len(waiting), executionAuthorized=False, pilotAcceptance=False,
+                  withoutGrantShare=dict(numerator=len(waiting), denominator=len(requests)) if requests else None,
+                  grantLatencyMs=dict(samples=total, p50=durations[(total - 1) // 2],
+                                      p95=durations[(95 * total - 1) // 100]) if total else None)
+    if as_of is not None:
+        end = timestamp(as_of)
+        # Expiry is a deadline, not an observed event. Do not replay a later snapshot as an earlier one.
+        if (any(at > end for at in requests.values()) or any(at > end for at in grants.values())
+                or any(timestamp(row["verified_at"]) > end for row in history["proofs"].values())
+                or any(row["revoked_at"] and timestamp(row["revoked_at"]) > end
+                       for row in history["delegations"].values())):
+            raise ValueError("inconsistent capture time")
+        ages = [(end - requests[key]) // timedelta(milliseconds=1) for key in waiting]
+        report["backlog"] = dict(asOf=as_of, staleAfterHours=hours, oldestMs=max(ages, default=None),
+                                 stale=sum(age >= hours * 3600000 for age in ages))
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--restored", required=True, type=Path)
-    parser.add_argument("--reference", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--restored", type=Path)
+    mode.add_argument("--metrics-snapshot", type=Path, help="summarize recorded requests and grant latency")
+    parser.add_argument("--reference", type=Path)
     parser.add_argument("--tenant", required=True)
+    parser.add_argument("--as-of", help="snapshot capture time in UTC with milliseconds")
+    parser.add_argument("--stale-after-hours", type=int, help="inclusive wait threshold in whole hours")
     args = parser.parse_args()
+    if bool(args.restored) != bool(args.reference):
+        parser.error("--restored and --reference must be supplied together")
+    if args.as_of is not None or args.stale_after_hours is not None:
+        if not args.metrics_snapshot or not args.as_of or (args.stale_after_hours or 0) < 1:
+            parser.error("backlog requires --metrics-snapshot, --as-of and positive --stale-after-hours")
     try:
         if not text(args.tenant, 256):
             raise ValueError("invalid tenant")
+        if args.metrics_snapshot:
+            history, _ = snapshot(args.metrics_snapshot.resolve(strict=True), args.tenant)
+            print(json.dumps(grant_metrics(history, args.as_of, args.stale_after_hours)))
+            return 0
         restored, reference = distinct_snapshots(args.restored, args.reference)
         old, old_counts = snapshot(restored, args.tenant)
         other, other_counts = snapshot(reference, args.tenant)

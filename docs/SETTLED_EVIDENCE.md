@@ -467,6 +467,30 @@ This does not check the entire semantic/policy graph, current expiry/eligibility
 dispatch claims or independently establish reference freshness. Keep copies isolated;
 do not erase proof/revocation history or reenable keys to repair a discrepancy.
 
+### Measure BigQuery request and grant delays
+
+For one detached snapshot, use the same tenant and delegation history checks:
+
+```sh
+python -B scripts/check-restore-delegations.py --metrics-snapshot snapshot.sqlite --tenant tenant-id
+python -B scripts/check-restore-delegations.py --metrics-snapshot snapshot.sqlite --tenant tenant-id --as-of 2026-01-02T12:00:00.000Z --stale-after-hours 24
+```
+
+`withoutGrant` counts retained requests without a recorded human grant,
+matching both requester and request ID within the tenant. `withoutGrantShare`
+uses all retained requests as its denominator (null for an empty cohort).
+`grantLatencyMs` reports sample count and nearest-rank P50/P95 from request
+to grant, or null without grants. Expiry, later delegation revocation and
+membership changes do not erase the original decision.
+
+Supply both optional flags to measure the oldest wait and the number waiting
+at least the given positive whole hours. Use the actual snapshot capture
+time in UTC with milliseconds. A later recorded request, grant, proof or
+revocation makes this report invalid (exit 2); future expiry alone does not.
+The capture time is supplied, not verified. A long wait does not establish
+abandonment or current eligibility. Grant latency is not contract issuance
+or query latency. No report authorizes execution or establishes pilot acceptance.
+
 ### Retain release retirement history
 
 An older snapshot can lose a release retirement while membership, delegation,
