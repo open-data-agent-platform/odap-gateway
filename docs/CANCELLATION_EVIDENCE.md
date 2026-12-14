@@ -114,3 +114,30 @@ refund a charge or claim independent acceptance.
 The [offline cancellation restore comparison](CANCELLATION_RESTORE.md) checks
 two retained database snapshots for lost or changed request provenance, including
 legacy unattributed requests. Matching backups do not authorize any retry.
+
+## Match a request to a settlement
+
+To check what was recorded after a request, retain the original request and
+its checksum. Once the job has a final charge, obtain the separate
+[delegated settlement](SETTLED_EVIDENCE.md) and its independently retained
+checksum. Use the same expected tenant, intent and audience:
+
+```sh
+node dist/evidence/scripts/verify-cancellation-evidence.js request.json tenant intent audience request.sha256 --settled settled.json settled.sha256
+```
+
+Both files must pass their own checks (64 KiB request, 4 MiB settlement).
+The verifier rejects non-delegated settlements. It compares the contract,
+action digest, full job address, action tag, pending receipt, claim actor,
+claim time, byte cap and compiled body digest. The request must be recorded
+between the claim and the terminal observation, inclusive. The requester
+need not be the claimant. A mismatch exits 1 without a partial report.
+
+On success the scope is `recorded-request-and-settlement-only`. The report
+includes `requestDigest`, `settlementDigest`, `recordedOutcome` and
+`actualMicroUsd`, without names or job references. A request can precede
+`succeeded`, `failed` or `cancelled`, and even a cancelled job can cost money.
+`cancellationConfirmed` and `issuerAuthenticated` stay false. Matching records
+do not prove request delivery, causality, provider timing or invoice accuracy.
+Before settlement, use the request-only command; a missing settlement does
+not mean that the job was cancelled or free.

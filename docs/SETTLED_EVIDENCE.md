@@ -364,7 +364,9 @@ cancellation. No cancellation was sent to a warehouse.
 
 Recorded delegated request provenance has a separate
 [owner-scoped export and detached verifier](CANCELLATION_EVIDENCE.md).
-It does not change either settled profile or add a cancellation-success claim.
+Use the request verifier's [`--settled` mode](CANCELLATION_EVIDENCE.md#match-a-request-to-a-settlement)
+to match both pinned exports to one delegated dispatch. It does not change
+either settled profile or add a cancellation-success claim.
 
 ## Recover from a synthetic snapshot
 

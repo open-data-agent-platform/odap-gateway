@@ -10,6 +10,8 @@ import { exportCancellationEvidence } from "../lib/cancellation-evidence-export"
 import { requestDelegatedCancellation } from "../lib/delegated-cancellation";
 import { reconcileDelegatedBill } from "../lib/delegated-billing";
 import { observeDelegatedClaim } from "../lib/delegated-job-recovery";
+import { exportSettledEvidence } from "../lib/settled-evidence-export";
+import { buildDetachedVerifier } from "./fixtures/detached-verifier";
 import { delegationFixture } from "./fixtures/delegation";
 import { jobDatabase, jobSqlite } from "./fixtures/job-sqlite";
 
@@ -126,6 +128,21 @@ describe("offline cancellation request restore comparison", {timeout:25000}, () 
   it.each(["succeeded","failed","cancelled","billed"])("does not infer cancellation or rewrite a request after %s",async outcome => {
     expect(await compare("requested",outcome)).toMatchObject({requestComparison:"equal",cancellationConfirmed:false,retryAuthorized:false});
     expect(await exportCancellationEvidence(access(outcome,true),audience,intentId)).toEqual(exported);
+  });
+  it("links a retained request to a later billed SQLite snapshot outside the checkout",async () => {
+    const settlement = await exportSettledEvidence(access("billed",true),intentId,audience);
+    if (!exported || !settlement) throw new Error("Missing snapshot export");
+    const invoke = await buildDetachedVerifier(join(dir,"verifier"),"verify-cancellation-evidence");
+    const requestPath=join(dir,"request.json"), settledPath=join(dir,"settled.json");
+    await writeFile(requestPath,exported.json);
+    await writeFile(requestPath+".sha256",exported.digest);
+    await writeFile(settledPath,settlement.json);
+    await writeFile(settledPath+".sha256",settlement.digest);
+    const result=await invoke(requestPath,"t",intentId,audience,requestPath+".sha256","--settled",settledPath,settledPath+".sha256");
+    expect(result.stderr).toBe("");
+    expect(JSON.parse(result.stdout)).toEqual({consistent:true,issuerAuthenticated:false,cancellationConfirmed:false,
+      scope:"recorded-request-and-settlement-only",requestDigest:exported.digest,settlementDigest:settlement.digest,
+      recordedOutcome:"cancelled",actualMicroUsd:12});
   });
   it("distinguishes a non-delegated request without adding delegated provenance",async () => {
     await copyFile(file("direct"),file("direct-copy"));
