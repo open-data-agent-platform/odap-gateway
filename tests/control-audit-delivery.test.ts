@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { deliverNextControlEvent as deliver, deliverControlBatch as drain,
   RetryableAuditSinkError } from "../lib/control-audit-delivery";
+import { openAuditSink, auditSinkSchema } from "../integrations/audit/sqlite-sink";
 import { persistControlObject } from "../lib/control-storage";
 import { jobDatabase, jobSqlite } from "./fixtures/job-sqlite";
 
@@ -23,8 +24,7 @@ const accept: Parameters<typeof deliver>[2] = async event => event;
 const consume = (mode: string) => exec(process.execPath,[join(dir,"tests/fixtures/control-audit-consumer.js"),source,sink,mode]);
 async function newSink(name: string) {
   sink = join(dir,name);
-  await jobSqlite(sink,"run",`CREATE TABLE accepted(tenant TEXT,consumer TEXT,seq TEXT,payload TEXT,attempts INTEGER,
-    PRIMARY KEY(tenant,consumer,seq))`);
+  await jobSqlite(sink,"run",auditSinkSchema);
 }
 async function checkPrefix(expectedExit: number, restored = source, retained = sink, tenant = "a", consumer = "archive",
   ahead: boolean | "first" = false) {
@@ -56,6 +56,39 @@ describe("tenant audit stream checkpoint", () => {
   },30000);
   beforeEach(async () => { source = join(dir,"source.db"); await copyFile(baseline,source); });
   afterAll(async () => { if (dir) await rm(dir,{recursive:true,force:true}); });
+
+  it("binds the SQLite sink to its scope and rejects a changed replay before acknowledgment", async () => {
+    await newSink("scoped.db");
+    const archive = openAuditSink(sink, "a", "archive");
+    try {
+      await expect(deliver(b, "archive", archive.accept)).rejects.toThrow("scope");
+      await expect(deliver(a, "other", archive.accept)).rejects.toThrow("scope");
+      await expect(deliver(a, "archive", async event => {
+        await archive.accept(event);
+        return archive.accept({ ...event, actor: "changed" });
+      })).rejects.toThrow("conflict");
+      expect(await cursor()).toBeNull();
+      expect(await drain(a, "archive", archive.accept, 3)).toEqual({ acknowledged: 2, reason: "idle" });
+    } finally { archive.close(); }
+    expect(await jobSqlite(sink,"readonly-first","SELECT count(*) n,sum(attempts) attempts FROM accepted"))
+      .toEqual({ n: 2, attempts: 3 });
+    expect(await checkPrefix(0)).toMatchObject({ matching: 2 });
+  }, 30000);
+
+  it("refuses missing, unrelated and altered SQLite sink schemas", async () => {
+    const missing = join(dir, "absent.db");
+    expect(() => openAuditSink(missing, "a", "archive")).toThrow();
+    expect(await readdir(dir)).not.toContain("absent.db");
+    expect(() => openAuditSink(source, "a", "archive")).toThrow();
+    await newSink("changed-schema.db");
+    const archive = openAuditSink(sink, "a", "archive");
+    try {
+      await jobSqlite(sink, "run", "CREATE TABLE unrelated(id TEXT)");
+      await expect(deliver(a, "archive", archive.accept)).rejects.toThrow("schema");
+      expect(await cursor()).toBeNull();
+    } finally { archive.close(); }
+    expect(await jobSqlite(sink,"readonly-first","SELECT count(*) n FROM accepted")).toEqual({ n: 0 });
+  }, 30000);
 
   it("shares a bounded retry budget across events and retains committed progress", async () => {
     const offers: string[] = [];

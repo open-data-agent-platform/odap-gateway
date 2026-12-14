@@ -67,6 +67,36 @@ earlier acknowledgments. The stored checkpoint, not a local counter,
 determines the next event on restart. The caller still schedules later
 batches and longer backoff; no retry timer survives process death.
 
+## Local SQLite sink
+
+The Node 24.22.1 adapter in
+[`integrations/audit/sqlite-sink.ts`](../integrations/audit/sqlite-sink.ts)
+exports `auditSinkSchema` and `openAuditSink`. For a **new** consumer, have the
+operator create a separate empty SQLite file in a private local directory,
+execute the exported DDL verbatim once and close the provisioning connection.
+Never provision over an existing consumer's history or in the Gateway ledger.
+The sink holds private audit metadata in plaintext. Protect the directory,
+including SQLite sidecars, against replacement and unrelated writes.
+
+```ts
+const archive = openAuditSink(absoluteArchivePath, access.tenantId, consumerId);
+try {
+  return await deliverControlBatch(access, consumerId, archive.accept, 10);
+} finally {
+  archive.close();
+}
+```
+
+Use only trusted server configuration. Opening requires an existing regular
+file with the exact dedicated schema. Each offer checks tenant and consumer,
+rechecks the schema inside a write transaction and returns its key only after
+commit with synchronous FULL. An identical replay increments the attempt
+counter; conflicting payload bytes reject the transaction. SQLite errors
+propagate without automatic retries. Resolve contention or storage errors
+before resuming. Do not share one archive across unrelated source lineages.
+The adapter does not schedule delivery, authenticate backups, prove independent
+custody or establish power-loss durability on a particular filesystem.
+
 ## Compare a restored checkpoint
 
 Keep both inputs detached, closed and from the intended source/sink pair.
