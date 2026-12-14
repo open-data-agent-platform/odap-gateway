@@ -29,8 +29,8 @@ async function compare(restored: string, reference: string, code = 0, tenant = "
   expect(result.stderr).toBe("");
   return JSON.parse(result.stdout);
 }
-async function coverage(name: string, code = 0, tenant = "t") {
-  const args = ["-B","scripts/check-restore-costs.py","--metrics-snapshot",file(name),"--tenant",tenant];
+async function coverage(name: string, code = 0, tenant = "t", flags: string[] = []) {
+  const args = ["-B","scripts/check-restore-costs.py","--metrics-snapshot",file(name),"--tenant",tenant,...flags];
   const result = await exec(python,args).then(r => ({...r,code:0}),
     (e: {code:number;stdout:string;stderr:string}) => e);
   expect(result.code).toBe(code);
@@ -141,6 +141,45 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
     expect(await compare("final","peer-changed",1,"peer")).toMatchObject({countersConsistent:false,
       restored:{sqlIntents:0,inconsistentBudgets:1}});
   });
+  it("ages pending cost holds from each reservation at the snapshot boundary", async () => {
+    const flags = ["--as-of","2090-01-02T00:00:00.000Z","--stale-after-hours","24"];
+    await changed("timed", [
+      "DROP TRIGGER intent_no_update",
+      "UPDATE execution_intents SET created_at='2089-12-31T00:00:00.000Z'",
+      "DROP TRIGGER auxiliary_reservation_no_update",
+      "UPDATE auxiliary_cost_reservations SET recorded_at=CASE kind WHEN 'model' THEN '2090-01-01T00:00:00.000Z' ELSE '2090-01-01T00:00:00.001Z' END",
+      "DROP TRIGGER control_event_no_update",
+      "UPDATE control_object_events SET recorded_at=(SELECT recorded_at FROM auxiliary_cost_reservations WHERE id=object_id) WHERE object_kind='auxiliary_cost_reserved'"
+    ], "pending");
+    const before = await readFile(file("timed"));
+    expect((await coverage("timed",0,"t",flags)).backlog).toEqual({
+      asOf: flags[1], staleAfterHours: 24, staleIntents: 1,
+      sql: { oldestMs: 172800000, stale: 1, staleMicroUsd: "20" },
+      model: { oldestMs: 86400000, stale: 1, staleMicroUsd: "30" },
+      tool: { oldestMs: 86399999, stale: 0, staleMicroUsd: "0" }
+    });
+    expect((await readFile(file("timed"))).equals(before)).toBe(true);
+    const empty = { oldestMs: null, stale: 0, staleMicroUsd: "0" };
+    await coverage("model-settled",2,"t",flags); // The shared fixture uses a literal "now".
+    for (const phase of ["model-settled","final"]) {
+      await changed("dated-" + phase, ["DROP TRIGGER intent_no_update",
+        "UPDATE execution_intents SET created_at='2001-01-01T00:00:00.000Z'"], phase);
+    }
+    expect((await coverage("dated-model-settled",0,"t",flags)).backlog).toMatchObject({
+      sql: empty, model: empty, tool: { stale: 1, staleMicroUsd: "20" }, staleIntents: 1
+    });
+    expect((await coverage("dated-final",0,"t",flags)).backlog).toMatchObject({
+      sql: empty, model: empty, tool: empty, staleIntents: 0
+    });
+    await coverage("timed",2,"t",flags.slice(0,2));
+    await coverage("timed",2,"t",[...flags.slice(0,3),"0"]);
+    await coverage("timed",2,"t",["--as-of","2090-01-01T00:00:00.000Z",...flags.slice(2)]);
+    await coverage("dated-final",2,"t",["--as-of","2002-01-01T00:00:00.000Z",...flags.slice(2)]);
+    await changed("early-bill",["DROP TRIGGER settlement_no_update",
+      "UPDATE cost_settlements SET recorded_at='2000-01-01T00:00:00.000Z'"], "dated-final");
+    await coverage("early-bill",2,"t",flags);
+  }, 30000);
+
   it("measures coverage per operation but counts affected intents only once",async () => {
     expect(await coverage("pending")).toMatchObject({operations:3,pendingOperations:3,
       intents:1,pendingIntents:1,settledIntentRate:0,countersConsistent:true});

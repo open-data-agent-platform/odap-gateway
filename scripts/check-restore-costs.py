@@ -1,5 +1,6 @@
 """Compare recorded SQL/model/tool accounting in two detached Gateway snapshots."""
 import argparse
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import re
@@ -135,6 +136,40 @@ def snapshot(path, tenant):
     return tables, report
 
 
+def timestamp(value):
+    if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", value, re.ASCII):
+        raise ValueError("invalid timestamp")
+    return datetime.fromisoformat(value[:-1] + "+00:00")
+
+
+def backlog(tables, as_of, hours):
+    end = timestamp(as_of)
+    starts = {key: timestamp(row["created_at"]) for key, row in tables["execution_intents"].items()}
+    result = {kind: dict(oldestMs=None, stale=0, staleMicroUsd=0) for kind in ("sql", "model", "tool")}
+    stale = set()
+    for source, bills in (("execution_intents", "cost_settlements"),
+                          ("auxiliary_cost_reservations", "auxiliary_cost_settlements")):
+        for key, row in tables[source].items():
+            intent = row.get("intent_id", key)
+            start = timestamp(row["recorded_at"]) if "kind" in row else starts[intent]
+            if not starts[intent] <= start <= end:
+                raise ValueError("invalid reservation time")
+            if key in tables[bills]:
+                if not start <= timestamp(tables[bills][key]["recorded_at"]) <= end:
+                    raise ValueError("invalid settlement time")
+                continue
+            age = (end - start) // timedelta(milliseconds=1)
+            group = result[row.get("kind", "sql")]
+            group["oldestMs"] = max(group["oldestMs"] or 0, age)
+            if age >= hours * 3600000:
+                stale.add(intent)
+                group["stale"] += 1
+                group["staleMicroUsd"] += row["reserved_units"]
+    for group in result.values():
+        group["staleMicroUsd"] = str(group["staleMicroUsd"])
+    return dict(asOf=as_of, staleAfterHours=hours, staleIntents=len(stale), **result)
+
+
 def coverage(tables, report):
     by_kind = {kind: dict(operations=0, pending=0, pendingMicroUsd=0, actualMicroUsd=0)
                for kind in ("sql", "model", "tool")}
@@ -175,7 +210,12 @@ def main():
     mode.add_argument("--metrics-snapshot", type=Path, help="summarize recorded settlement coverage")
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--tenant", required=True)
+    parser.add_argument("--as-of", help="detached snapshot time in UTC with milliseconds")
+    parser.add_argument("--stale-after-hours", type=int)
     args = parser.parse_args()
+    if args.as_of is not None or args.stale_after_hours is not None:
+        if not args.metrics_snapshot or not args.as_of or (args.stale_after_hours or 0) < 1:
+            parser.error("backlog requires --metrics-snapshot, --as-of and positive --stale-after-hours")
     if bool(args.restored) != bool(args.reference):
         parser.error("--reference must be used together with --restored")
     try:
@@ -183,7 +223,10 @@ def main():
             raise ValueError("invalid tenant")
         if args.metrics_snapshot:
             tables, report = snapshot(args.metrics_snapshot.resolve(strict=True), args.tenant)
-            print(json.dumps(coverage(tables, report)))
+            metrics = coverage(tables, report)
+            if args.as_of:
+                metrics["backlog"] = backlog(tables, args.as_of, args.stale_after_hours)
+            print(json.dumps(metrics))
             return int(report["inconsistentBudgets"] > 0)
         restored, reference = distinct_snapshots(args.restored, args.reference)
         old, old_report = snapshot(restored, args.tenant)

@@ -81,6 +81,17 @@ An intent with any pending operation counts once in `pendingIntents`, even
 after SQL settlement. `settledIntentRate` is the fraction of all recorded
 intents with no pending operations, or null for an empty denominator.
 
+For pending hold ages, add `--as-of 2026-12-14T00:00:00.000Z --stale-after-hours 24`
+using the actual snapshot time (UTC with milliseconds) and a positive whole
+hour threshold. This does not reconstruct a historical snapshot. The optional
+`backlog` reports each kind's oldest pending age in milliseconds (null if none),
+count at or above the threshold, and sum of those holds in micro-USD as a
+decimal string. SQL waits from intent creation; model and tool waits start at
+their own reservations. `staleIntents` counts each affected intent once.
+Invalid timestamps, reversed accounting chronology or records later than
+the supplied snapshot time give exit 2 with no report. Age alone neither
+proves a missing bill nor authorizes releasing a hold.
+
 Exit 0 means counters reconcile, not that all bills have arrived. Exit 1
 reports inconsistent budgets alongside the recorded counts; exit 2 gives no
 metrics for invalid inputs. No omitted provider operations can be detected
