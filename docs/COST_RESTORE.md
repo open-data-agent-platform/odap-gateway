@@ -45,8 +45,16 @@ Malformed bindings yield exit 2. Historical absence of evidence on both
 sides is not proof of billing; use `--bigquery-bills` in metrics mode to
 count unbound settlements. No external statement is needed for restore.
 
-The checker
-checks same-tenant budget/intent/component links, SQL settlement receipt linkage,
+The comparison includes BigQuery terminal observations even before billing.
+It preserves both an initial unknown byte count and a later known count
+(including zero). Missing or changed observations appear under
+`differences.bigquery_terminal_observations`. Conflicting outcomes, invalid
+byte presence, claim attribution mismatches, or a bill without a matching
+terminal outcome and final receipt make the snapshot unusable (exit 2).
+The same linkage checks apply to `--bigquery-bills`. A terminal observation
+alone never settles a hold or establishes a monetary charge.
+
+It also verifies same-tenant budget/intent/component links, SQL settlement receipt linkage,
 unique attribution references, and exactly one matching auxiliary audit event
 per recorded transition. A settled component's reservation audit must precede
 its settlement audit. SQL receipt contents and the full audit stream require the

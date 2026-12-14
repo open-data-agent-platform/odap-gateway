@@ -182,6 +182,39 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
     await coverage("early-bill",2,"t",flags);
   }, 30000);
 
+  it("compares BigQuery terminal witnesses before billing and checks the final outcome", async () => {
+    await copyFile(file("sql-hold"),file("terminal"));
+    const owner = access("terminal");
+    const { identity: { jobReference } } = await prepareIntentJob(owner,"i",
+      {BIGQUERY_PROJECT_ID:"demo-project",BIGQUERY_LOCATION:"US"});
+    await sql("terminal","INSERT INTO dispatch_claims(tenant_id,intent_id,claimed_by,maximum_bytes_billed) VALUES('t','i','owner',1024)");
+    await copyFile(file("terminal"),file("before-terminal"));
+    const observe = "INSERT INTO bigquery_terminal_observations(tenant_id,intent_id,outcome,observed_by,has_bytes,billed_bytes) VALUES('t','i','cancelled','owner',";
+    await sql("terminal",observe+"0,NULL)");
+    const first = await compare("before-terminal","terminal",1);
+    expect(first.differences.bigquery_terminal_observations.referenceOnly).toBe(1);
+    expect(first.restored).toEqual(first.reference);
+    await copyFile(file("terminal"),file("unknown-bytes"));
+    await sql("terminal",observe+"1,0)");
+    expect((await compare("unknown-bytes","terminal",1)).differences.bigquery_terminal_observations)
+      .toEqual({referenceOnly:1,restoredOnly:0,changed:0});
+    const drop = "DROP TRIGGER terminal_observation_no_update";
+    await changed("byte-drift",[drop,"UPDATE bigquery_terminal_observations SET billed_bytes=1 WHERE has_bytes=1"],"terminal");
+    expect((await compare("byte-drift","terminal",1)).differences.bigquery_terminal_observations.changed).toBe(1);
+    await changed("conflicting",[drop,"UPDATE bigquery_terminal_observations SET outcome='failed' WHERE has_bytes=1"],"terminal");
+    await compare("conflicting","terminal",2);
+    await corrupted("invalid-presence",[drop,"UPDATE bigquery_terminal_observations SET billed_bytes=NULL WHERE has_bytes=1"],"terminal");
+    await compare("invalid-presence","terminal",2);
+    await changed("incorrect-delegation",[drop,"UPDATE bigquery_terminal_observations SET delegation_audience='other'"],"terminal");
+    await compare("incorrect-delegation","terminal",2);
+    await reconcileBigQueryBill(owner,"i",async () => ({tenantId:"t",jobReference,
+      reference:"fixture:cancelled",status:"final",unit:"micro-USD",amount:0}));
+    await changed("outcome-drift",[drop,"UPDATE bigquery_terminal_observations SET outcome='failed'"],"terminal");
+    await compare("outcome-drift","terminal",2);
+    await changed("no-witness",["DROP TRIGGER terminal_observation_no_delete","DELETE FROM bigquery_terminal_observations"],"terminal");
+    await compare("no-witness","terminal",2);
+  }, 30000);
+
   it("detects lost or changed BigQuery evidence even when SQL totals match", async () => {
     await copyFile(file("sql-hold"),file("billed"));
     const owner = access("billed");

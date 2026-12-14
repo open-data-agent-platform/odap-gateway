@@ -35,14 +35,15 @@ def inventory(db, table, columns, tenant, extra="", nullable=()):
         for key, value in row.items():
             if value is None and key in nullable:
                 continue
-            if key.endswith("_units") or key in ("sequence", "actual_micro_usd"):
+            if key.endswith("_units") or key in ("sequence", "actual_micro_usd", "has_bytes", "billed_bytes"):
                 if type(value) is not int or not 0 <= value <= MAX_UNITS:
                     raise ValueError("invalid counter")
             elif not isinstance(value, str) or not value.strip() or len(value) > 4096 or "\0" in value:
                 raise ValueError("invalid binding")
-        if values[0] in result:
+        identity = values[:2] if table == "bigquery_terminal_observations" else values[0]
+        if identity in result:
             raise ValueError("duplicate identity")
-        result[values[0]] = row
+        result[identity] = row
     return result
 
 
@@ -57,7 +58,7 @@ def job_digest(*fields):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def validate_jobs(tables, tenant):
+def validate_jobs(db, tables, tenant):
     jobs, claims = tables["bigquery_job_bindings"], tables["dispatch_claims"]
     bills, settlements = tables["bigquery_billing_evidence"], tables["cost_settlements"]
     intents = tables["execution_intents"]
@@ -69,6 +70,23 @@ def validate_jobs(tables, tenant):
         tag = job_digest("odap.action.v1", expected, intents[key]["action_digest"])[:48]
         if job["job_id"] != expected or job["action_tag"] != tag or job["receipt_id"] != "pending_" + expected:
             raise ValueError("inconsistent job binding")
+    outcomes = {}
+    for (key, has_bytes), row in tables["bigquery_terminal_observations"].items():
+        outcome = row["outcome"]
+        if (key not in claims or has_bytes != int(row["billed_bytes"] is not None)
+                or outcome not in ("succeeded", "failed", "cancelled")
+                or outcomes.setdefault(key, outcome) != outcome
+                or row["delegation_audience"] != claims[key]["delegation_audience"]
+                or row["claim_body_digest"] != claims[key]["compiled_body_digest"]):
+            raise ValueError("inconsistent terminal observation")
+    if not bills.keys() <= outcomes.keys():
+        raise ValueError("missing terminal observation")
+    if db.execute("""SELECT 1 FROM main.bigquery_billing_evidence b
+        JOIN main.bigquery_terminal_observations o ON o.tenant_id=b.tenant_id AND o.intent_id=b.intent_id
+        JOIN main.evidence_receipts r ON r.tenant_id=b.tenant_id AND r.id=b.receipt_id
+        WHERE b.tenant_id=? COLLATE BINARY AND json_extract(r.payload,'$.outcome') IS NOT o.outcome LIMIT 1""",
+                  (tenant,)).fetchone():
+        raise ValueError("terminal receipt mismatch")
     for key, local in bills.items():
         job, settled = jobs[key], settlements[key]
         if (local["receipt_id"] != "final_" + job["job_id"] or local["receipt_id"] != settled["receipt_id"]
@@ -91,17 +109,20 @@ def snapshot(path, tenant, *, include_jobs=False):
     if include_jobs:
         sources.update(bigquery_job_bindings="intent_id,project_id,location,job_id,action_tag,receipt_id",
                        dispatch_claims="intent_id,delegation_audience,compiled_body_digest",
+                       bigquery_terminal_observations="intent_id,has_bytes,billed_bytes,outcome,observed_by,"
+                       "observed_at,delegation_audience,claim_body_digest",
                        bigquery_billing_evidence="intent_id,receipt_id,evidence_ref,actual_micro_usd,actor,recorded_at,"
                        + ",".join(BILL_PROVENANCE))
     with open_snapshot(path, "control_tenants", "control_object_events", "evidence_receipts", "approval_contracts", *sources) as db:
         if db.execute("SELECT id FROM main.control_tenants WHERE id=? COLLATE BINARY", (tenant,)).fetchmany(2) != [(tenant,)]:
             raise ValueError("missing tenant")
         optional = {"bigquery_billing_evidence": BILL_PROVENANCE,
+                    "bigquery_terminal_observations": ("billed_bytes", "delegation_audience", "claim_body_digest"),
                     "dispatch_claims": ("delegation_audience", "compiled_body_digest")}
         tables = {name: inventory(db, name, columns, tenant, nullable=optional.get(name, ()))
                   for name, columns in sources.items()}
         if include_jobs:
-            validate_jobs(tables, tenant)
+            validate_jobs(db, tables, tenant)
         events = inventory(db, "control_object_events", "sequence,object_kind,object_id,actor,recorded_at", tenant,
                            "AND object_kind IN ('auxiliary_cost_reserved','auxiliary_cost_settled')")
         if db.execute("""SELECT 1 FROM main.cost_settlements s WHERE s.tenant_id=? COLLATE BINARY
