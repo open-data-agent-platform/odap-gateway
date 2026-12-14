@@ -151,6 +151,44 @@ descriptive, not exit conditions. Exit 0 does not certify performance.
 Retain hardware, workload, timing methodology and raw observations separately:
 the tool cannot verify clocks, outcomes or completeness from aggregate captures.
 
+### Time the local delegated BigQuery path
+
+From the repository root with Node 24.22.1 and development dependencies:
+
+```sh
+node node_modules/vitest/vitest.mjs run --environment node --pool=forks --maxWorkers=1 --reporter=verbose --silent=false tests/bigquery-control-timing.test.ts
+```
+
+Each attempt uses an independently admitted synthetic metric read and a
+fresh SQLite control store with the repository migrations. The local Node
+binding is shared with the PostgreSQL tests. One process starts batches of
+one or four promises, each with its own writer and read-only connection.
+This measures event-loop overlap, not contention for one shared database.
+No model, warehouse, credential service or billing API is called.
+
+Control time runs from job preparation through compilation, one local
+handoff, terminal observation, immediate synthetic bill reconciliation and
+the first committed read of both settlement and final receipt. Receipt time
+starts at the injected terminal signal. Missing or mismatched receipts and
+amounts fail the test. Excluded: setup, approval, admission, HTTP, provider
+execution, polling delay and waiting for a final charge. Use the output only
+after normal process exit with all cases passing.
+
+Standalone Windows x64 run, Intel Core i7-1065G7, 8 logical processors,
+16 GB RAM, Node 24.22.1, SQLite 3.53.4 (WAL, FULL). Each row covers 40
+attempts: 24 successes, 8 failures and 8 cancellations with explicit zero
+charges. Values are nearest-rank P95 milliseconds, not additive.
+
+| Batch width | Prepare | Handoff | Observe | Settle and read | Control | Receipt |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 234.05 | 273.03 | 10.31 | 15.19 | 490.53 | 23.66 |
+| 4 | 660.12 | 913.68 | 496.59 | 49.42 | 1725.98 | 516.51 |
+
+All 80 control measurements exceeded the 300 ms target. All 80 matching
+receipts were visible within five seconds under immediate synthetic billing.
+Neither result establishes D1, BigQuery or production performance. Timing
+thresholds are reported, not asserted in CI.
+
 ### Compare two client cohorts
 
 Replace `--traffic` with `--client-traffic` for cumulative or windowed reports.
