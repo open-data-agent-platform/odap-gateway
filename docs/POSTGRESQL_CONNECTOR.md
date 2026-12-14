@@ -202,6 +202,37 @@ No mode authenticates backups or establishes provider
 state. Reconcile discrepancies against retained evidence;
 never retry a read or reopen service based on this comparison alone.
 
+### Measure local control and receipt visibility
+
+From the repository root with development dependencies installed, run:
+
+```sh
+node node_modules/vitest/vitest.mjs run --environment node --pool=forks --maxWorkers=1 --reporter=verbose --silent=false tests/postgresql-control-timing.test.ts
+```
+
+Each batch width starts with a fresh synthetic SQLite control store. The
+test prepares approved metric reads outside the timer, then measures from
+dispatch preparation through claim, synthetic terminal observation and a
+committed receipt read on a second, read-only connection. Receipt time is
+the subset starting at the injected terminal signal. Missing, malformed or
+misbound receipts fail the run. Only use results from a successful process.
+
+One local run on Windows x64, Intel Core i7-1065G7 (8 logical processors),
+Node 24.22.1 and SQLite 3.53.4 yielded the following nearest-rank P95 and
+maximum times in milliseconds. Each row includes 32 simulated successes and
+8 injected SQLSTATE 42501 failures, with no missing receipts or test errors.
+
+| Batch width | Attempts | Control P95 | Control max | Receipt P95 | Receipt max |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 40 | 8.07 | 8.68 | 2.19 | 4.23 |
+| 4 | 40 | 21.32 | 24.21 | 1.91 | 1.96 |
+
+Batch width is the number of concurrent promises sharing one writer in one
+process, not parallel database workers. These observations exclude HTTP,
+human approval, provider execution and detection of job completion. They
+are not PostgreSQL server, D1 or production latency guarantees. No timing
+threshold is asserted in CI.
+
 ### Measure retained PostgreSQL usage
 
 For one detached, trusted control snapshot (0039 or later), run:
