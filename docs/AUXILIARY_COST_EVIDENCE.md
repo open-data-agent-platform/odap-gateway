@@ -71,6 +71,38 @@ compares shared intent fields and checks for repeated records across exports.
 It keeps amounts separate. Do not add these totals to SQL figures without
 proving disjoint attribution and completeness for the intended scope.
 
+## Compare retained snapshots
+
+After building the verifier, supply both exports with their independently
+retained digests, newest first:
+
+```bash
+npm run --silent evidence:verify-costs -- current.json tenant-id intent-id current.sha256 --previous earlier.json earlier.sha256
+```
+
+Both files must verify for the requested tenant and intent. The complete
+intent, prior reservations, final bills and their audit events must survive
+unchanged. Components are matched by ID, so a new ID can sort before an old
+one. A previously pending hold can acquire its final bill. New reservations
+can be pending or already settled. Every added event must have a sequence
+above the earlier export's maximum and a database UTC time no earlier than
+its latest event. Sequence gaps and equal times are allowed. A clock rollback
+can therefore cause a conservative rejection.
+
+The ordinary totals still describe the **current** file. The comparison adds
+`previousDigest`, `history` (`extended` or `unchanged`) and two disjoint changes:
+
+- `lateSettlements.components` counts earlier holds now settled, including
+  final zero bills. `actualMicroUsd` sums just those bills.
+- `addedComponents.recorded` counts new IDs. `settled` counts those already
+  billed and `settledActualMicroUsd` sums their bills.
+
+The sums are decimal strings. They are included in current totals, not
+additional charges. A conflicting history exits 1 without a report; invalid
+arguments exit 2. Comparison does not contact a provider, replay operations
+or check SQL evidence. Even identical empty files do not establish freshness,
+complete cost coverage or absence of spending.
+
 ## Verification boundary
 
 Tests exercise actual SQLite/native-D1 reads and detached CLI use with synthetic
