@@ -170,6 +170,53 @@ def backlog(tables, as_of, hours):
     return dict(asOf=as_of, staleAfterHours=hours, staleIntents=len(stale), **result)
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field")
+    return fields
+
+
+def auxiliary_bills(path, tenant, tables):
+    limit = 8 * 1024 * 1024
+    if not path.is_file():
+        raise ValueError("invalid statement")
+    with path.open("rb") as src:
+        raw = src.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("statement too large")
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+    if (not isinstance(data, dict) or set(data) != {"tenantId", "bills"} or data["tenantId"] != tenant
+            or not isinstance(data["bills"], list) or len(data["bills"]) > MAX_ROWS):
+        raise ValueError("invalid statement scope")
+    statement, references = {}, set()
+    for bill in data["bills"]:
+        if (not isinstance(bill, dict) or set(bill) != {"operationRef", "reference", "actualMicroUsd", "unit", "status"}
+                or bill["status"] != "final" or bill["unit"] != "micro-USD"):
+            raise ValueError("invalid statement row")
+        op, ref, amount = bill["operationRef"], bill["reference"], bill["actualMicroUsd"]
+        if (not all(isinstance(v, str) and re.fullmatch(r"[a-zA-Z0-9:._/-]{1,256}", v) for v in (op, ref))
+                or op in statement or ref in references or type(amount) is not int or not 0 <= amount <= MAX_UNITS):
+            raise ValueError("invalid or ambiguous bill")
+        references.add(ref)
+        statement[op] = (ref, amount)
+
+    counts = dict(matched=0, changed=0, ledgerOnly=0, pendingWithBill=0, pendingWithoutBill=0)
+    for key, hold in tables["auxiliary_cost_reservations"].items():
+        external = statement.pop(hold["operation_ref"], None)
+        local = tables["auxiliary_cost_settlements"].get(key)
+        if local is None:
+            counts["pendingWithoutBill" if external is None else "pendingWithBill"] += 1
+        elif external is None:
+            counts["ledgerOnly"] += 1
+        elif external == (local["billing_ref"], local["actual_units"]):
+            counts["matched"] += 1
+        else:
+            counts["changed"] += 1
+    counts["statementOnly"] = len(statement)
+    return dict(counts, issuerAuthenticated=False), any(n for k, n in counts.items() if k != "matched")
+
+
 def hold_variance(tables):
     groups = {kind: dict(settled=0, aboveHold=0, excessMicroUsd=0, unusedMicroUsd=0)
               for kind in ("sql", "model", "tool")}
@@ -237,7 +284,10 @@ def main():
     parser.add_argument("--as-of", help="detached snapshot time in UTC with milliseconds")
     parser.add_argument("--stale-after-hours", type=int)
     parser.add_argument("--hold-variance", action="store_true", help="compare settled bills with their original holds")
+    parser.add_argument("--auxiliary-bills", type=Path, help="compare a detached tenant model/tool statement")
     args = parser.parse_args()
+    if args.auxiliary_bills and not args.metrics_snapshot:
+        parser.error("--auxiliary-bills requires --metrics-snapshot")
     if args.hold_variance and not args.metrics_snapshot:
         parser.error("--hold-variance requires --metrics-snapshot")
     if args.as_of is not None or args.stale_after_hours is not None:
@@ -251,12 +301,15 @@ def main():
         if args.metrics_snapshot:
             tables, report = snapshot(args.metrics_snapshot.resolve(strict=True), args.tenant)
             metrics = coverage(tables, report)
+            discrepancies = False
+            if args.auxiliary_bills:
+                metrics["auxiliaryBills"], discrepancies = auxiliary_bills(args.auxiliary_bills, args.tenant, tables)
             if args.hold_variance:
                 metrics["holdVariance"] = hold_variance(tables)
             if args.as_of:
                 metrics["backlog"] = backlog(tables, args.as_of, args.stale_after_hours)
             print(json.dumps(metrics))
-            return int(report["inconsistentBudgets"] > 0)
+            return int(discrepancies or report["inconsistentBudgets"] > 0)
         restored, reference = distinct_snapshots(args.restored, args.reference)
         old, old_report = snapshot(restored, args.tenant)
         other, other_report = snapshot(reference, args.tenant)

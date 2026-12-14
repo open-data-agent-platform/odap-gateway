@@ -180,6 +180,41 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
     await coverage("early-bill",2,"t",flags);
   }, 30000);
 
+  it("compares detached auxiliary bills by operation, not aggregate spend", async () => {
+    const path = join(dir,"bills.json");
+    const flags = ["--auxiliary-bills",path];
+    const tool = {...bill,operationRef:"fixture:tool",reference:"fixture:tool-bill",actualMicroUsd:150};
+    const save = (bills: unknown[], tenantId = "t") => writeFile(path, JSON.stringify({tenantId,bills}));
+    await save([tool,bill]);
+    const before = await readFile(file("final"));
+    const result = await coverage("final",0,"t",flags);
+    expect(result.auxiliaryBills).toEqual({ matched:2, changed:0, ledgerOnly:0, statementOnly:0,
+      pendingWithBill:0, pendingWithoutBill:0, issuerAuthenticated:false });
+    expect(JSON.stringify(result)).not.toContain("fixture:");
+    expect((await readFile(file("final"))).equals(before)).toBe(true);
+    expect((await coverage("model-settled",1,"t",flags)).auxiliaryBills)
+      .toMatchObject({matched:1,pendingWithBill:1});
+    await save([{...tool,actualMicroUsd:12},{...bill,actualMicroUsd:150}]);
+    expect((await coverage("final",1,"t",flags)).auxiliaryBills.changed).toBe(2);
+    await save([{...bill,reference:"fixture:wrong"},{...tool,operationRef:"fixture:other"}]);
+    expect((await coverage("final",1,"t",flags)).auxiliaryBills)
+      .toMatchObject({changed:1,ledgerOnly:1,statementOnly:1});
+    await save([]);
+    expect((await coverage("pending",1,"t",flags)).auxiliaryBills.pendingWithoutBill).toBe(2);
+    await save([{...bill,actualMicroUsd:0}]);
+    expect((await coverage("pending",1,"t",flags)).auxiliaryBills)
+      .toMatchObject({pendingWithBill:1,pendingWithoutBill:1});
+    for (const invalid of [bill,{...tool,reference:bill.reference},{...tool,actualMicroUsd:false},
+      {...tool,status:"pending"},{...tool,unit:"USD"}]) {
+      await save([bill,invalid]);
+      await coverage("final",2,"t",flags);
+    }
+    await save([tool,bill],"peer");
+    await coverage("final",2,"t",flags);
+    await writeFile(path,'{"tenantId":"peer","tenantId":"t","bills":[]}');
+    await coverage("final",2,"t",flags);
+  }, 30000);
+
   it("separates settled hold variance from historical budget overruns", async () => {
     const flags = ["--hold-variance"];
     const empty = { settled:0, aboveHold:0, excessMicroUsd:"0", unusedMicroUsd:"0" };

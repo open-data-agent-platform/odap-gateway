@@ -104,8 +104,30 @@ Check `countersConsistent` before relying on the recorded total.
 
 Exit 0 means counters reconcile, not that all bills have arrived. Exit 1
 reports inconsistent budgets alongside the recorded counts; exit 2 gives no
-metrics for invalid inputs. No omitted provider operations can be detected
-from this inventory alone. This is not a pilot acceptance result.
+metrics for invalid inputs. This is not a pilot acceptance result.
+
+### Compare a detached model/tool statement
+
+Add `--auxiliary-bills statement.json` to the metrics command. Supply a
+private, normalized UTF-8 JSON file for the same tenant and retained period
+(at most 8 MiB and 10,000 bills). Use exactly these fields:
+
+```json
+{"tenantId":"tenant-id","bills":[{"operationRef":"model:1","reference":"bill:1","status":"final","unit":"micro-USD","actualMicroUsd":12}]}
+```
+
+Operation and bill references must each be unique, 1–256 characters
+from `A-Z a-z 0-9 : . _ / -`. Amounts are integers from 0 to 9007199254740991.
+Duplicate fields, ambiguous references or invalid input yield exit 2.
+
+`auxiliaryBills` counts matches by operation reference. A different bill
+reference or amount is `changed`. A settlement without a statement row is
+`ledgerOnly`; a statement row without a reservation is `statementOnly`.
+Open reservations are `pendingWithBill` or `pendingWithoutBill`, with an
+explicit zero bill counting as present. Any non-match, including pending,
+also triggers exit 1. No identifiers are printed and no ledger is changed.
+Exit 0 does not authenticate the issuer, compare SQL bills or detect
+operations absent from both inputs.
 
 Regression coverage: `tests/restore-cost-accounting.test.ts` creates actual
 migrated synthetic SQLite databases, takes point-in-time copies across pending,
