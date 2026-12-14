@@ -91,7 +91,8 @@ describe("offline PostgreSQL accounting restore", () => {
     return JSON.parse(result.stdout);
   }
   it("separates recorded usage from failed, unresolved and never claimed requests", async () => {
-    expect(await usage("uncertain")).toMatchObject({ successes: 0, unresolved: 1, firstSuccessMs: null });
+    expect(await usage("uncertain")).toMatchObject({ successes: 0, unresolved: 1, firstSuccessMs: null,
+      consecutiveWeeklyRequesters: 0, longestRequesterStreakWeeks: 0 });
     expect(await usage("failed")).toMatchObject({ failures: 1, unresolved: 0, activeWeeks: 0, firstSuccessMs: null });
     expect(await usage("early-stop")).toMatchObject({ requests: 3, unclaimed: 1, successes: 1, failures: 1,
       firstSuccessMs: expect.any(Number), activeWeeks: 1, successfulRequesters: 1, repeatWeeklyRequesters: 0,
@@ -121,11 +122,13 @@ describe("offline PostgreSQL accounting restore", () => {
   });
 
   it("counts repeat weekly usage across UTC Mondays only with matching receipts", async () => {
-    await copyFile(file("published"), file("weeks"));
+    initializePostgresLocalFixture(file("weeks"));
     const store = openPostgresSqliteControl(file("weeks"));
     try {
+      await seedPostgresControl(store.db, undefined, 3);
+      await publishPostgresFixture(store.db);
       const access = pgAccess(store.db);
-      for (const key of ["one", "two"]) {
+      for (const key of ["one", "two", "three"]) {
         await approvePostgresFixture(store.db, key);
         const { row } = await preparePostgresDispatch(access, key);
         expect(await claimPostgresRead(access, row, "private-" + key)).toBe(true);
@@ -150,10 +153,19 @@ describe("offline PostgreSQL accounting restore", () => {
       const sunday = "2090-01-01T23:59:59.999Z";
       setTime("one", sunday);
       setTime("two", sunday);
-      expect(await snapshot("same-week")).toMatchObject({ successes: 2, activeWeeks: 1, repeatWeeklyRequesters: 0 });
+      setTime("three", sunday);
+      expect(await snapshot("same-week")).toMatchObject({ successes: 3, activeWeeks: 1, repeatWeeklyRequesters: 0,
+        consecutiveWeeklyRequesters: 0, longestRequesterStreakWeeks: 1 });
+      setTime("two", "2090-01-09T00:00:00.000Z");
+      expect(await snapshot("gap")).toMatchObject({ activeWeeks: 2, repeatWeeklyRequesters: 1,
+        consecutiveWeeklyRequesters: 0, longestRequesterStreakWeeks: 1 });
       setTime("two", "2090-01-02T00:00:00.000Z");
       expect(await snapshot("next-week")).toMatchObject({ firstSuccessMs: Date.parse(sunday) - Date.parse(first),
-        activeWeeks: 2, successfulRequesters: 1, repeatWeeklyRequesters: 1 });
+        activeWeeks: 2, successfulRequesters: 1, repeatWeeklyRequesters: 1,
+        consecutiveWeeklyRequesters: 1, longestRequesterStreakWeeks: 2 });
+      setTime("three", "2089-12-25T23:59:59.999Z");
+      expect(await snapshot("three-weeks")).toMatchObject({ activeWeeks: 3,
+        consecutiveWeeklyRequesters: 1, longestRequesterStreakWeeks: 3 });
       db.exec("UPDATE evidence_receipts SET created_by='private-wrong' WHERE id='pg-observed-private-two'");
       await expect(snapshot("invalid-week")).rejects.toMatchObject({ code: 2, stdout: "" });
     } finally { db.close(); }

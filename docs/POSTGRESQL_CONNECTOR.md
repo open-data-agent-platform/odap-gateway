@@ -260,7 +260,12 @@ earliest recorded successful observation, or is null without a success.
 It is neither onboarding time nor query latency. `activeWeeks` counts distinct
 UTC ISO weeks (Monday start) with successes. `repeatWeeklyRequesters` counts
 requester principals with successes in at least two distinct weeks, not
-necessarily consecutive, out of `successfulRequesters`. Delegated reads count
+necessarily consecutive, out of `successfulRequesters`.
+`consecutiveWeeklyRequesters` counts those with at least one pair of
+adjacent successful weeks. `longestRequesterStreakWeeks` is the longest
+run for any one requester, zero without successes. A week counts once
+per requester; missing weeks break the run, but a year boundary does not.
+These are historical streaks, not necessarily current. Delegated reads count
 toward the requester, not a separate agent. These figures do not establish
 unique people, complete retention, live provider results or pilot acceptance.
 

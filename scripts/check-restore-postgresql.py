@@ -338,6 +338,16 @@ def unclaimed_by_approval(history):
     return groups
 
 
+def longest_streak(weeks):
+    previous = None
+    current = longest = 0
+    for monday in sorted(weeks):
+        current = current + 1 if previous is not None and monday - previous == 7 else 1
+        longest = max(longest, current)
+        previous = monday
+    return longest
+
+
 def usage_metrics(path, tenant):
     history, counts = inventory(path, tenant, include_controls=True, include_catalog=True,
                                 include_requests=True, include_receipts=True)
@@ -350,7 +360,8 @@ def usage_metrics(path, tenant):
         elif observation and observation[0] == "succeeded":
             at = timestamp(observation[1])
             successes.append(at)
-            week = at.isocalendar()[:2]
+            # Monday ordinals stay seven days apart across ISO year boundaries.
+            week = at.toordinal() - at.weekday()
             active_weeks.add(week)
             requester_weeks.setdefault(requests[key][0], set()).add(week)
 
@@ -358,12 +369,15 @@ def usage_metrics(path, tenant):
     if successes:
         start = min(timestamp(request[5]) for request in requests.values())
         elapsed = (min(successes) - start) // timedelta(milliseconds=1)
+    streaks = [longest_streak(weeks) for weeks in requester_weeks.values()]
     return dict(requests=len(requests), unclaimed=len(requests) - counts["attempts"],
                 unclaimedByApproval=unclaimed_by_approval(history),
                 successes=len(successes), failures=failures, unresolved=counts["unresolved"],
                 firstSuccessMs=elapsed, activeWeeks=len(active_weeks),
                 successfulRequesters=len(requester_weeks),
                 repeatWeeklyRequesters=sum(len(weeks) >= 2 for weeks in requester_weeks.values()),
+                consecutiveWeeklyRequesters=sum(length >= 2 for length in streaks),
+                longestRequesterStreakWeeks=max(streaks, default=0),
                 providerVerified=False, pilotAcceptance=False, retryAuthorized=False, servingAuthorized=False)
 
 
