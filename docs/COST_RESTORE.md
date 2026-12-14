@@ -33,7 +33,19 @@ zero bills are distinct from no bill. Python integers preserve exact sums, which
 the JSON report emits as decimal micro-USD strings.
 
 The comparison includes immutable intent, reservation and settlement columns,
-budget counters, and auxiliary audit records, not only aggregate totals. It
+budget counters, and auxiliary audit records, not only aggregate totals.
+It also compares BigQuery job bindings, claim identities and delegation fields,
+and billing evidence (including reference and timestamp). Lost evidence or
+a renamed bill yields exit 1 even if the final SQL amounts still match.
+The checker recomputes each job ID and action tag from the tenant, intent
+and action digest, checks the pending receipt ID, and links each recorded
+bill to its claim and final settlement by intent, receipt, actor and amount.
+If present, delegated bill attribution must match the claim and job target.
+Malformed bindings yield exit 2. Historical absence of evidence on both
+sides is not proof of billing; use `--bigquery-bills` in metrics mode to
+count unbound settlements. No external statement is needed for restore.
+
+The checker
 checks same-tenant budget/intent/component links, SQL settlement receipt linkage,
 unique attribution references, and exactly one matching auxiliary audit event
 per recorded transition. A settled component's reservation audit must precede

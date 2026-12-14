@@ -1,6 +1,7 @@
 """Compare recorded SQL/model/tool accounting in two detached Gateway snapshots."""
 import argparse
 from datetime import datetime, timedelta
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -21,7 +22,7 @@ TABLES = {
 }
 
 
-def inventory(db, table, columns, tenant, extra=""):
+def inventory(db, table, columns, tenant, extra="", nullable=()):
     # Table/column names and the optional predicate are fixed locally, never CLI input.
     rows = db.execute(f"SELECT {columns} FROM main.{table} WHERE tenant_id=? COLLATE BINARY {extra}",
                       (tenant,)).fetchmany(MAX_ROWS + 1)
@@ -32,6 +33,8 @@ def inventory(db, table, columns, tenant, extra=""):
     for values in rows:
         row = dict(zip(names, values))
         for key, value in row.items():
+            if value is None and key in nullable:
+                continue
             if key.endswith("_units") or key in ("sequence", "actual_micro_usd"):
                 if type(value) is not int or not 0 <= value <= MAX_UNITS:
                     raise ValueError("invalid counter")
@@ -49,22 +52,56 @@ def unique(rows, column):
         raise ValueError("duplicate binding")
 
 
+def job_digest(*fields):
+    raw = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def validate_jobs(tables, tenant):
+    jobs, claims = tables["bigquery_job_bindings"], tables["dispatch_claims"]
+    bills, settlements = tables["bigquery_billing_evidence"], tables["cost_settlements"]
+    intents = tables["execution_intents"]
+    unique(bills, "evidence_ref")
+    if not bills.keys() <= claims.keys() <= jobs.keys() <= intents.keys() or not bills.keys() <= settlements.keys():
+        raise ValueError("unbound job evidence")
+    for key, job in jobs.items():
+        expected = "odap_" + job_digest("odap.job.v1", tenant, key)
+        tag = job_digest("odap.action.v1", expected, intents[key]["action_digest"])[:48]
+        if job["job_id"] != expected or job["action_tag"] != tag or job["receipt_id"] != "pending_" + expected:
+            raise ValueError("inconsistent job binding")
+    for key, local in bills.items():
+        job, settled = jobs[key], settlements[key]
+        if (local["receipt_id"] != "final_" + job["job_id"] or local["receipt_id"] != settled["receipt_id"]
+                or local["actor"] != settled["actor"] or local["actual_micro_usd"] != settled["actual_units"]):
+            raise ValueError("inconsistent job settlement")
+        # Older evidence may have no delegated provenance; never infer it.
+        if any(local[field] is not None for field in BILL_PROVENANCE):
+            if (local["attributed_project"] != job["project_id"] or local["attributed_location"] != job["location"]
+                    or local["delegation_audience"] is None or local["claim_body_digest"] is None
+                    or local["delegation_audience"] != claims[key]["delegation_audience"]
+                    or local["claim_body_digest"] != claims[key]["compiled_body_digest"]):
+                raise ValueError("inconsistent job attribution")
+
+
+BILL_PROVENANCE = ("attributed_project", "attributed_location", "delegation_audience", "claim_body_digest")
+
+
 def snapshot(path, tenant, *, include_jobs=False):
     sources = TABLES.copy()
     if include_jobs:
-        sources.update(bigquery_job_bindings="intent_id,project_id,location,job_id",
-                       dispatch_claims="intent_id",
-                       bigquery_billing_evidence="intent_id,receipt_id,evidence_ref,actual_micro_usd,actor")
+        sources.update(bigquery_job_bindings="intent_id,project_id,location,job_id,action_tag,receipt_id",
+                       dispatch_claims="intent_id,delegation_audience,compiled_body_digest",
+                       bigquery_billing_evidence="intent_id,receipt_id,evidence_ref,actual_micro_usd,actor,recorded_at,"
+                       + ",".join(BILL_PROVENANCE))
     with open_snapshot(path, "control_tenants", "control_object_events", "evidence_receipts", "approval_contracts", *sources) as db:
         if db.execute("SELECT id FROM main.control_tenants WHERE id=? COLLATE BINARY", (tenant,)).fetchmany(2) != [(tenant,)]:
             raise ValueError("missing tenant")
-        tables = {name: inventory(db, name, columns, tenant) for name, columns in sources.items()}
-        if include_jobs and db.execute("""SELECT 1 FROM main.bigquery_billing_evidence b
-            JOIN main.bigquery_job_bindings j ON b.tenant_id=j.tenant_id AND b.intent_id=j.intent_id
-            WHERE b.tenant_id=? COLLATE BINARY AND (b.attributed_project IS NOT NULL OR b.attributed_location IS NOT NULL)
-              AND (b.attributed_project IS NOT j.project_id OR b.attributed_location IS NOT j.location) LIMIT 1""",
-                                       (tenant,)).fetchone():
-            raise ValueError("inconsistent job attribution")
+        optional = {"bigquery_billing_evidence": BILL_PROVENANCE,
+                    "dispatch_claims": ("delegation_audience", "compiled_body_digest")}
+        tables = {name: inventory(db, name, columns, tenant, nullable=optional.get(name, ()))
+                  for name, columns in sources.items()}
+        if include_jobs:
+            validate_jobs(tables, tenant)
         events = inventory(db, "control_object_events", "sequence,object_kind,object_id,actor,recorded_at", tenant,
                            "AND object_kind IN ('auxiliary_cost_reserved','auxiliary_cost_settled')")
         if db.execute("""SELECT 1 FROM main.cost_settlements s WHERE s.tenant_id=? COLLATE BINARY
@@ -224,11 +261,6 @@ def bigquery_bills(path, tenant, tables):
 
     jobs, claims = tables["bigquery_job_bindings"], tables["dispatch_claims"]
     bills, settlements = tables["bigquery_billing_evidence"], tables["cost_settlements"]
-    unique(bills, "evidence_ref")
-    unique(jobs, "job_id")
-    if (not bills.keys() <= claims.keys() <= jobs.keys() <= tables["execution_intents"].keys()
-            or not bills.keys() <= settlements.keys()):
-        raise ValueError("unbound job evidence")
     counts = dict(matched=0, changed=0, ledgerOnly=0, pendingWithBill=0, pendingWithoutBill=0,
                   unclaimed=len(jobs) - len(claims), unboundSettlements=len(settlements) - len(bills))
     for key in claims:
@@ -239,10 +271,7 @@ def bigquery_bills(path, tenant, tables):
         if key not in bills:
             counts["pendingWithoutBill" if external is None else "pendingWithBill"] += 1
             continue
-        local, settled = bills[key], settlements[key]
-        if (local["receipt_id"] != "final_" + job["job_id"] or local["receipt_id"] != settled["receipt_id"]
-                or local["actor"] != settled["actor"] or local["actual_micro_usd"] != settled["actual_units"]):
-            raise ValueError("inconsistent job settlement")
+        local = bills[key]
         if external is None:
             counts["ledgerOnly"] += 1
         elif external == (local["evidence_ref"], local["actual_micro_usd"]):
@@ -383,8 +412,8 @@ def main():
             print(json.dumps(metrics))
             return int(discrepancies or report["inconsistentBudgets"] > 0)
         restored, reference = distinct_snapshots(args.restored, args.reference)
-        old, old_report = snapshot(restored, args.tenant)
-        other, other_report = snapshot(reference, args.tenant)
+        old, old_report = snapshot(restored, args.tenant, include_jobs=True)
+        other, other_report = snapshot(reference, args.tenant, include_jobs=True)
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
         print("No comparison: unusable standalone snapshots, tenant or accounting bindings.", file=sys.stderr)
         return 2

@@ -182,6 +182,37 @@ describe("detached SQL and auxiliary cost restore comparison",() => {
     await coverage("early-bill",2,"t",flags);
   }, 30000);
 
+  it("detects lost or changed BigQuery evidence even when SQL totals match", async () => {
+    await copyFile(file("sql-hold"),file("billed"));
+    const owner = access("billed");
+    const { identity: { jobReference } } = await prepareIntentJob(owner,"i",
+      {BIGQUERY_PROJECT_ID:"demo-project",BIGQUERY_LOCATION:"US"});
+    await sql("billed","INSERT INTO dispatch_claims(tenant_id,intent_id,claimed_by,maximum_bytes_billed) VALUES('t','i','owner',1024)");
+    await sql("billed","INSERT INTO bigquery_terminal_observations(tenant_id,intent_id,outcome,has_bytes,billed_bytes,observed_by) VALUES('t','i','succeeded',1,700,'owner')");
+    await reconcileBigQueryBill(owner,"i",async () => ({tenantId:"t",jobReference,
+      reference:"fixture:bill-1",status:"final",unit:"micro-USD",amount:7}));
+    await changed("renamed",["DROP TRIGGER bigquery_bill_no_update",
+      "UPDATE bigquery_billing_evidence SET evidence_ref='fixture:bill-2'"],"billed");
+    const report = await compare("renamed","billed",1);
+    expect(report.differences.bigquery_billing_evidence.changed).toBe(1);
+    expect(report.restored).toEqual(report.reference);
+    expect(JSON.stringify(report)).not.toMatch(/fixture:|demo-project|odap_/);
+    expect(await compare("renamed","billed",1,"peer")).toMatchObject({
+      costComparison:"equal",countersConsistent:false});
+    await changed("partial-attribution",["DROP TRIGGER bigquery_bill_no_update",
+      "UPDATE bigquery_billing_evidence SET attributed_project='demo-project'"],"billed");
+    await compare("partial-attribution","billed",2);
+    await changed("missing-bill",["DROP TRIGGER bigquery_bill_no_delete",
+      "DELETE FROM bigquery_billing_evidence"],"billed");
+    expect((await compare("missing-bill","billed",1)).differences.bigquery_billing_evidence.referenceOnly).toBe(1);
+    await changed("wrong-tag",["DROP TRIGGER bigquery_binding_no_update",
+      "UPDATE bigquery_job_bindings SET action_tag=lower(hex(zeroblob(24)))"],"billed");
+    await compare("wrong-tag","billed",2);
+    await changed("wrong-actor",["DROP TRIGGER bigquery_bill_no_update",
+      "UPDATE bigquery_billing_evidence SET actor='other'"],"billed");
+    await compare("wrong-actor","billed",2);
+  }, 30000);
+
   it("compares detached BigQuery bills by full job identity and checks local evidence", async () => {
     const path = join(dir,"jobs.json");
     const flags = ["--bigquery-bills",path];
