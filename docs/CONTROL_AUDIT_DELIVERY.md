@@ -99,6 +99,21 @@ errors before resuming. Do not share one archive across unrelated source lineage
 The adapter does not schedule delivery, authenticate backups, prove independent
 custody or establish power-loss durability on a particular filesystem.
 
+## Measure pending events
+
+Use a detached, standalone rollback-mode source snapshot, never a live file:
+
+```sh
+python -B scripts/audit-backlog.py --snapshot source.sqlite --tenant demo --consumer archive
+```
+
+Exit 0 reports the tenant's event count after this consumer's checkpoint
+(`pending`) and the first unacknowledged key (`nextSequence`, null when
+caught up). Keys are decimal strings. A missing checkpoint counts the whole
+tenant stream, so verify the consumer name. Exit 2 means no usable report.
+An event committed at the sink but not acknowledged at the source still
+counts as pending. This neither verifies sink contents nor authorizes replay.
+
 ## Compare a restored checkpoint
 
 Keep both inputs detached, closed and from the intended source/sink pair.

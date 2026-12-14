@@ -268,6 +268,32 @@ describe("tenant audit stream checkpoint", () => {
     await check(2);
   },30000);
 
+  it("counts audit backlog by tenant and consumer without subtracting global sequence keys", async () => {
+    const python = process.env.ODAP_TEST_PYTHON || (process.platform === "win32" ? "python" : "python3");
+    const run = (tenant = "a", consumer = "archive") => exec(python, ["-B", "scripts/audit-backlog.py",
+      "--snapshot", source, "--tenant", tenant, "--consumer", consumer]).then(r => JSON.parse(r.stdout));
+    const high = "9007199254740993";
+    await sql("INSERT INTO control_object_events(sequence,tenant_id,object_kind,object_id,actor) VALUES (9007199254740993,'a','fixture','high','owner')");
+    const hash = async () => createHash("sha256").update(await readFile(source)).digest("hex");
+    const before = await hash();
+    expect(await run()).toMatchObject({ checkpoint: null, pending: 3, resumeAuthorized: false });
+    expect(await hash()).toBe(before);
+    await drain(a, "archive", accept, 2);
+    expect(await run()).toEqual({ checkpoint: (await cursor()).seq, pending: 1, nextSequence: high, resumeAuthorized: false });
+    expect((await run("a", "other")).pending).toBe(3);
+    expect((await run("b")).pending).toBe(1);
+    await deliver(a, "archive", accept);
+    expect(await run()).toEqual({ checkpoint: high, pending: 0, nextSequence: null, resumeAuthorized: false });
+    await expect(run("absent")).rejects.toMatchObject({ code: 2, stdout: "" });
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const db = new DatabaseSync(source);
+    try {
+      db.exec("PRAGMA foreign_keys=OFF; DROP TRIGGER control_audit_checkpoint_advance");
+      db.exec("UPDATE control_audit_checkpoints SET sequence=(SELECT sequence FROM control_object_events WHERE tenant_id='b')");
+    } finally { db.close(); }
+    await expect(run()).rejects.toMatchObject({ code: 2, stdout: "" });
+  }, 30000);
+
   it("detects a missing first delivery despite a later matching event", async () => {
     await newSink("lost-first.db");
     const detached = join(dir,"no-ack.db");
