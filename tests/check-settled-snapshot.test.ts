@@ -82,6 +82,8 @@ afterAll(async () => { if (dir) await rm(dir, { recursive: true, force: true });
 const paired = (snapshot: string) => check("--paired-inventory", snapshot, "pin", "inventory", "t", "owner");
 const history = (current = "late.db", earlier = "pending.db") =>
   check("--paired-history", current, "pin", "inventory", earlier, "old-pin", "old-inventory", "t", "owner");
+const sqlHistory = (current = "after.db", earlier = "before.db", owner = "owner") =>
+  check("--sql-history", current, "pin", "inventory", earlier, "old-pin", "old-inventory", "t", owner);
 const budget = (snapshot: string, ...options: string[]) =>
   check("--paired-inventory", snapshot, "pin", "inventory", "t", "owner", "--budget", "b", ...options);
 
@@ -296,6 +298,77 @@ it("requires both independent pins, the same SQL bindings and real auxiliary tab
   await expect(paired(path)).rejects.toMatchObject(invalid);
 }, 15000);
 
+it("checks a growing SQL list against both backups without changing either copy", async () => {
+  const inventoryDigest = await inventory([rows[1], rows[0]]);
+  const baseline = await inventory([rows[0]], "old-");
+  const copies = ["before.db", "after.db"];
+  const readCopies = () => Promise.all(copies.map(name => readFile(file(name))));
+  const bytes = await readCopies(), names = await readdir(dir);
+  const result = await sqlHistory();
+  expect(JSON.parse(result.stdout)).toEqual({ scope: "listed-snapshot-settlements-only",
+    inventoryDigest, listed: 2, matched: 2, mismatchLines: [], requiresReview: false,
+    earlier: { inventoryDigest: baseline, listed: 1, matched: 1, mismatchLines: [], requiresReview: false },
+    continuity: { retained: 1, added: { count: 1 } },
+    issuerAuthenticated: false, archiveCompletenessVerified: false, executionAuthorized: false });
+  expect((await readCopies()).every((copy, i) => copy.equals(bytes[i]))).toBe(true);
+  expect(await readdir(dir)).toEqual(names);
+});
+
+it("accepts reordered SQL snapshots without counting an addition and refuses a single shared copy", async () => {
+  await inventory();
+  await inventory([rows[1], rows[0]], "old-");
+  expect(JSON.parse((await sqlHistory("late.db", "after.db")).stdout)).toMatchObject({
+    matched: 2, earlier: { matched: 2 }, continuity: { retained: 2, added: { count: 0 } } });
+  await expect(sqlHistory("after.db", "after.db")).rejects.toMatchObject(invalid);
+});
+
+it("locates a stale earlier SQL line even when all closing receipts verify", async () => {
+  await inventory();
+  await inventory([rows[1], rows[0]], "old-");
+  const report = await review(sqlHistory());
+  expect(report).toMatchObject({ matched: 2, mismatchLines: [],
+    earlier: { matched: 1, mismatchLines: [1], requiresReview: true } });
+  expect(report).not.toHaveProperty("continuity");
+});
+
+it("distinguishes lost retained SQL from missing additions in closing line order", async () => {
+  await inventory([rows[1], rows[0]]);
+  for (const [old, retainedMismatchLines, addedMismatchLines] of [
+    [rows, [1], []], [[rows[0]], [], [1]]
+  ] as const) {
+    await inventory([...old], "old-");
+    const report = await review(sqlHistory("before.db", "after.db"));
+    expect(report).toMatchObject({ matched: 1, mismatchLines: [1], retainedMismatchLines, addedMismatchLines,
+      earlier: { matched: old.length, requiresReview: false } });
+    expect(report).not.toHaveProperty("continuity");
+  }
+});
+
+it("refuses dropped or rebound SQL pins across backups even with equal totals", async () => {
+  await inventory([rows[0]]);
+  const earlier: Row[][] = [rows, [rows[1]], [[rows[0][0], rows[1][1], null]], [[rows[0][0], rows[0][1], "other"]]];
+  for (const previous of earlier) {
+    await inventory(previous, "old-");
+    await expect(sqlHistory("late.db", "after.db")).rejects.toMatchObject(invalid);
+  }
+});
+
+it("checks the earlier SQL pin and owner independently and forbids paired flags", async () => {
+  await inventory();
+  await inventory([rows[0]], "old-");
+  await writeFile(file("old-pin"), await sha256Text("unrelated"));
+  await expect(sqlHistory()).rejects.toMatchObject(invalid);
+  await inventory([rows[0]], "old-");
+  const copy = file("earlier-owner.db");
+  await copyFile(file("before.db"), copy);
+  await jobSqlite(copy, "run", "UPDATE control_memberships SET active=0 WHERE principal_id='owner'");
+  await expect(sqlHistory("after.db", copy)).rejects.toMatchObject(invalid);
+  await expect(check("--sql-history", "after.db", "pin", "inventory", "before.db", "old-pin", "old-inventory",
+    "t", "owner", "--budget", "b")).rejects.toMatchObject({ code: 2, stdout: "", stderr: expect.stringContaining("Usage:") });
+  await inventory(empty, "old-");
+  await expect(sqlHistory()).rejects.toMatchObject(invalid);
+});
+
 it("reproduces both retained receipts from an isolated copy without changing files or printing contents", async () => {
   const inventoryDigest = await inventory([rows[1], rows[0]]);
   const before = await readFile(file("after.db")), names = await readdir(dir);
@@ -349,6 +422,23 @@ it("requires the exact delegated audience even when the receipt digest matches",
     await inventory([[row[0], row[1], wrong]]);
     await expect(run(path, owner)).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining('"mismatchLines":[1]') });
   }
+}, 60000);
+
+it("rechecks delegated SQL history on two legacy copies without auxiliary tables", async () => {
+  const { path, owner, row } = await delegatedSnapshot();
+  const earlier = file("prior-delegated.db");
+  await copyFile(path, earlier);
+  await inventory([row]);
+  await inventory([row], "old-");
+  const result = await sqlHistory(path, earlier, owner);
+  expect(JSON.parse(result.stdout)).toMatchObject({ matched: 1, earlier: { matched: 1 }, continuity: { retained: 1 } });
+  expect(result.stdout).not.toMatch(/test-gateway|google:operator|intentId|MicroUsd|\.db/);
+  const wrong: Row = [row[0], row[1], null];
+  await inventory([wrong]);
+  await inventory([wrong], "old-");
+  const report = await review(sqlHistory(path, earlier, owner));
+  expect(report).toMatchObject({ mismatchLines: [1], retainedMismatchLines: [1], earlier: { mismatchLines: [1] } });
+  expect(report).not.toHaveProperty("continuity");
 }, 60000);
 
 it("flags an ambiguous receipt event on a legacy 0026 copy without relying on newer constraints", async () => {

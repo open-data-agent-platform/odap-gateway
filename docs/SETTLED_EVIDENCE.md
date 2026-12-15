@@ -360,6 +360,32 @@ provider. The report contains the inventory digest, counts and one-based
 This checks listed SQL evidence only, not backup completeness, issuer
 identity, retention duration, auxiliary costs or authorization to execute.
 
+### Check SQL retention across two snapshots
+
+To test whether **both backups** can reproduce their listed SQL receipts,
+use two distinct standalone copies and the three-field inventory and pin
+retained independently for each. Pass the closing copy first:
+
+```sh
+node dist/evidence/scripts/check-settled-snapshot.js --sql-history current.db current.sha256 current.jsonl \
+  earlier.db earlier.sha256 earlier.jsonl TENANT OWNER
+```
+
+The same owner must be active in both copies. The current list may grow
+or change order. Each earlier intent must retain its original digest and
+audience. A dropped or rebound intent, an invalid inventory pin or using
+the same database file twice exits 2 without a report.
+
+On exit 0, `continuity.retained` and `continuity.added.count` count
+previously listed and newly listed receipts. Newly listed does not mean
+newly billed. The earlier copy is checked only for its own listed rows.
+On exit 1 there is no continuity claim. Read `earlier.mismatchLines`
+against the earlier list. The closing `mismatchLines` are also split into
+`retainedMismatchLines` and `addedMismatchLines`, both in closing list order.
+For example, if line 1 is a new receipt and line 2 was retained, a missing
+line 2 is reported in `retainedMismatchLines` even if it was line 1 earlier.
+This mode does not require model or tool tables and accepts no budget flags.
+
 ### Recover model and tool costs alongside SQL
 
 For schema 0033 or later, use the same offline precautions with a
@@ -430,7 +456,8 @@ if one older row is retained and one zero bill is added, the new count is
 one even though the added amount is zero. Do not add these amounts again.
 
 This checks the earlier pins against current files, not the availability
-of a second physical copy. Use `--pinned-inventory` on that copy separately.
+of a second physical copy. Use `--pinned-inventory` on that copy separately
+or [check two SQLite backups](#check-sql-retention-across-two-snapshots).
 Newly listed does not imply newly admitted, newly billed or billed within
 a particular time window. To reconcile both counts with captured reports,
 see [coverage at two boundaries](EVIDENCE_COVERAGE.md#check-coverage-at-two-boundaries).

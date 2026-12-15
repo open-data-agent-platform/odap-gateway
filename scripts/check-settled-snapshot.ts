@@ -139,13 +139,26 @@ function openSnapshot(input: string, inventory: Inventory, tenantId: string, pri
 
 async function compare(current: ReturnType<typeof openSnapshot>, inventory: Inventory, tenant: string, owner: string,
   [input, pin, list]: string[], options: Options) {
-  const previous = await readPinnedInventory(list, pin, true);
-  const matches = alignInventory(inventory.entries, previous.entries, true);
+  const previous = await readPinnedInventory(list, pin, options.paired);
+  const matches = alignInventory(inventory.entries, previous.entries, options.paired);
   const earlier = openSnapshot(input, previous, tenant, owner, options);
-  const history = new AuxiliaryCostHistory();
-  let extendedIntents = 0;
   try {
     if (earlier.identity === current.identity) invalid();
+    if (!options.paired) {
+      // Each copy is checked in its own manifest order. Only the closing
+      // list may grow; do not query the earlier copy for newly listed rows.
+      for (const index of previous.entries.keys()) await earlier.read(index);
+      for (const index of inventory.entries.keys()) await current.read(index);
+      const prior = await earlier.report(), latest = await current.report();
+      const requiresReview = prior.requiresReview || latest.requiresReview;
+      const retained = previous.entries.length;
+      return { ...latest, earlier: prior, requiresReview, ...(requiresReview ? {
+        retainedMismatchLines: latest.mismatchLines.filter(line => matches[line - 1]),
+        addedMismatchLines: latest.mismatchLines.filter(line => !matches[line - 1])
+      } : { continuity: { retained, added: { count: matches.length - retained } } }) };
+    }
+    const history = new AuxiliaryCostHistory();
+    let extendedIntents = 0;
     // Read one pair at a time. Additions must follow the entire earlier ledger,
     // not merely the last recorded event of their own intent.
     for (const [index, match] of matches.entries()) {
@@ -168,9 +181,9 @@ async function compare(current: ReturnType<typeof openSnapshot>, inventory: Inve
 }
 
 async function main(args: string[]) {
-  const history = args[0] === "--paired-history";
-  const paired = history || args[0] === "--paired-inventory";
-  const inputs = paired ? args.slice(1) : args;
+  const history = args[0] === "--paired-history" || args[0] === "--sql-history";
+  const paired = args[0] === "--paired-history" || args[0] === "--paired-inventory";
+  const inputs = paired || history ? args.slice(1) : args;
   const count = history ? 8 : 5;
   const fields = inputs.slice(0, count);
   const [option, id, ...flags] = inputs.slice(count);
@@ -179,7 +192,7 @@ async function main(args: string[]) {
         !/^[A-Za-z0-9_-]{1,128}$/.test(id) || new Set(flags).size !== flags.length ||
         flags.some(flag => flag !== "--require-settled" && flag !== "--reject-overrun")))) {
     console.error("Usage: check-settled-snapshot [--paired-inventory] SNAPSHOT PIN INVENTORY TENANT OWNER\n" +
-      "   or: check-settled-snapshot --paired-history SNAPSHOT PIN INVENTORY OLD_SNAPSHOT OLD_PIN OLD_INVENTORY TENANT OWNER\n" +
+      "   or: check-settled-snapshot (--sql-history | --paired-history) SNAPSHOT PIN INVENTORY OLD_SNAPSHOT OLD_PIN OLD_INVENTORY TENANT OWNER\n" +
       "Paired modes only: append --budget ID [--require-settled] [--reject-overrun]");
     process.exitCode = 2;
     return;
