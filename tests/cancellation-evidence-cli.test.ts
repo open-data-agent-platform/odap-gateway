@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildDetachedVerifier } from "./fixtures/detached-verifier";
 import { syntheticCancellationEvidence } from "./fixtures/cancellation-evidence";
 import { settledInspectionFixture } from "./fixtures/settled-inspection";
+import { settlement } from "./fixtures/settled-history";
 import directSettlement from "./fixtures/settled-job.json";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
 import { cancellationEvidenceMaxBytes, verifyCancellationEvidence } from "../lib/cancellation-evidence";
@@ -12,9 +13,17 @@ import { verifySettledEvidence } from "../lib/settled-evidence";
 
 let dir:string,bundle:string,pin:string,json:string,invoke:Awaited<ReturnType<typeof buildDetachedVerifier>>;
 
-async function pair(outcome: "cancelled" | "succeeded" | "failed" = "cancelled") {
-  const {data:settled} = await settledInspectionFixture(outcome, 7);
+async function pair(outcome: "cancelled" | "succeeded" | "failed" = "cancelled", id = "i", amount = 7) {
+  const {data:settled} = await settledInspectionFixture(outcome, amount);
+  if (id !== "i") {
+    const job = await settlement(id);
+    Object.assign(settled, job, { profile: settled.profile });
+    settled.final.outcome = settled.observation.outcome = outcome;
+    settled.bill.actualMicroUsd = settled.settlement.actualMicroUsd = amount;
+  }
   const request = await syntheticCancellationEvidence();
+  request.intentId = id;
+  request.contractId = settled.intent.contractId;
   const {claimedAt,claimedBy,maximumBytesBilled,jobId,location,projectId,actionTag,pendingReceiptId} = settled.job;
   const {claimAudience:audience,claimDigest:bodyDigest} = settled.delegation;
   request.actionDigest = settled.intent.actionDigest;
@@ -32,6 +41,39 @@ async function save(value:unknown) {
   await writeFile(path+".sha256",digest+"\n");
   return {path,pin:path+".sha256",digest,content};
 }
+
+type Pair = Awaited<ReturnType<typeof pair>>;
+async function archive(rows: Pair[], role: "request" | "sql", indexed = false) {
+  const folder = await mkdtemp(join(dir,"private-"));
+  const paths: string[] = [], lines: string[] = [], batches: string[] = [];
+  for (const [i, row] of rows.entries()) {
+    const data = role === "request" ? row.request : row.settled;
+    const content = canonicalControlJson(data);
+    const path = join(folder,(i+1)+"."+role+".json");
+    await writeFile(path,content);
+    paths.push(path);
+    const audience = role === "request" ? row.request.audience : row.settled.delegation.claimAudience;
+    lines.push(JSON.stringify([row.request.intentId,await sha256Text(content),audience]));
+  }
+  const list = join(folder,"list"), pin = list+".sha256";
+  let text = lines.join("\r\n")+"\r\n";
+  if (indexed) {
+    const digests = [];
+    for (let i=0; i<lines.length; i+=100) {
+      const path = list+"."+i, part = lines.slice(i,i+100).join("\n");
+      await writeFile(path,part);
+      batches.push(path);
+      digests.push(await sha256Text(part));
+    }
+    text = digests.join("\n")+"\n";
+  }
+  await writeFile(list,text);
+  await writeFile(pin,await sha256Text(text));
+  const files = indexed ? ["--batches",...batches,"--bundles",folder] : paths;
+  const args = role === "request" ? ["--pinned-inventory",pin,list,"t",...files] : ["--settled",pin,list,...files];
+  return {args,paths,pin,list,batches};
+}
+
 describe("standalone cancellation request verifier",() => {
   beforeAll(async () => {
     dir=await mkdtemp(join(tmpdir(),"odap-cancel-evidence-")); bundle=join(dir,"request.json"); pin=join(dir,"pin.sha256");
@@ -44,6 +86,100 @@ describe("standalone cancellation request verifier",() => {
     const result=await invoke(bundle,"t","i","fixture",pin);
     expect(result.stderr).toBe(""); expect(JSON.parse(result.stdout)).toMatchObject({ consistent:true,
       issuerAuthenticated:false,cancellationConfirmed:false,scope:"recorded-request-only" });
+  });
+  describe("pinned request inventories",() => {
+    it("matches reordered request outcomes without charging unrelated settlements",async () => {
+      const a=await pair("succeeded","alpha",Number.MAX_SAFE_INTEGER);
+      const b=await pair("cancelled","bravo",7), c=await pair("failed","charlie",0);
+      const d=await pair("cancelled","delta",0), extra=await pair("failed","extra",99);
+      const requests=await archive([a,b,c,d],"request"), sql=await archive([d,extra,c,b,a],"sql");
+      const result=await invoke(...requests.args,...sql.args,"--require-settled");
+      expect(result.stderr).toBe("");
+      expect(result.stdout).not.toMatch(/alpha|bravo|charlie|private-|test-gateway|claimedBy|requestedBy|bill:|odap_/);
+      expect(JSON.parse(result.stdout)).toMatchObject({verifiedRequests:4,issuerAuthenticated:false,cancellationConfirmed:false,
+        archiveCompletenessVerified:false,requireSettled:true,requiresReview:false,settlements:{
+          verified:5,matched:4,unrelated:1,unmatchedRequestLines:[],outcomes:{succeeded:1,failed:1,cancelled:2},
+          chargedCancellations:1,cancelledMicroUsd:"7",totalMicroUsd:"9007199254740998"}});
+    });
+    it("separates unchecked requests from unmatched rows and a verified zero bill",async () => {
+      const a=await pair("cancelled","one",0), b=await pair("failed","two");
+      const requests=await archive([b,a],"request"), sql=await archive([a],"sql");
+      const unchecked=await invoke(...requests.args);
+      expect(JSON.parse(unchecked.stdout)).toMatchObject({verifiedRequests:2,settlements:null});
+      const compared=await invoke(...requests.args,...sql.args);
+      expect(JSON.parse(compared.stdout)).toMatchObject({requiresReview:false,settlements:{
+        matched:1,unmatchedRequestLines:[1],totalMicroUsd:"0",cancelledMicroUsd:"0",chargedCancellations:0}});
+      const strict=await invoke(...requests.args,...sql.args,"--require-settled").catch(e=>e);
+      expect(strict.code).toBe(1);
+      expect(strict.stderr).toBe("");
+      expect(JSON.parse(strict.stdout)).toMatchObject({requiresReview:true,settlements:{unmatchedRequestLines:[1]}});
+      const none=await invoke(...(await archive([b],"request")).args,...sql.args);
+      expect(JSON.parse(none.stdout).settlements).toMatchObject({matched:0,totalMicroUsd:null,cancelledMicroUsd:null});
+    });
+    it("reconciles 101 indexed requests against independently ordered batches",async () => {
+      const rows=await Promise.all(Array.from({length:101},(_,i)=>pair("cancelled","item"+i)));
+      const requests=await archive(rows,"request",true), sql=await archive([...rows].reverse(),"sql",true);
+      const result=await invoke(...requests.args,...sql.args);
+      expect(JSON.parse(result.stdout)).toMatchObject({verifiedRequests:101,requestBatches:[{firstLine:1,listed:100},{firstLine:101,listed:1}],
+        settlements:{verified:101,matched:101,totalMicroUsd:"707",unmatchedRequestLines:[]}});
+      const flat=await archive(rows.slice(0,100),"sql");
+      const missing=await invoke(...requests.args,...flat.args,"--require-settled").catch(e=>e);
+      expect(missing.code).toBe(1);
+      expect(JSON.parse(missing.stdout).settlements).toMatchObject({matched:100,unmatchedRequestLines:[101]});
+      await writeFile(sql.batches[1],"changed");
+      await expect(invoke(...requests.args,...sql.args)).rejects.toMatchObject({code:1,stdout:""});
+    },30000);
+    it("requires a delegated audience for requests and rejects a direct settlement with the same intent",async () => {
+      const row=await pair(), requests=await archive([row],"request");
+      const file=await save(directSettlement);
+      const text=JSON.stringify(["i",file.digest,null]);
+      const list=join(dir,"direct-list");
+      await writeFile(list,text);
+      await writeFile(list+".sha256",await sha256Text(text));
+      await expect(invoke(...requests.args,"--settled",list+".sha256",list,file.path))
+        .rejects.toMatchObject({code:1,stdout:"",stderr:expect.stringContaining("Evidence scope mismatch")});
+      const noAudience=JSON.stringify(["i",await sha256Text(canonicalControlJson(row.request)),null]);
+      await writeFile(requests.list,noAudience);
+      await writeFile(requests.pin,await sha256Text(noAudience));
+      await expect(invoke(...requests.args)).rejects.toMatchObject({code:1,stdout:""});
+    });
+    it.each(["chronology","audience","claim","request contract","bill","reservation","contract reuse","duplicate intent"])(
+      "rejects conflicting batch %s without partial results",async field => {
+        const a=await pair("succeeded","first"), b=await pair("failed","second");
+        if(field==="chronology") b.request.request.requestedAt=b.settled.final.recordedAt;
+        if(field==="audience") b.request.audience=b.request.request.audience=b.request.claim.audience="elsewhere";
+        if(field==="claim") b.request.claim.maximumBytesBilled++;
+        if(field==="request contract") b.request.contractId=a.request.contractId;
+        if(field==="bill") b.settled.bill.reference=a.settled.bill.reference;
+        if(field==="reservation") b.settled.intent.reservationId=b.settled.contract.reservationId=a.settled.intent.reservationId;
+        if(field==="contract reuse") b.request.contractId=a.settled.intent.contractId;
+        const requests=await archive(field==="contract reuse"?[b]:field==="duplicate intent"?[a,a]:[a,b],"request");
+        const sql=await archive(field==="contract reuse"?[a]:[a,b],"sql");
+        await expect(invoke(...requests.args,...sql.args)).rejects.toMatchObject({code:1,stdout:""});
+      });
+    it("checks both list pins, tenant and all files even for unrelated jobs",async () => {
+      const a=await pair("succeeded","first"), b=await pair("failed","second");
+      const requests=await archive([a],"request"), sql=await archive([a,b],"sql");
+      const invalid={code:1,stdout:""};
+      await expect(invoke(...requests.args.map(v=>v==="t"?"peer":v),...sql.args)).rejects.toMatchObject(invalid);
+      for(const [first,last] of [[requests.pin,sql.pin],[sql.pin,requests.pin]]) {
+        const args=[...requests.args,...sql.args].map(v=>v===first?last:v);
+        await expect(invoke(...args)).rejects.toMatchObject(invalid);
+      }
+      await writeFile(sql.paths[1],"private-evidence");
+      const error=await invoke(...requests.args,...sql.args).catch(e=>e);
+      expect(error).toMatchObject(invalid);
+      expect(error.stderr).not.toMatch(/private-|first|second/);
+      await writeFile(requests.paths[0],"private-evidence");
+      await expect(invoke(...requests.args)).rejects.toMatchObject(invalid);
+    });
+    it("rejects incomplete inventory arguments without falling back to single verification",async () => {
+      const {args}=await archive([await pair()],"request");
+      for(const tail of [["--settled"],["--require-settled"],["--settled","a","b"],["--settled","a","b","--bundles","x"],
+        ["--settled","a","b","c","--require-settled","--require-settled"]]) {
+        await expect(invoke(...args,...tail)).rejects.toMatchObject({code:2,stdout:""});
+      }
+    });
   });
   describe("paired settlement",() => {
     it.each(["succeeded","failed","cancelled"] as const)("reports a charged %s job without inferring cancellation",async outcome => {

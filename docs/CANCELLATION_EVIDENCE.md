@@ -141,3 +141,52 @@ includes `requestDigest`, `settlementDigest`, `recordedOutcome` and
 do not prove request delivery, causality, provider timing or invoice accuracy.
 Before settlement, use the request-only command; a missing settlement does
 not mean that the job was cancelled or free.
+
+## Reconcile multiple requests
+
+Use one tenant and separately retained digests for the request list and
+the [SQL settlement list](SETTLED_EVIDENCE.md). Each request list line is
+a JSON array `[intentId,requestDigest,audience]`. The audience is mandatory.
+Each digest covers the exact bytes of its export. Each list's pin file
+contains the digest of the full list, including line endings. This is not
+the digest-only list used for [two-copy restore](CANCELLATION_RESTORE.md).
+
+```sh
+node dist/evidence/scripts/verify-cancellation-evidence.js \
+  --pinned-inventory requests.sha256 requests.jsonl TENANT first.request.json second.request.json \
+  --settled sql.sha256 sql.jsonl second.sql.json other.sql.json --require-settled
+```
+
+Give each list's files in its own order. The two lists can differ in order
+and size. The verifier checks every listed file, then matches by intent in
+the selected tenant, applying the same dispatch and chronology checks as
+for a single pair. A broader SQL list is allowed. Unrelated settlements
+must still be valid but contribute no outcomes or charges. Repeated intents
+within a list, a contract reused for different intents, duplicate SQL
+reservations or bill references, or conflicting pairs invalidate the run.
+
+For up to 100 files per list (64 KiB of JSON Lines), supply explicit paths.
+For either side independently, use a [pinned batch index](SETTLED_EVIDENCE.md#verify-detached-batches)
+and replace the file paths with `--batches LIST ... --bundles DIR`.
+Supply at most ten lists per index. Files are numbered from one across
+that side's lists: `1.request.json`, `2.request.json`, etc. for requests,
+and `1.sql.json`, `2.sql.json`, etc. for settlements.
+
+- Without `--settled`, the tool checks only the requests and reports
+  `settlements: null`. No settlement status is inferred.
+- With `--settled`, `settlements.unmatchedRequestLines` gives one-based
+  request positions without a matching settlement in the supplied list.
+  In the example, if only the second request has a match, this is `[1]`.
+  A bill may be pending or its evidence may simply be absent.
+- `outcomes` and `totalMicroUsd` count only matched SQL jobs.
+  `chargedCancellations` counts cancelled outcomes with nonzero charges;
+  `cancelledMicroUsd` sums all matched cancelled jobs. Amounts are exact
+  decimal strings: `"0"` means a verified zero total, `null` means no
+  matching jobs for that total. Model and tool costs are outside this check.
+
+By default unmatched requests are reported without failing the comparison.
+Add `--require-settled` after the SQL files to require a match for every
+request. Unmatched requests then yield the report with `requiresReview: true`
+and exit 1. Invalid evidence exits 1 without a partial report; invalid
+arguments exit 2. A match proves neither archive completeness nor that
+the recorded request caused the outcome.

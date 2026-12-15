@@ -94,11 +94,22 @@ export class SqlInventoryBindings {
   private bills = new Set<string>();
 
   add(json: string) {
-    const sql: { intent: Intent; bill: { reference: string; actualMicroUsd: number }; delegation?: { claimAudience: string } } = JSON.parse(json);
+    const sql: { intent: Intent; bill: { reference: string; actualMicroUsd: number }; delegation?: { claimAudience: string };
+      job: Record<string, unknown>; observation: { observedAt: string } } = JSON.parse(json);
     unique(this.contracts, sql.intent.contractId);
     unique(this.reservations, sql.intent.reservationId);
     unique(this.bills, sql.bill.reference);
     return sql;
+  }
+
+  async verify(entry: InventoryEntry, tenantId: string) {
+    const { file, numbered, intentId, digest, audience } = entry;
+    const json = await readText(file, settledEvidenceMaxBytes, numbered);
+    const report = await verifySettledEvidence(json, { tenantId, intentId, audience: audience ?? undefined }, digest);
+    if (audience === null && report.delegation) throw new Error("Evidence scope mismatch");
+    const outcome = report.outcome;
+    if (outcome !== "succeeded" && outcome !== "failed" && outcome !== "cancelled") throw new Error("Invalid outcome");
+    return { sql: this.add(json), report, outcome };
   }
 }
 
@@ -230,13 +241,9 @@ export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadI
   const outcomes = { succeeded: 0, failed: 0, cancelled: 0 };
   const added = (!paired || growth) && previousInventoryDigest ? { count: 0, outcomes: { ...outcomes }, total: 0n } : undefined;
   let total = 0n, auxiliaryActual = 0n, pendingReserved = 0n, intentsWithPendingComponents = 0;
-  for (const { intentId, digest, audience, file, auxiliary: pair, previous, retained, numbered } of entries) {
-    const json = await readText(file, settledEvidenceMaxBytes, numbered);
-    const report = await verifySettledEvidence(json, { tenantId, intentId, audience: audience ?? undefined }, digest);
-    if (audience === null && report.delegation) throw new Error("Evidence scope mismatch");
-    const sql = bindings.add(json);
-    const outcome: unknown = report.outcome;
-    if (outcome !== "succeeded" && outcome !== "failed" && outcome !== "cancelled") throw new Error("Invalid outcome");
+  for (const entry of entries) {
+    const { intentId, auxiliary: pair, previous, retained, numbered } = entry;
+    const { sql, report, outcome } = await bindings.verify(entry, tenantId);
     outcomes[outcome]++;
     total += BigInt(report.actualMicroUsd);
     if (added && !retained) {
