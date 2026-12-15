@@ -1,14 +1,13 @@
 """Compare recorded cancellation requests in two detached Gateway snapshots."""
 import argparse
 from datetime import datetime
-import hashlib
 import json
 from pathlib import Path
 import re
 import sqlite3
 import sys
 
-from restore_snapshot import distinct_snapshots, job_identity, open_snapshot
+from restore_snapshot import distinct_snapshots, job_identity, open_snapshot, pin_coverage, profile_digest, read_digest_pins
 
 
 MAX_ROWS = 10000
@@ -27,29 +26,6 @@ def timestamp(value):
     if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", value, re.ASCII):
         raise ValueError("invalid chronology")
     return datetime.fromisoformat(value[:-1] + "+00:00")
-
-
-def read_request_pins(paths):
-    if not paths:
-        return set()
-    if len(paths) != 1 or paths[0].is_symlink() or not paths[0].is_file():
-        raise ValueError("invalid pin file")
-    limit = MAX_ROWS * 73  # sha256: plus 64 hex digits and CRLF
-    with paths[0].open("rb") as src:
-        data = src.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError("pin file too large")
-    lines = data.decode("ascii").replace("\r\n", "\n").removesuffix("\n").split("\n")
-    pins = set(lines)
-    if len(lines) > MAX_ROWS or len(pins) != len(lines) or not all(digest(line) for line in lines):
-        raise ValueError("invalid request pins")
-    return pins
-
-
-def request_digest(record):
-    # The v1 export uses fixed ASCII keys, strings and one safe integer.
-    raw = json.dumps(record, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def requests(path, tenant, pins=()):
@@ -112,7 +88,7 @@ def requests(path, tenant, pins=()):
                            claimedBy=claimant, claimedAt=claimed_at),
                 request=dict(jobId=requested_job, audience=audience, claimBodyDigest=body,
                              requestedBy=actor, requestedAt=at))
-            missing.discard(request_digest(record))
+            missing.discard(profile_digest(record))
         counts[kind] += 1
         counts["requests"] += 1
         result[intent] = row[1:]
@@ -131,7 +107,7 @@ def main():
         if not text(args.tenant) or len(args.tenant) > 256:
             raise ValueError("invalid tenant")
         restored, reference = distinct_snapshots(args.restored, args.reference)
-        pins = read_request_pins(args.request_pins)
+        pins = read_digest_pins(args.request_pins, MAX_ROWS)
         old, old_counts, old_missing = requests(restored, args.tenant, pins)
         other, other_counts, other_missing = requests(reference, args.tenant, pins)
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
@@ -143,13 +119,10 @@ def main():
     report = dict(requestComparison="different" if different else "equal", **differences,
                   restored=old_counts, reference=other_counts, scope="recorded-tenant-cancellation-requests-only",
                   issuerAuthenticated=False, cancellationConfirmed=False, retryAuthorized=False, servingAuthorized=False)
-    all_present = not old_missing and not other_missing
     if pins:
-        report["retainedPins"] = dict(expected=len(pins), missingFromRestored=len(old_missing),
-                                      missingFromReference=len(other_missing),
-                                      missingFromBoth=len(old_missing & other_missing), allPresent=all_present)
+        report["retainedPins"] = pin_coverage(pins, old_missing, other_missing)
     print(json.dumps(report))
-    return int(different or not all_present)
+    return int(different or bool(old_missing or other_missing))
 
 
 if __name__ == "__main__":

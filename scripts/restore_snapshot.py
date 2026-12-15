@@ -3,7 +3,37 @@ from contextlib import closing, contextmanager
 import hashlib
 import json
 from pathlib import Path
+import re
 import sqlite3
+
+
+def read_digest_pins(paths, max_rows=10000):
+    if not paths:
+        return set()
+    if len(paths) != 1 or paths[0].is_symlink() or not paths[0].is_file():
+        raise ValueError("invalid pin file")
+    limit = max_rows * 73  # sha256: plus 64 hex digits and CRLF
+    with paths[0].open("rb") as src:
+        data = src.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("pin file too large")
+    lines = data.decode("ascii").replace("\r\n", "\n").removesuffix("\n").split("\n")
+    pins = set(lines)
+    if len(lines) > max_rows or len(pins) != len(lines) or not all(re.fullmatch(r"sha256:[0-9a-f]{64}", line) for line in lines):
+        raise ValueError("invalid digest pins")
+    return pins
+
+
+def profile_digest(record):
+    # The cancellation and denial profiles use fixed ASCII keys and only safe integer numbers.
+    raw = json.dumps(record, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def pin_coverage(pins, restored_missing, reference_missing):
+    return dict(expected=len(pins), missingFromRestored=len(restored_missing),
+                missingFromReference=len(reference_missing), missingFromBoth=len(restored_missing & reference_missing),
+                allPresent=not restored_missing and not reference_missing)
 
 
 def job_identity(tenant, intent, action):

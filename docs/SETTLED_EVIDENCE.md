@@ -1033,6 +1033,23 @@ The summary omits identifiers and does not check the separate audit sink,
 provider state or the freshness of the reference.
 Matching snapshots do not authorize serving, retries, execution or settlement.
 
+**Independently retained records.** Two copies can agree and still omit
+the same refusal or cancellation. Supply one or both of these optional
+lists from separate custody when running the Gateway comparison:
+
+```sh
+python -B scripts/check-restore-gateway.py --restored restored.sqlite --reference later-ledger.sqlite \
+  --tenant tenant-id --postgresql-denial-pins denials.sha256 --request-pins requests.sha256
+```
+
+`retainedPins.denials` and `retainedPins.cancellations` appear only for
+requested checks. Each is `present` (all listed digests in both copies),
+`missing` (exit 1 even if both inventories are equal) or `unavailable`
+(incomplete, exit 2). `complete: true` means the checks ran, not that they
+passed. These options are independent of `--include-postgresql` and do not
+enable engine-specific accounting. For details on delegated request pins,
+see [cancellation recovery](CANCELLATION_RESTORE.md).
+
 Add `--include-audit` to compare the selected tenant's source event log and
 every consumer checkpoint under `checks.audit`. For counts, run
 `scripts/check-restore-audit.py` with the same paths and tenant. Positions
@@ -1118,6 +1135,20 @@ receipt and matching creation event. Orphaned records in the reserved
 `denied_preapproval_` namespace or more than 10,000 decisions per tenant
 make the check unavailable. This checks recorded history, not whether a
 release remains absent today or whether every request was recorded.
+
+Add `--postgresql-denial-pins denials.sha256` to that refusal command to
+check digests from [PostgreSQL denial exports](POSTGRESQL_CONNECTOR.md).
+Use one nonempty ASCII file of up to 10,000 unique lowercase
+`sha256:<64 hex digits>` lines, LF or CRLF, no surrounding whitespace.
+The comparison reconstructs the v1 owner export from the recorded decision,
+receipt and creation event, even after the requester leaves. A conflicting
+execution intent or an inconsistent PostgreSQL creation time invalidates
+the comparison. Other engines' denials are compared but cannot match these pins.
+
+`retainedPins` then reports `expected`, `missingFromRestored`,
+`missingFromReference`, `missingFromBoth` and `allPresent`. A list may
+cover only a subset; matching it does not excuse other inventory differences,
+authenticate the issuer, establish completeness or prove non-execution.
 
 ### Retain pre-dispatch stops during recovery
 

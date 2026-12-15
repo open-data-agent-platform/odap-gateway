@@ -7,7 +7,7 @@ import re
 import sqlite3
 import sys
 
-from restore_snapshot import distinct_snapshots, open_snapshot
+from restore_snapshot import distinct_snapshots, open_snapshot, pin_coverage, profile_digest, read_digest_pins
 
 
 def require(condition):
@@ -20,11 +20,34 @@ def timestamp(value):
     datetime.fromisoformat(value[:-1] + "+00:00")
 
 
-def inventory(path, tenant):
-    with open_snapshot(path, "control_tenants", "missing_release_denials",
-                       "evidence_receipts", "control_object_events") as db:
+def postgres_digest(tenant, row, receipt, issued):
+    attempt, principal, agent, release, action, _, recorded = row
+    # Match the v1 owner export, not the original SQL text or any later annotations.
+    require(recorded == issued)
+    for value in (tenant, principal):
+        require(not re.search(r"[\x00-\x1f\x7f]|^[\s\ufeff]|[\s\ufeff]$", value)
+                and len(value.encode("utf-16-le")) <= 2048)
+    return profile_digest(dict(
+        profile="odap.gateway.local.postgresql-denial-evidence.v1", tenantId=tenant, attemptId=attempt,
+        denial=dict(principalId=principal, agentId=agent, requestedRelease=release,
+                    actionDigest=action, recordedAt=recorded),
+        receipt=receipt, receiptCreatedAt=issued, creationEvent=dict(actor=principal, recordedAt=issued)))
+
+
+def inventory(path, tenant, pins):
+    missing = set(pins)
+    tables = ["control_tenants", "missing_release_denials", "evidence_receipts", "control_object_events"]
+    if pins:
+        tables.append("execution_intents")
+    with open_snapshot(path, *tables) as db:
         require(db.execute("SELECT id FROM control_tenants WHERE id=? COLLATE BINARY",
                            (tenant,)).fetchmany(2) == [(tenant,)])
+        if pins:
+            require(db.execute("""
+                SELECT 1 FROM missing_release_denials d JOIN execution_intents i
+                  ON i.tenant_id COLLATE BINARY=d.tenant_id AND i.id COLLATE BINARY=d.attempt_id
+                WHERE d.tenant_id=? COLLATE BINARY LIMIT 1
+            """, (tenant,)).fetchone() is None)
         result, receipts = {}, {}
         for row in db.execute("""
             SELECT attempt_id, principal_id, agent_id, requested_release, action_digest, receipt_id, recorded_at
@@ -58,6 +81,9 @@ def inventory(path, tenant):
             pairs = json.loads(payload, object_pairs_hook=list)
             require(isinstance(pairs, list) and len(pairs) == len(expected)
                     and all(isinstance(pair, tuple) for pair in pairs) and dict(pairs) == expected)
+            if pins and row[2] == "postgresql-session" and re.fullmatch(
+                    r"pg-missing-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", attempt):
+                missing.discard(postgres_digest(tenant, row, expected, issued))
             events[receipt] = (actor, issued)
             result[attempt] = (*row, payload, issued)
         require(not receipts)
@@ -68,27 +94,34 @@ def inventory(path, tenant):
         """, (tenant,)):
             require(events.pop(receipt, None) == (actor, issued))
         require(not events)
-        return result
+        return result, missing
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--restored", type=Path, required=True)
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--tenant", required=True)
+    parser.add_argument("--postgresql-denial-pins", type=Path, action="append", metavar="FILE",
+                        help="One retained list of PostgreSQL missing-release denial export digests")
     args = parser.parse_args()
     try:
         require(args.tenant.strip())
-        old, new = (inventory(p, args.tenant) for p in distinct_snapshots(args.restored, args.reference))
+        pins = read_digest_pins(args.postgresql_denial_pins)
+        restored, reference = distinct_snapshots(args.restored, args.reference)
+        old, old_missing = inventory(restored, args.tenant, pins)
+        new, new_missing = inventory(reference, args.tenant, pins)
     except (OSError, ValueError, RuntimeError, sqlite3.Error):
         print("No comparison: unusable snapshots, tenant or denial history.", file=sys.stderr)
         return 2
     differences = dict(restoredOnly=len(old.keys() - new.keys()), referenceOnly=len(new.keys() - old.keys()),
                        changed=sum(old[k] != new[k] for k in old.keys() & new.keys()))
     differs = any(differences.values())
-    print(json.dumps(dict(denialComparison="different" if differs else "equal",
-                          servingAuthorized=False, **differences)))
-    return int(differs)
+    report = dict(denialComparison="different" if differs else "equal", servingAuthorized=False, **differences)
+    if pins:
+        report["retainedPins"] = pin_coverage(pins, old_missing, new_missing)
+    print(json.dumps(report))
+    return int(differs or bool(old_missing or new_missing))
 
 
 if __name__ == "__main__":
