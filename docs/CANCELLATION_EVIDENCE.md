@@ -261,3 +261,24 @@ every listed request to have a listed settlement. Invalid inputs, incompatible
 copies or inconsistent records abort with exit 2 and no partial report.
 Exit 0 applies only to this copy and policy. It does not authenticate the
 owner, prove the copy complete, confirm cancellation or authorize a retry.
+
+### When no delegated requests are expected
+
+Use an explicit expectation **instead of** the request pin and list:
+
+```sh
+node dist/evidence/scripts/check-settled-snapshot.js --cancellations restored.db \
+  --expect-no-delegated-requests TENANT OWNER --settled sql.sha256 sql.jsonl
+```
+
+The report sets `requests.expectedNone: true` and `requests.inventoryDigest: null`.
+An empty or truncated request file is still invalid. Do not supply request
+batches or `--require-settled` with this option. The same snapshot, tenant,
+owner and schema checks apply, including when there are no admitted jobs.
+
+Any delegated request, even a legacy request with no attribution, counts
+as unlisted and requires review. Direct requests remain in `excludedDirect`.
+All tenant SQL settlements still need pins, including direct jobs with zero
+charges. SQL batches are supported after the SQL list. Omitting `--settled`
+asserts zero listed settlements, not an exemption from comparison. A pass
+does not mean all jobs have finished: check `coverage.counts` for pending work.

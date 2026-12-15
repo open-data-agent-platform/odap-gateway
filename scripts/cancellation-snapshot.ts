@@ -7,21 +7,28 @@ import { readEvidenceCoverage } from "../lib/evidence-coverage";
 import { exportSettledEvidence } from "../lib/settled-evidence-export";
 import { parseBatchLists, readPinnedInventory, SqlInventoryBindings } from "./settled-inventory";
 
+const expectNoneFlag = "--expect-no-delegated-requests";
 export const cancellationUsage = "check-settled-snapshot --cancellations SNAPSHOT REQUEST_PIN REQUEST_LIST TENANT OWNER " +
-  "[--batches LIST ...] [--settled SQL_PIN SQL_LIST [--batches LIST ...]] [--require-settled]";
+  "[--batches LIST ...] [--settled SQL_PIN SQL_LIST [--batches LIST ...]] [--require-settled]\n" +
+  `   or: check-settled-snapshot --cancellations SNAPSHOT ${expectNoneFlag} TENANT OWNER [--settled SQL_PIN SQL_LIST [--batches LIST ...]]`;
 
 export async function cancellationInputs(args: string[]) {
   const requireSettled = args.at(-1) === "--require-settled";
   if (requireSettled) args = args.slice(0, -1);
-  const [input, pin, list, tenant, owner, ...options] = args;
-  const fields = [input, pin, list, tenant, owner];
+  const [input, pin, list] = args;
+  const expectNone = pin === expectNoneFlag;
+  const [tenant, owner, ...options] = args.slice(expectNone ? 2 : 3);
+  const fields = expectNone ? [input, tenant, owner] : [input, pin, list, tenant, owner];
   const request = parseBatchLists(options, false);
   if (!request || fields.some(v => !v?.trim() || v.startsWith("--"))) return;
+  if (expectNone && (requireSettled || request.batches)) return;
   const [flag, sqlPin, sqlList, ...parts] = request.rest;
   const sql = parseBatchLists(parts, false);
   if (!sql || sql.rest.length || (flag !== undefined && (flag !== "--settled" ||
       [sqlPin, sqlList].some(v => !v?.trim() || v.startsWith("--"))))) return;
-  const requests = await readPinnedInventory(list, pin, false, request.batches);
+  // Only the explicit expectation has no request pin. File inputs must still verify.
+  const requests = expectNone ? { entries: [], inventoryDigest: null, batches: undefined }
+    : await readPinnedInventory(list, pin, false, request.batches);
   if (requests.entries.some(row => row.audience === null)) throw new Error("Missing audience");
   const settlements = flag ? await readPinnedInventory(sqlList, sqlPin, false, sql.batches) : undefined;
   return { input, tenant, owner, requests, settlements, requireSettled };
@@ -109,6 +116,7 @@ export async function compareCancellations(access: ControlAccess, { requests, se
   const report = { scope: "snapshot-delegated-requests-and-tenant-sql-only", requireSettled,
     issuerAuthenticated: false, archiveCompletenessVerified: false, cancellationConfirmed: false, executionAuthorized: false,
     requests: { inventoryDigest: requests.inventoryDigest, batches: requests.batches, listed,
+      ...(requests.inventoryDigest === null && { expectedNone: true }),
       matched: listed - requestMismatch.length, mismatchLines: requestMismatch },
     settlements: { inventoryDigest: settlements?.inventoryDigest ?? null, batches: settlements?.batches,
       listed: settlements?.entries.length ?? 0, matched: verified.size, mismatchLines: sqlMismatch } };

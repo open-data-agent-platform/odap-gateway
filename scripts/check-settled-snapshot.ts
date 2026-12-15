@@ -79,6 +79,7 @@ function checkScope(db: DatabaseSync, tenant: string, owner: string, { paired, b
   if (coverage && !tables.has("missing_release_denials")) invalid();
   if (cancellations) {
     const views = new Set(objects.filter(row => row.type === "view").map(row => row.name));
+    if (!tables.has("control_tenants") || !db.prepare("SELECT 1 FROM control_tenants WHERE id=?").get(tenant)) invalid();
     if (!tables.has("bigquery_cancellation_requests") || !views.has("recoverable_delegated_jobs") ||
         !views.has("delegated_prepared_caps")) invalid();
   }

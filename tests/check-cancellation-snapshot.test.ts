@@ -3,6 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { openPostgresSqliteControl } from "../integrations/postgresql/sqlite-control";
+import { reconcileBigQueryBill } from "../lib/bigquery-billing";
+import { requestJobCancellation } from "../lib/bigquery-cancellation";
+import { prepareIntentJob } from "../lib/bigquery-job-storage";
 import { exportCancellationEvidence } from "../lib/cancellation-evidence-export";
 import { sha256Text } from "../lib/control-objects";
 import { reconcileDelegatedBill } from "../lib/delegated-billing";
@@ -13,6 +16,7 @@ import { observeDelegatedClaim } from "../lib/delegated-job-recovery";
 import { exportSettledEvidence } from "../lib/settled-evidence-export";
 import { admitNext, installedDelegationFixture } from "./fixtures/delegation";
 import { buildDetachedVerifier } from "./fixtures/detached-verifier";
+import { jobSqlite, jobTransactionalDatabase } from "./fixtures/job-sqlite";
 import { initializePostgresLocalFixture } from "./fixtures/postgresql-local-store";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
@@ -65,6 +69,8 @@ beforeAll(async () => {
   };
   try {
     const fixture = await installedDelegationFixture(store.db);
+    await fixture.sql("INSERT INTO control_tenants VALUES('peer','Other')");
+    await fixture.sql("INSERT INTO control_memberships VALUES('peer','google:operator','owner',1)");
     await fixture.sql("UPDATE control_budgets SET limit_units=4000 WHERE tenant_id='t'");
     const observations: (() => Promise<unknown>)[] = [];
     async function settle(i: number, intentId: string) {
@@ -86,6 +92,7 @@ beforeAll(async () => {
             status:{state:"DONE",...(i===0 && {errorResult:{reason:"stopped"}})}
           })));
         });
+      if (i === 0) backup("claimed.db");
       if (i !== 3) {
         await requestDelegatedCancellation(access,audience,intentId);
         const request = await exportCancellationEvidence(access,audience,intentId);
@@ -159,15 +166,21 @@ it.each(["request","SQL"])("withholds snapshot coverage on a %s pin mismatch",as
   expect(report.settlements.mismatchLines).toEqual(kind==="SQL"?[2]:[]);
 });
 
-it("does not count legacy delegated requests as direct or verified",async () => {
-  await copyFile(file("mixed.db"),file("legacy.db"));
-  const db = new DatabaseSync(file("legacy.db"));
+async function legacyCopy(source: string, intentId: string) {
+  const name = crypto.randomUUID()+".db";
+  await copyFile(file(source),file(name));
+  const db = new DatabaseSync(file(name));
   try {
     db.exec("DROP TRIGGER cancellation_request_no_update");
     db.prepare("UPDATE bigquery_cancellation_requests SET delegation_audience=NULL,claim_body_digest=NULL WHERE intent_id=?")
-      .run(requests[2][0]);
+      .run(intentId);
   } finally { db.close(); }
-  const report = await review(...await args("legacy.db",requests.slice(0,2),[sql[0],sql[3]]));
+  return name;
+}
+
+it("does not count legacy delegated requests as direct or verified",async () => {
+  const snapshot = await legacyCopy("mixed.db",requests[2][0]);
+  const report = await review(...await args(snapshot,requests.slice(0,2),[sql[0],sql[3]]));
   expect(report.coverage).toMatchObject({excludedDirect:0,unlistedRequests:1,unattributedDelegated:1});
 });
 
@@ -176,7 +189,7 @@ it("rejects missing scope and stale batch contents without partial results",asyn
   for (const value of ["google:reader","absent"]) {
     await expect(check(...inputs.map(v => v===owner ? value : v))).rejects.toMatchObject(invalid);
   }
-  await expect(check(...inputs.map(v => v==="t"?"peer":v))).rejects.toMatchObject(invalid);
+  await expect(check(...inputs.map(v => v==="t"?"unknown":v))).rejects.toMatchObject(invalid);
   await writeFile(file(inputs[7]),"stale");
   await expect(check(...inputs)).rejects.toMatchObject(invalid);
 });
@@ -224,4 +237,96 @@ it("rejects ambiguous snapshot cancellation arguments",async () => {
     ["--settled","a","b","--settled","a","b"],["--batches"],["--settled","a","b","--earlier-batches","part"]]) {
     await expect(check(...inputs,...tail)).rejects.toMatchObject({code:2,stdout:"",stderr:expect.stringContaining("Usage:")});
   }
+});
+
+const none = (path: string, tenant = "t", principal = owner) =>
+  ["--cancellations",path,"--expect-no-delegated-requests",tenant,principal];
+
+it("checks an explicit zero expectation without fabricating a request pin or settled outcome",async () => {
+  const before = await readFile(file("claimed.db"));
+  const report = JSON.parse((await check(...none("claimed.db"))).stdout);
+  expect(report).toMatchObject({requiresReview:false,requireSettled:false,archiveCompletenessVerified:false,
+    requests:{expectedNone:true,inventoryDigest:null,listed:0,matched:0,mismatchLines:[]},
+    coverage:{recordedRequests:0,unlistedRequests:0,excludedDirect:0,settledLines:[],counts:{admitted:1,pendingOutcome:1}}});
+  expect(await readFile(file("claimed.db"))).toEqual(before);
+});
+
+it("separates tenants with the same owner and identifies all omitted delegated requests",async () => {
+  const peer = JSON.parse((await check(...none("all.db","peer"))).stdout);
+  expect(peer).toMatchObject({requiresReview:false,coverage:{recordedRequests:0,counts:{admitted:0},unlistedSettlements:0}});
+  const listed = await review(...(await args("all.db",requests,sql)).map(v => v==="t"?"peer":v));
+  expect(listed.requests.mismatchLines).toEqual([1,2,3]);
+  expect(listed).not.toHaveProperty("coverage");
+  const other = await review(...none("all.db"),"--settled",...await list(sql,true));
+  expect(other).toMatchObject({requests:{expectedNone:true},settlements:{matched:4},
+    coverage:{recordedRequests:3,unlistedRequests:3,unlistedSettlements:0,excludedDirect:0}});
+  const unexpected = await review(...none("first.db"));
+  expect(unexpected.coverage).toMatchObject({unlistedRequests:1,unlistedSettlements:0});
+});
+
+it("flags an omitted legacy request even if no attributed request can be exported",async () => {
+  const snapshot = await legacyCopy("first.db",requests[0][0]);
+  const report = await review(...none(snapshot));
+  expect(report.coverage).toMatchObject({recordedRequests:1,excludedDirect:0,unattributedDelegated:1,unlistedRequests:1});
+});
+
+it("excludes direct requests but still requires a listed zero-cost SQL receipt",async () => {
+  const path = file("direct.db"), inputs = none(path,"t","owner");
+  await jobSqlite(path,"setup");
+  const access = { db:jobTransactionalDatabase(() => path), tenantId:"t", principalId:"owner" };
+  await prepareIntentJob(access,"i",{BIGQUERY_PROJECT_ID:"demo-project",BIGQUERY_LOCATION:"US"});
+  await jobSqlite(path,"run","INSERT INTO dispatch_claims(tenant_id,intent_id,claimed_by,maximum_bytes_billed) VALUES('t','i','owner',128)");
+  expect((await requestJobCancellation(access,"i")).state).toBe("requested");
+  const first = JSON.parse((await check(...inputs)).stdout);
+  expect(first.coverage).toMatchObject({recordedRequests:1,excludedDirect:1,unlistedRequests:0,counts:{pendingOutcome:1}});
+  await jobSqlite(path,"run","INSERT INTO bigquery_terminal_observations(tenant_id,intent_id,outcome,observed_by,has_bytes) VALUES('t','i','cancelled','owner',0)");
+  await reconcileBigQueryBill(access,"i",async key => ({...key,reference:"fixture:zero",status:"final",unit:"micro-USD",amount:0}));
+  expect((await review(...inputs)).coverage).toMatchObject({unlistedRequests:0,unlistedSettlements:1});
+  const receipt = await exportSettledEvidence(access,"i");
+  if (!receipt) throw new Error("Missing direct settlement");
+  const report = JSON.parse((await check(...inputs,"--settled",...await list([["i",receipt.digest,null]],true))).stdout);
+  expect(report).toMatchObject({requiresReview:false,settlements:{matched:1},coverage:{excludedDirect:1,unlistedSettlements:0}});
+  const changed = await review(...inputs,"--settled",...await list([["i",requests[0][1],null]]));
+  expect(changed.settlements.mismatchLines).toEqual([1]);
+  expect(changed).not.toHaveProperty("coverage");
+},30000);
+
+it("keeps zero expectations distinct from empty or truncated pinned lists",async () => {
+  await expect(check(...await args("claimed.db",[]))).rejects.toMatchObject(invalid);
+  const inputs = await args("claimed.db",requests);
+  await writeFile(file(inputs[3]),"");
+  await expect(check(...inputs)).rejects.toMatchObject(invalid);
+  const usage = {code:2,stdout:"",stderr:expect.stringContaining("Usage:")};
+  for (const extra of [["--batches","part"],["--require-settled"],["--expect-no-delegated-requests"],["pin","list"]]) {
+    await expect(check(...none("claimed.db"),...extra)).rejects.toMatchObject(usage);
+  }
+});
+
+it("requires an existing tenant and active owner for a zero assertion",async () => {
+  await expect(check(...none("all.db","peer","google:reader"))).rejects.toMatchObject(invalid);
+  await expect(check(...none("claimed.db","t","google:reader"))).rejects.toMatchObject(invalid);
+  await copyFile(file("all.db"),file("orphan.db"));
+  const db = new DatabaseSync(file("orphan.db"));
+  try { db.exec("PRAGMA foreign_keys=OFF; DELETE FROM control_tenants WHERE id='peer'"); }
+  finally { db.close(); }
+  await expect(check(...none("orphan.db","peer"))).rejects.toMatchObject(invalid);
+});
+
+it("does not infer zero requests from a pre-attribution schema",async () => {
+  const path = file("pre34.db");
+  await jobSqlite(path,"setup-v32");
+  const before = await readFile(path);
+  await expect(check(...none(path,"t","owner"))).rejects.toMatchObject(invalid);
+  expect(await readFile(path)).toEqual(before);
+});
+
+it("rechecks the same owner after withdrawal on a later empty snapshot",async () => {
+  const path = file("withdrawn.db");
+  await copyFile(file("all.db"),path);
+  const db = new DatabaseSync(path);
+  try {
+    db.prepare("UPDATE control_memberships SET active=0 WHERE tenant_id='peer' AND principal_id=?").run(owner);
+  } finally { db.close(); }
+  expect(JSON.parse((await check(...none("all.db","peer"))).stdout).requiresReview).toBe(false);
+  await expect(check(...none(path,"peer"))).rejects.toMatchObject(invalid);
 });
