@@ -9,6 +9,7 @@ import { readEvidenceCoverage } from "../lib/evidence-coverage";
 import { exportSettledEvidence } from "../lib/settled-evidence-export";
 import { exportAuxiliaryCostEvidence } from "../lib/auxiliary-cost-evidence-export";
 import { AuxiliaryCostHistory } from "./auxiliary-cost-history";
+import { cancellationInputs, cancellationUsage, compareCancellations } from "./cancellation-snapshot";
 import { budgetInventory, budgetRegressions } from "./budget-inventory";
 import { attributionGaps, counterRegressions } from "./coverage-policy";
 import { alignInventory, AuxiliaryInventoryBindings, parseBatchLists, readPinnedInventory, SqlInventoryBindings } from "./settled-inventory";
@@ -50,7 +51,7 @@ function exportReader(db: DatabaseSync): D1Database {
 }
 
 type BudgetPolicy = { id: string; requireSettled: boolean; rejectOverrun: boolean };
-type Options = { paired: boolean; budget?: BudgetPolicy; coverage?: "compare" | "require-attribution" };
+type Options = { paired: boolean; budget?: BudgetPolicy; coverage?: "compare" | "require-attribution"; cancellations?: boolean };
 
 function parseOptions(paired: boolean, [option, id, ...flags]: string[]): Options | undefined {
   if (option === undefined) return { paired };
@@ -71,11 +72,16 @@ function parseInputs(paired: boolean, history: boolean, args: string[]) {
   if (options) return { batches, earlierBatches, options };
 }
 
-function checkScope(db: DatabaseSync, tenant: string, owner: string, { paired, budget, coverage }: Options) {
-  const tables = new Set(db.prepare("PRAGMA main.table_list").all()
-    .filter(row => row.schema === "main" && row.type === "table").map(row => row.name));
+function checkScope(db: DatabaseSync, tenant: string, owner: string, { paired, budget, coverage, cancellations }: Options) {
+  const objects = db.prepare("PRAGMA main.table_list").all().filter(row => row.schema === "main");
+  const tables = new Set(objects.filter(row => row.type === "table").map(row => row.name));
   if (budget && !tables.has("control_budgets")) invalid();
   if (coverage && !tables.has("missing_release_denials")) invalid();
+  if (cancellations) {
+    const views = new Set(objects.filter(row => row.type === "view").map(row => row.name));
+    if (!tables.has("bigquery_cancellation_requests") || !views.has("recoverable_delegated_jobs") ||
+        !views.has("delegated_prepared_caps")) invalid();
+  }
   for (const name of ["control_memberships", "execution_intents", "approval_contracts", "semantic_releases",
     "bigquery_job_bindings", "dispatch_claims", "evidence_receipts", "bigquery_terminal_observations",
     "bigquery_billing_evidence", "cost_settlements", "control_object_events", "delegated_admissions",
@@ -88,8 +94,7 @@ function checkScope(db: DatabaseSync, tenant: string, owner: string, { paired, b
 
 type Inventory = Awaited<ReturnType<typeof readPinnedInventory>>;
 
-function openSnapshot(input: string, inventory: Inventory, tenantId: string, principalId: string, options: Options) {
-  const { paired, budget } = options;
+function connect(input: string, tenantId: string, principalId: string, options: Options) {
   const path = resolve(input);
   if (path.startsWith("\\\\") || path.startsWith("//") || lstatSync(path).isSymbolicLink()) invalid();
   const copy = realpathSync(path);
@@ -102,7 +107,17 @@ function openSnapshot(input: string, inventory: Inventory, tenantId: string, pri
     db.close();
     throw error;
   }
-  const access = { db: exportReader(db), tenantId, principalId };
+  return { identity: before, access: { db: exportReader(db), tenantId, principalId },
+    close() {
+      db.close();
+      if (standalone(copy) !== before) invalid();
+    }
+  };
+}
+
+function openSnapshot(input: string, inventory: Inventory, tenantId: string, principalId: string, options: Options) {
+  const { paired, budget } = options;
+  const { access, identity, close } = connect(input, tenantId, principalId, options);
   const bindings = new SqlInventoryBindings(), costs = new AuxiliaryInventoryBindings();
   const totals = budget && budgetInventory(budget.id);
   let budgetLedger: BudgetReport["ledger"] | undefined;
@@ -135,7 +150,7 @@ function openSnapshot(input: string, inventory: Inventory, tenantId: string, pri
         (requireSettled && pendingComponents > 0) || (rejectOverrun && hasRecordedOverrun) };
   }
   return {
-    identity: before,
+    identity, close,
     get budgetLedger() { return budgetLedger; },
     async read(index: number) {
       const entry = entries[index];
@@ -172,10 +187,6 @@ function openSnapshot(input: string, inventory: Inventory, tenantId: string, pri
         mismatchLines: lines, batches, requiresReview, budget: assessment, coverage,
         ...(paired && { sqlMismatchLines: ordered(sqlMismatchLines), auxiliaryMismatchLines: ordered(auxiliaryMismatchLines),
           auxiliary: mismatchLines.length ? undefined : costs.counts() }) };
-    },
-    close() {
-      db.close();
-      if (standalone(copy) !== before) invalid();
     }
   };
 }
@@ -240,6 +251,17 @@ async function compare(current: ReturnType<typeof openSnapshot>, inventory: Inve
 }
 
 async function main(args: string[]) {
+  if (args[0] === "--cancellations") {
+    const inputs = await cancellationInputs(args.slice(1));
+    if (!inputs) { console.error("Usage: " + cancellationUsage); process.exitCode = 2; return; }
+    const snapshot = connect(inputs.input, inputs.tenant, inputs.owner, { paired: false, coverage: "compare", cancellations: true });
+    let report;
+    try { report = await compareCancellations(snapshot.access, inputs); }
+    finally { snapshot.close(); }
+    console.log(JSON.stringify(report));
+    if (report.requiresReview) process.exitCode = 1;
+    return;
+  }
   const growth = args[0] === "--paired-growth";
   const history = growth || args[0] === "--paired-history" || args[0] === "--sql-history";
   const paired = growth || args[0] === "--paired-history" || args[0] === "--paired-inventory";
@@ -251,7 +273,8 @@ async function main(args: string[]) {
     console.error("Usage: check-settled-snapshot [--paired-inventory] SNAPSHOT PIN INVENTORY TENANT OWNER\n" +
       "   or: check-settled-snapshot (--sql-history | --paired-history | --paired-growth) SNAPSHOT PIN INVENTORY OLD_SNAPSHOT OLD_PIN OLD_INVENTORY TENANT OWNER\n" +
       "Optional pinned indexes: append [--batches LIST ...] [--earlier-batches OLD_LIST ...] before policies.\n" +
-      "Append --coverage [--require-attribution] or, in paired modes only, --budget ID [--require-settled] [--reject-overrun]");
+      "Append --coverage [--require-attribution] or, in paired modes only, --budget ID [--require-settled] [--reject-overrun]\n" +
+      "   or: " + cancellationUsage);
     process.exitCode = 2;
     return;
   }

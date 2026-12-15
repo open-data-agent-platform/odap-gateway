@@ -219,3 +219,45 @@ the second job appeared in the earlier list, `added.requestLines` is
 amounts. The top-level settlement totals already include both groups.
 `--require-settled` applies to current matches only. Newly listed receipts
 are not proof of when a provider billed a job or when evidence was collected.
+
+## Check a tenant snapshot
+
+Use a trusted, quiescent [standalone SQLite copy](SETTLED_EVIDENCE.md#recover-listed-receipts-from-a-sqlite-snapshot)
+with migration 0034 or later, never the live database. After `npm run evidence:build`
+with Node 24.22.1, supply the independently retained request inventory and
+the **tenant-wide** SQL inventory from the same checkpoint:
+
+```sh
+node dist/evidence/scripts/check-settled-snapshot.js --cancellations restored.db \
+  requests.sha256 requests.jsonl TENANT OWNER --settled sql.sha256 sql.jsonl
+```
+
+Use an active owner as recorded in that copy. For either pinned index, put
+`--batches LIST ...` just after its inventory, except that the request
+batches go after `OWNER`. No bundle paths are needed: a single read-only
+transaction reproduces the exports. Before any bills exist, omit
+`--settled` to compare against zero listed SQL receipts. This still checks
+for settlements in the copy.
+
+On a pin match, `coverage` groups one-based **request** positions:
+
+- `pendingOutcomeLines`: no recorded terminal observation.
+- `pendingBillingLines`: terminal observation but no final bill or receipt.
+- `settledLines`: reproduced settlement listed in the supplied SQL inventory.
+- `omittedSettlementLines`: reproducible settlement absent from that list,
+  even if the bill was zero.
+
+`recordedRequests` includes direct requests, which are counted separately
+as `excludedDirect`. Unlisted delegated requests include legacy requests
+without a witness (`unattributedDelegated`). `unlistedSettlements` compares
+against all attributed SQL settlements in the tenant, including unrelated
+jobs. `counts` describes all recorded tenant attempts, not just requests.
+
+Exit 1 means review: unlisted requests or settlements, missing or unattributed
+tenant evidence, or a mismatch with a listed export. In the last case only
+inventory diagnostics are given, with `mismatchLines` in each list's own
+order and no coverage breakdown. Append `--require-settled` to also require
+every listed request to have a listed settlement. Invalid inputs, incompatible
+copies or inconsistent records abort with exit 2 and no partial report.
+Exit 0 applies only to this copy and policy. It does not authenticate the
+owner, prove the copy complete, confirm cancellation or authorize a retry.

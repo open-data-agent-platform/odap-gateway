@@ -22,6 +22,23 @@ export async function installedDelegationFixture(db: Backend["db"]) {
   });
 }
 
+export async function admitNext(f: Awaited<ReturnType<typeof installedDelegationFixture>>, index: number) {
+  const request = { requestId: "req" + index, releaseId: "released", requestedAgentId: "reporter" };
+  const action = { profile: "odap.metric-read.v1", target: "orders", metricId: "revenue", parameters: { year: 2026 } };
+  const grantId = "grant" + index, access = { db: f.db, tenantId: "t", principalId: "google:reader" };
+  expect(await requestMetricContract(access, { ...request, action })).toBeTruthy();
+  expect(await recordHumanGrant({ ...access, principalId: "google:owner" },
+    { ...request, grantId, requesterId: access.principalId, reviewedAction: action, policyRevision: "p1" })).toBeTruthy();
+  const { delegationId, challenge } = await f.challenge("t", grantId);
+  expect((await f.post("t/delegation-proofs", { delegationId, signature: await f.sign(challenge) })).status).toBe(201);
+  const issued = await f.post("t/contract-issuances", { delegationId }, "reader");
+  expect(issued.status).toBe(201);
+  const { contractId } = (await issued.json() as { issuance: { contractId: string } }).issuance;
+  const admitted = await f.post("t/budget-admissions", { contractId }, "reader");
+  expect(admitted.status).toBe(201);
+  return { contractId, intentId: (await admitted.json() as { admission: { intentId: string } }).admission.intentId };
+}
+
 export function delegationFixture(file: () => string, enrolled: () => CryptoKeyPair, backend?: Backend) {
   const db = backend?.db ?? jobDatabase(file);
   const env = { DB: db, AUTH_COOKIE_SECRET: "synthetic-delegation-test-secret", ODAP_DELEGATION_AUDIENCE: "test-gateway",
