@@ -190,3 +190,32 @@ request. Unmatched requests then yield the report with `requiresReview: true`
 and exit 1. Invalid evidence exits 1 without a partial report; invalid
 arguments exit 2. A match proves neither archive completeness nor that
 the recorded request caused the outcome.
+
+## Compare two settlement inventories
+
+Keep the request list fixed. Replace `--settled` and its inputs with
+`--sql-history`, giving the current SQL list and pin first, the earlier
+list and pin second, then **only the current SQL files** in current order:
+
+```sh
+node dist/evidence/scripts/verify-cancellation-evidence.js \
+  --pinned-inventory requests.sha256 requests.jsonl TENANT first.request.json second.request.json \
+  --sql-history current.sha256 current.jsonl earlier.sha256 earlier.jsonl \
+  second.sql.json first.sql.json --require-settled
+```
+
+All earlier SQL intents must still appear with the same digest and audience,
+including jobs outside the request list. A single verified current export
+then satisfies both pins. Reordering and additional jobs are allowed. Dropped
+or replaced receipts invalidate the comparison even without `--require-settled`.
+For indexed SQL lists, replace the SQL paths with `--batches LIST ...` for
+the current index and/or `--earlier-batches OLD_LIST ...` for the earlier
+index, in that order, then `--bundles DIR` with current numbered SQL files.
+
+`settlements.continuity` identifies the previous inventory digest and
+splits matched outcomes and charges into `retained` and `added`. If only
+the second job appeared in the earlier list, `added.requestLines` is
+`[1]`, even though its SQL file comes second. Empty groups have null
+amounts. The top-level settlement totals already include both groups.
+`--require-settled` applies to current matches only. Newly listed receipts
+are not proof of when a provider billed a job or when evidence was collected.

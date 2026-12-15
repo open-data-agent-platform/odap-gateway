@@ -71,7 +71,15 @@ async function archive(rows: Pair[], role: "request" | "sql", indexed = false) {
   await writeFile(pin,await sha256Text(text));
   const files = indexed ? ["--batches",...batches,"--bundles",folder] : paths;
   const args = role === "request" ? ["--pinned-inventory",pin,list,"t",...files] : ["--settled",pin,list,...files];
-  return {args,paths,pin,list,batches};
+  return {args,paths,pin,list,batches,folder};
+}
+
+type Archive = Awaited<ReturnType<typeof archive>>;
+function history(current: Archive, previous: Archive) {
+  const lists = ["--sql-history",current.pin,current.list,previous.pin,previous.list];
+  if (!current.batches.length && !previous.batches.length) return [...lists,...current.paths];
+  return [...lists,...(current.batches.length ? ["--batches",...current.batches] : []),
+    ...(previous.batches.length ? ["--earlier-batches",...previous.batches] : []),"--bundles",current.folder];
 }
 
 describe("standalone cancellation request verifier",() => {
@@ -177,6 +185,74 @@ describe("standalone cancellation request verifier",() => {
       const {args}=await archive([await pair()],"request");
       for(const tail of [["--settled"],["--require-settled"],["--settled","a","b"],["--settled","a","b","--bundles","x"],
         ["--settled","a","b","c","--require-settled","--require-settled"]]) {
+        await expect(invoke(...args,...tail)).rejects.toMatchObject({code:2,stdout:""});
+      }
+    });
+  });
+  describe("settlement continuity for a fixed request list",() => {
+    it("splits retained and new matches in request order, excluding unrelated SQL in both periods",async () => {
+      const a=await pair("cancelled","alpha",0), b=await pair("failed","bravo",Number.MAX_SAFE_INTEGER);
+      const c=await pair("cancelled","charlie",12), d=await pair("succeeded","delta",2);
+      const unrelated=await pair("cancelled","other",35), extra=await pair("failed","extra",18);
+      const requests=await archive([b,a,d,c],"request"), previous=await archive([unrelated,a],"sql");
+      const current=await archive([extra,c,a,b,unrelated],"sql");
+      const args=[...requests.args,...history(current,previous)];
+      const result=await invoke(...args);
+      expect(result.stderr).toBe("");
+      expect(result.stdout).not.toMatch(/alpha|bravo|charlie|delta|private-|test-gateway|bill:|odap_/);
+      const report=JSON.parse(result.stdout);
+      expect(report).toMatchObject({requiresReview:false,archiveCompletenessVerified:false,cancellationConfirmed:false,
+        settlements:{matched:3,verified:5,unrelated:2,unmatchedRequestLines:[3],totalMicroUsd:"9007199254741003",
+          continuity:{previousInventoryDigest:expect.stringMatching(/^sha256:/),
+            retained:{matched:1,totalMicroUsd:"0",cancelledMicroUsd:"0",chargedCancellations:0},
+            added:{matched:2,requestLines:[1,4],outcomes:{failed:1,succeeded:0,cancelled:1},chargedCancellations:1,
+              cancelledMicroUsd:"12",totalMicroUsd:"9007199254741003"}}}});
+      const strict=await invoke(...args,"--require-settled").catch(e=>e);
+      expect(strict).toMatchObject({code:1,stderr:""});
+      expect(JSON.parse(strict.stdout)).toEqual({...report,requiresReview:true,requireSettled:true});
+      const single=await invoke(...requests.args,...current.args);
+      expect(JSON.parse(single.stdout).settlements).not.toHaveProperty("continuity");
+    });
+    it("distinguishes no new matches from a matched zero bill on reordered indexed histories",async () => {
+      const a=await pair("failed","a",0), b=await pair("cancelled","b",9);
+      const requests=await archive([a],"request"), old=await archive([a,b],"sql",true), current=await archive([b,a],"sql");
+      const result=await invoke(...requests.args,...history(current,old),"--require-settled");
+      expect(JSON.parse(result.stdout).settlements.continuity).toMatchObject({
+        earlierBatches:[{firstLine:1,listed:2}],retained:{matched:1,totalMicroUsd:"0",cancelledMicroUsd:null},
+        added:{matched:0,requestLines:[],totalMicroUsd:null,cancelledMicroUsd:null}});
+      await writeFile(old.batches[0],"changed");
+      await expect(invoke(...requests.args,...history(current,old))).rejects.toMatchObject({code:1,stdout:""});
+    });
+    it("tracks new matches across batch boundaries using only current SQL files",async () => {
+      const rows=await Promise.all(Array.from({length:101},(_,i)=>pair("cancelled","history"+i)));
+      const requests=await archive(rows,"request",true), old=await archive(rows.slice(0,100),"sql");
+      const current=await archive([...rows].reverse(),"sql",true);
+      const args=[...requests.args,...history(current,old),"--require-settled"];
+      const report=JSON.parse((await invoke(...args)).stdout);
+      expect(report.settlements).toMatchObject({matched:101,unmatchedRequestLines:[],continuity:{
+        retained:{matched:100,cancelledMicroUsd:"700"},added:{matched:1,requestLines:[101],cancelledMicroUsd:"7"}}});
+      await writeFile(current.paths[100],"changed");
+      await expect(invoke(...args)).rejects.toMatchObject({code:1,stdout:""});
+    },30000);
+    it.each(["missing match","missing unrelated","replaced bill","rebound audience","wrong earlier pin"])(
+      "withholds the continuity report for %s",async failure => {
+        const a=await pair("cancelled","first",6), b=await pair("failed","other");
+        const requests=await archive([a],"request");
+        const oldRow=structuredClone(a);
+        if(failure==="rebound audience") oldRow.settled.delegation.claimAudience="elsewhere";
+        if(failure==="replaced bill") oldRow.settled.bill.actualMicroUsd=oldRow.settled.settlement.actualMicroUsd=7;
+        const old=await archive([oldRow,b],"sql",true);
+        const current=await archive(failure==="missing match"?[b]:failure==="missing unrelated"?[a]:[b,a],"sql",true);
+        if(failure==="wrong earlier pin") old.pin=current.pin;
+        const result=await invoke(...requests.args,...history(current,old)).catch(e=>e);
+        expect(result).toMatchObject({code:1,stdout:""});
+        expect(result.stderr).not.toMatch(/first|other|private-|elsewhere/);
+      });
+    it("refuses incomplete or mixed history modes without opening files",async () => {
+      const {args}=await archive([await pair()],"request");
+      for(const tail of [["--sql-history"],["--sql-history","p","l","old","list"],
+        ["--sql-history","p","l","--settled","list","f"],["--settled","a","b","c","--sql-history","p","l","o","m","f"],
+        ["--sql-history","p","l","o","m","--earlier-batches","--bundles","dir"]]) {
         await expect(invoke(...args,...tail)).rejects.toMatchObject({code:2,stdout:""});
       }
     });

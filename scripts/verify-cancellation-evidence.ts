@@ -7,7 +7,9 @@ import { loadInventory, parseInventoryFiles, readPin, readPinnedInventory, SqlIn
 const usage = "Usage: verify-cancellation-evidence <bundle.json> <tenant> <intent> <audience> <expected.sha256> [--settled <settled.json> <settled.sha256>]\n" +
   "   or: verify-cancellation-evidence --pinned-inventory <requests.sha256> <requests.jsonl> <tenant> <request.json> ... " +
   "[--settled <sql.sha256> <sql.jsonl> <settled.json> ... [--require-settled]]\n" +
-  "For either indexed inventory, replace its bundle paths with --batches LIST ... --bundles DIR (N.request.json or N.sql.json, starting at 1).";
+  "For continuity replace --settled and its inputs with --sql-history <sql.sha256> <sql.jsonl> <earlier.sha256> <earlier.jsonl> <settled.json> ...\n" +
+  "For indexed inventories replace paths with [--batches LIST ...] [--earlier-batches OLD_LIST ... (history only)] --bundles DIR " +
+  "(N.request.json or N.sql.json in current order from 1; at least one index required).";
 
 type Recorded = {
   contractId: string; actionDigest: string; audience: string; job: Record<string, unknown>;
@@ -25,13 +27,32 @@ function matchDispatch(recorded: Recorded, settled: ReturnType<SqlInventoryBindi
     throw new Error("Evidence scope mismatch");
 }
 
-function parseInventory(pin: string, list: string, paths: string[]) {
-  const files = parseInventoryFiles(paths, { paired: false });
-  if (!files || !pin?.trim() || !list?.trim() || pin.startsWith("--") || list.startsWith("--")) return;
-  return { pin, list, files };
+function parseInventory(args: string[], history = false) {
+  const count = history ? 4 : 2;
+  if (args.length <= count || args.slice(0, count).some(v => !v.trim() || v.startsWith("--"))) return;
+  const files = parseInventoryFiles(args.slice(count), { paired: false, history });
+  if (!files) return;
+  return { pin: args[0], list: args[1], files, earlier: history ? { pin: args[2], list: args[3] } : undefined };
 }
 
 type Archive = NonNullable<ReturnType<typeof parseInventory>>;
+type Match = { line: number; outcome: "succeeded" | "failed" | "cancelled"; amount: number; retained: boolean };
+
+function summarize(matches: Match[]) {
+  const outcomes = { succeeded: 0, failed: 0, cancelled: 0 };
+  let total = 0n, cancelled = 0n, chargedCancellations = 0;
+  for (const { outcome, amount } of matches) {
+    outcomes[outcome]++;
+    total += BigInt(amount);
+    if (outcome === "cancelled") {
+      cancelled += BigInt(amount);
+      if (amount > 0) chargedCancellations++;
+    }
+  }
+  return { matched: matches.length, outcomes, chargedCancellations,
+    cancelledMicroUsd: outcomes.cancelled ? cancelled.toString() : null,
+    totalMicroUsd: matches.length ? total.toString() : null };
+}
 
 async function reconcile(tenantId: string, requests: Archive, settlements: Archive | undefined, requireSettled: boolean) {
   const { files } = requests;
@@ -55,10 +76,9 @@ async function reconcile(tenantId: string, requests: Archive, settlements: Archi
     archiveCompletenessVerified: false, requireSettled };
   if (!settlements) return { ...common, settlements: null, requiresReview: false };
 
-  const archive = await loadInventory(settlements.list, settlements.files, false, settlements.pin);
+  const archive = await loadInventory(settlements.list, settlements.files, false, settlements.pin, settlements.earlier);
   const bindings = new SqlInventoryBindings();
-  const outcomes = { succeeded: 0, failed: 0, cancelled: 0 };
-  let total = 0n, cancelled = 0n, chargedCancellations = 0;
+  const matches: Match[] = [];
   for (const entry of archive.entries) {
     const { sql, report, outcome } = await bindings.verify(entry, tenantId);
     const requestIntent = contracts.get(sql.intent.contractId);
@@ -67,19 +87,19 @@ async function reconcile(tenantId: string, requests: Archive, settlements: Archi
     if (!request) continue;
     matchDispatch(request.recorded, sql, report);
     waiting.delete(entry.intentId);
-    outcomes[outcome]++;
-    total += BigInt(report.actualMicroUsd);
-    if (outcome === "cancelled") {
-      cancelled += BigInt(report.actualMicroUsd);
-      if (report.actualMicroUsd > 0) chargedCancellations++;
-    }
+    matches.push({ line: request.line, outcome, amount: report.actualMicroUsd, retained: entry.retained });
   }
-  const matched = verifiedRequests - waiting.size;
+  let continuity;
+  if (archive.previousInventoryDigest) {
+    const added = matches.filter(m => !m.retained);
+    continuity = { previousInventoryDigest: archive.previousInventoryDigest, earlierBatches: archive.earlierBatches,
+      retained: summarize(matches.filter(m => m.retained)),
+      added: { ...summarize(added), requestLines: added.map(m => m.line).sort((a,b) => a-b) } };
+  }
   return { ...common, requiresReview: requireSettled && waiting.size > 0, settlements: {
     inventoryDigest: archive.inventoryDigest, batches: archive.batches, verified: archive.entries.length,
-    matched, unrelated: archive.entries.length - matched, unmatchedRequestLines: [...waiting.values()].map(r => r.line),
-    outcomes, chargedCancellations, cancelledMicroUsd: outcomes.cancelled ? cancelled.toString() : null,
-    totalMicroUsd: matched ? total.toString() : null
+    unrelated: archive.entries.length - matches.length, unmatchedRequestLines: [...waiting.values()].map(r => r.line),
+    ...summarize(matches), continuity
   } };
 }
 
@@ -88,9 +108,10 @@ async function main(args: string[]) {
   if (args[0] === "--pinned-inventory") {
     const requireSettled = args.at(-1) === "--require-settled";
     if (requireSettled) args = args.slice(0, -1);
-    const tenant = args[3], split = args.indexOf("--settled", 4);
-    const requests = parseInventory(args[1], args[2], args.slice(4, split < 0 ? undefined : split));
-    const settlements = split < 0 ? undefined : parseInventory(args[split + 1], args[split + 2], args.slice(split + 3));
+    const tenant = args[3];
+    const split = args.findIndex((v, i) => i >= 4 && (v === "--settled" || v === "--sql-history"));
+    const requests = parseInventory(args.slice(1, 3).concat(args.slice(4, split < 0 ? undefined : split)));
+    const settlements = split < 0 ? undefined : parseInventory(args.slice(split + 1), args[split] === "--sql-history");
     if (!tenant?.trim() || tenant.startsWith("--") || !requests || ((split >= 0 || requireSettled) && !settlements)) {
       console.error(usage); process.exitCode = 2; return;
     }
@@ -118,7 +139,7 @@ async function main(args: string[]) {
     recordedOutcome:report.outcome,actualMicroUsd:report.actualMicroUsd}));
 }
 main(process.argv.slice(2)).catch((error: unknown) => {
-  console.error(error instanceof Error && ["Invalid pin","Evidence checksum mismatch","Evidence scope mismatch"].includes(error.message)
+  console.error(error instanceof Error && ["Invalid pin","Evidence checksum mismatch","Evidence scope mismatch","Evidence history mismatch"].includes(error.message)
     ? error.message : "Unreadable or invalid evidence input");
   process.exitCode = 1;
 });
