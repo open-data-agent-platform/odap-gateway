@@ -70,6 +70,8 @@ type Archive = Awaited<ReturnType<typeof pairedArchive>>;
 const paired = (a: Archive) => invoke("--paired-inventory", a.pin, a.list, "t", ...a.paths.flatMap(p => [p.sql, p.aux]));
 const historyArgs = (before: Archive, after: Archive) => ["--paired-history", after.pin, after.list,
   before.pin, before.list, "t", ...after.paths.flatMap(p => [p.sql, p.aux, before.paths.find(old => old.id === p.id)?.aux ?? p.aux])];
+const growthArgs = (before: Archive, after: Archive) => ["--paired-growth", after.pin, after.list,
+  before.pin, before.list, "t", ...after.paths.flatMap(p => [p.sql, p.aux, before.paths.find(old => old.id === p.id)?.aux ?? "-"])];
 const mismatch = { code: 1, stdout: "", stderr: "Evidence history mismatch\n" };
 
 async function sqlArchive(name: string, ...rows: Awaited<ReturnType<typeof settlement>>[]) {
@@ -125,6 +127,50 @@ describe("detached file verifier", () => {
     invoke = await buildDetachedVerifier(dir);
   }, 30_000);
   afterAll(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  it("separates newly listed SQL from late charges in a reordered paired history", async () => {
+    const before = await pairedArchive("growth-old", await historyRow("old", 1, null));
+    const after = await pairedArchive("growth-new", await historyRow("new", 2, 5), await historyRow("pending", 4, null),
+      await historyRow("old", 1, 0, 5));
+    await expect(invoke(...historyArgs(before, after))).rejects.toMatchObject(mismatch);
+    const args = growthArgs(before, after);
+    const result = await invoke(...args);
+    expect(JSON.parse(result.stdout)).toMatchObject({ verified: 3, history: "extended", extendedIntents: 1,
+      growth: { retained: 1, added: { count: 2, outcomes: { cancelled: 2 }, totalMicroUsd: "0" } },
+      lateSettlements: { components: 1, actualMicroUsd: "0" },
+      addedComponents: { recorded: 2, settled: 1, settledActualMicroUsd: "5" },
+      auxiliary: { pendingComponents: 1, pendingReservedMicroUsd: "30" }, archiveCompletenessVerified: false });
+    for (const index of [8, 14]) {
+      const wrong = [...args];
+      wrong[index] = index === 8 ? before.paths[0].aux : "-";
+      await expect(invoke(...wrong)).rejects.toMatchObject(mismatch);
+    }
+    await expect(invoke("--diagnose-transfers", ...args)).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
+
+  it("accepts indexed growth with no new auxiliary events and no previous file for additions", async () => {
+    const a = await historyRow("a", 1, 0), b = await historyRow("b", 3, 0);
+    b.aux.components = [];
+    const before = await pairedArchive("one-old", a);
+    const parts = [await pairedArchive("new-empty", b), await pairedArchive("retained", a)];
+    const index = await batchIndex("growth-index", ...parts), folder = await stage(parts, [before]);
+    const result = await invoke("--paired-growth", ...index.args, before.pin, before.list, "t",
+      "--batches", ...index.lists, "--bundles", folder);
+    expect(JSON.parse(result.stdout)).toMatchObject({ verified: 2, history: "extended", extendedIntents: 0,
+      growth: { retained: 1, added: { count: 1 } }, addedComponents: { recorded: 0 } });
+  });
+
+  it.each(["time", "sequence", "bill", "dropped", "repinned"])("rejects paired growth with a %s conflict", async field => {
+    const a = await historyRow("a", 10, 0), b = await historyRow("b", field === "sequence" ? 8 : 12, 1);
+    const old = a.aux.components[0];
+    if (field === "time") old.settlement!.recordedAt = old.settlementEvents[0].recordedAt = "2026-11-08T00:00:00.000Z";
+    if (field === "bill") b.aux.components[0].settlement!.billingRef = old.settlement!.billingRef;
+    const before = await pairedArchive("conflict-old", a);
+    if (field === "repinned") a.sql.bill.reference = "changed";
+    const after = await pairedArchive("conflict-new", b, ...(field === "dropped" ? [] : [a]));
+    if (field !== "bill") await paired(after);
+    await expect(invoke(...growthArgs(before, after))).rejects.toMatchObject(field === "bill" ? { code: 1, stdout: "" } : mismatch);
+  });
 
   it("verifies 101 detached receipts and locates a missing transfer across the batch boundary", async () => {
     const rows = await Promise.all(Array.from({ length: 101 }, (_, i) => settlement("row" + i)));

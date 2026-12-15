@@ -191,9 +191,17 @@ SQL pins and audiences must be unchanged. For [indexed batches](SETTLED_EVIDENCE
 replace the corresponding manifests with indexes and the triples with
 `--batches end1.jsonl end2.jsonl --earlier-batches start1.jsonl start2.jsonl --bundles exports`.
 Each side is reconciled separately. Do not add the two totals: a pending
-reserve can become a final bill, including a zero bill. If the SQL cohort
-grew, compare each budget separately and check SQL retention with
-`--sql-history` in the settled evidence verifier.
+reserve can become a final bill, including a zero bill.
+
+If the closing inventory can include **additional** SQL settlements for
+the same budget, replace `--paired-history` with
+[`--paired-growth`](SETTLED_EVIDENCE.md#check-a-growing-paired-inventory).
+For example, if only the second triple is new, end it with
+`sql2.json end-aux2.json -`. No opening file is read for that row. Its
+charges count only at closing. On success `continuity.growth` separates
+the retained count from newly listed SQL counts, outcomes and actuals.
+An opening SQL hold still causes a difference against a settled-only
+inventory, even if the closing receipt proves final payment.
 
 The top-level `reportsMatch`, `differences`, `inventory`, `rest` and `mcp`
 describe closing. Inspect `earlier` for the same opening checks. The
@@ -225,6 +233,8 @@ node dist/evidence/scripts/check-settled-snapshot.js --paired-history current.db
   earlier.db earlier.sha256 earlier.jsonl TENANT OWNER --budget BUDGET_ID --reject-overrun
 ~~~
 
+For a growing set of settlements use `--paired-growth` in the second
+command with the same snapshot arguments. No bundle paths are needed.
 `matched` counts reproduced pairs. `budget.differences` lists the SQL,
 model and tool fields that disagree with the budget, including counts,
 final charges and pending reserves. A missing zero-value SQL hold changes

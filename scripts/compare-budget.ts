@@ -51,19 +51,20 @@ function compare({ rest, mcp }: Boundary, { requireSettled, rejectOverrun }: Pol
 async function main(args: string[]) {
   const usage = "Usage: compare-budget <tenant> <budget> <rest-body.json> <mcp-text.json> [--require-settled] [--reject-overrun]\n" +
     "  optionally followed by: --paired-inventory PIN LIST SQL AUX ...\n" +
-    "  or: --baseline OLD_REST OLD_MCP --paired-history PIN LIST OLD_PIN OLD_LIST SQL AUX OLD_AUX ...\n" + batchUsage;
+    "  or: --baseline OLD_REST OLD_MCP (--paired-history | --paired-growth) PIN LIST OLD_PIN OLD_LIST SQL AUX OLD_AUX ...\n" + batchUsage;
   if (args.length === 1 && args[0] === "--help") { console.log(usage); return; }
   const [tenant, budget, left, right, ...options] = args;
   const index = options.findIndex(flag => flag === "--paired-inventory" || flag === "--baseline");
   const flags = index < 0 ? options : options.slice(0, index);
   const history = options[index] === "--baseline";
+  const growth = history && options[index + 3] === "--paired-growth";
   const inputs = index < 0 ? undefined : options.slice(index + (history ? 4 : 1));
   const fields = history ? 4 : 2;
   const files = inputs && parseInventoryFiles(inputs.slice(fields), { paired: true, history });
   const invalidPath = (path: string) => !path.trim() || path.startsWith("--");
   if (args.length < 4 || new Set(flags).size !== flags.length ||
       flags.some(flag => flag !== "--require-settled" && flag !== "--reject-overrun") ||
-      (history && (options[index + 3] !== "--paired-history" || options.slice(index + 1, index + 3).some(invalidPath))) ||
+      (history && ((!growth && options[index + 3] !== "--paired-history") || options.slice(index + 1, index + 3).some(invalidPath))) ||
       (inputs && (!files || inputs.slice(0, fields).some(invalidPath))) ||
       ![tenant, budget].every(id => /^[A-Za-z0-9_-]{1,128}$/.test(id))) {
     console.error(usage); process.exitCode = 2; return;
@@ -74,7 +75,7 @@ async function main(args: string[]) {
   const end = { rest: await read(left), mcp: await read(right) };
   const start = history ? { rest: await read(options[index + 1]), mcp: await read(options[index + 2]) } : undefined;
   const archive = inputs && files && await loadInventory(inputs[1], files, true, inputs[0],
-    history ? { pin: inputs[2], list: inputs[3] } : undefined);
+    history ? { pin: inputs[2], list: inputs[3], growth } : undefined);
   const totals = archive && budgetInventory(budget);
   const prior = start && budgetInventory(budget);
   const report = archive && await verifyInventory(archive, tenant, totals?.add, prior?.add);
@@ -83,7 +84,7 @@ async function main(args: string[]) {
 
   const closing = compare(end, policy, totals, report);
   const earlier = start && changes && compare(start, policy, prior, {
-    scope: changes.scope, verified: changes.verified,
+    scope: changes.scope, verified: changes.growth?.retained ?? changes.verified,
     inventoryDigest: changes.previousInventoryDigest, batches: changes.earlierBatches
   });
   const regressedBudgetCounters = start && {
@@ -93,7 +94,7 @@ async function main(args: string[]) {
   const requiresReview = closing.requiresReview || Boolean(earlier?.requiresReview ||
     regressedBudgetCounters?.rest.length || regressedBudgetCounters?.mcp.length);
   const continuity = !requiresReview && changes ? {
-    history: changes.history, extendedIntents: changes.extendedIntents,
+    history: changes.history, extendedIntents: changes.extendedIntents, growth: changes.growth,
     lateSettlements: changes.lateSettlements, addedComponents: changes.addedComponents
   } : undefined;
   console.log(JSON.stringify({

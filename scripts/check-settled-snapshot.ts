@@ -181,9 +181,15 @@ function openSnapshot(input: string, inventory: Inventory, tenantId: string, pri
 }
 
 async function compare(current: ReturnType<typeof openSnapshot>, inventory: Inventory, tenant: string, owner: string,
-  [input, pin, list]: string[], options: Options, earlierBatches?: string[]) {
+  [input, pin, list]: string[], options: Options & { growth: boolean }, earlierBatches?: string[]) {
   const previous = await readPinnedInventory(list, pin, options.paired, earlierBatches);
-  const matches = alignInventory(inventory.entries, previous.entries, options.paired);
+  const matches = alignInventory(inventory.entries, previous.entries, options.paired && !options.growth);
+  const retained = previous.entries.length;
+  const expansion = { retained, added: { count: matches.length - retained } };
+  const splitMismatches = (lines: number[]) => ({
+    retainedMismatchLines: lines.filter(line => matches[line - 1]),
+    addedMismatchLines: lines.filter(line => !matches[line - 1])
+  });
   const earlier = openSnapshot(input, previous, tenant, owner, options);
   async function historyReport() {
     const prior = await earlier.report(false), latest = await current.report();
@@ -203,18 +209,18 @@ async function compare(current: ReturnType<typeof openSnapshot>, inventory: Inve
       for (const index of previous.entries.keys()) await earlier.read(index);
       for (const index of inventory.entries.keys()) await current.read(index);
       const report = await historyReport();
-      const retained = previous.entries.length;
-      return { ...report, ...(report.requiresReview ? {
-        retainedMismatchLines: report.mismatchLines.filter(line => matches[line - 1]),
-        addedMismatchLines: report.mismatchLines.filter(line => !matches[line - 1])
-      } : { continuity: { retained, added: { count: matches.length - retained } } }) };
+      return { ...report, ...(report.requiresReview ? splitMismatches(report.mismatchLines) : { continuity: expansion }) };
     }
     const history = new AuxiliaryCostHistory();
     let extendedIntents = 0;
     // Read one pair at a time. Additions must follow the entire earlier ledger,
     // not merely the last recorded event of their own intent.
     for (const [index, match] of matches.entries()) {
-      if (!match) invalid();
+      if (!match) {
+        const now = await current.read(index);
+        if (now) history.addIntent(now.auxiliary);
+        continue;
+      }
       const old = await earlier.read(match.index);
       const now = await current.read(index);
       if (old && now) {
@@ -224,23 +230,26 @@ async function compare(current: ReturnType<typeof openSnapshot>, inventory: Inve
     }
     const report = await historyReport();
     const changes = report.earlier.mismatchLines.length || report.mismatchLines.length ? undefined : history.report();
-    return { ...report, continuity: !report.requiresReview && changes ? {
+    const continuity = !report.requiresReview && changes ? {
+      growth: options.growth ? expansion : undefined,
       history: changes.history, extendedIntents, lateSettlements: changes.lateSettlements.components,
       addedComponents: changes.addedComponents.recorded, addedSettled: changes.addedComponents.settled
-    } : undefined };
+    } : undefined;
+    return { ...report, continuity, ...(options.growth && report.requiresReview && splitMismatches(report.mismatchLines)) };
   } finally { earlier.close(); }
 }
 
 async function main(args: string[]) {
-  const history = args[0] === "--paired-history" || args[0] === "--sql-history";
-  const paired = args[0] === "--paired-history" || args[0] === "--paired-inventory";
+  const growth = args[0] === "--paired-growth";
+  const history = growth || args[0] === "--paired-history" || args[0] === "--sql-history";
+  const paired = growth || args[0] === "--paired-history" || args[0] === "--paired-inventory";
   const inputs = paired || history ? args.slice(1) : args;
   const count = history ? 8 : 5;
   const fields = inputs.slice(0, count);
   const parsed = parseInputs(paired, history, inputs.slice(count));
   if (!parsed || fields.length !== count || fields.some(arg => !arg.trim() || arg.startsWith("--"))) {
     console.error("Usage: check-settled-snapshot [--paired-inventory] SNAPSHOT PIN INVENTORY TENANT OWNER\n" +
-      "   or: check-settled-snapshot (--sql-history | --paired-history) SNAPSHOT PIN INVENTORY OLD_SNAPSHOT OLD_PIN OLD_INVENTORY TENANT OWNER\n" +
+      "   or: check-settled-snapshot (--sql-history | --paired-history | --paired-growth) SNAPSHOT PIN INVENTORY OLD_SNAPSHOT OLD_PIN OLD_INVENTORY TENANT OWNER\n" +
       "Optional pinned indexes: append [--batches LIST ...] [--earlier-batches OLD_LIST ...] before policies.\n" +
       "Append --coverage [--require-attribution] or, in paired modes only, --budget ID [--require-settled] [--reject-overrun]");
     process.exitCode = 2;
@@ -253,7 +262,7 @@ async function main(args: string[]) {
   const current = openSnapshot(input, inventory, tenant, owner, options);
   let report;
   try {
-    if (history) report = await compare(current, inventory, tenant, owner, fields.slice(3, 6), options, earlierBatches);
+    if (history) report = await compare(current, inventory, tenant, owner, fields.slice(3, 6), { ...options, growth }, earlierBatches);
     else {
       for (const index of inventory.entries.keys()) await current.read(index);
       report = await current.report();

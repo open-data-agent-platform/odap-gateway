@@ -363,7 +363,7 @@ it("requires one bounded trailing list of file pairs after policy flags", async 
   }
 });
 
-it("reconciles two SQLite settlements and detects a pinned subset even when both budget reports agree", async () => {
+it("reconciles two SQLite settlements across paired growth and detects a pinned subset", async () => {
   const path = join(dir, "budget.sqlite");
   await jobSqlite(path, "setup");
   const owner = { db: jobTransactionalDatabase(() => path), tenantId: "t", principalId: "owner" };
@@ -403,5 +403,20 @@ it("reconciles two SQLite settlements and detects a pinned subset even when both
   expect(partial.code).toBe(1);
   expect(JSON.parse(partial.stdout)).toMatchObject({ reportsMatch: true, requiresReview: true, inventory: {
     verified: 1, restDifferences: ["sql.recorded", "sql.settled", "sql.recordedActualMicroUsd"] } });
+  const opening = body({ tenantId: "t", budgetId: "b", sql: { ...final, recordedActualMicroUsd: "4" },
+    ledger: { ...empty.ledger, spentMicroUsd: "4" }, totals: { ...empty.totals, recordedActualMicroUsd: "4" } });
+  await writeFile(join(dir, "opening"), opening);
+  const compareHistory = (mode: string, old = "opening") => invoke("t", "b", "rest", "mcp",
+    "--baseline", old, old, mode, "inventory-2.pin", "inventory-2", "inventory-1.pin", "inventory-1",
+    files[0], files[1], files[1], files[2], files[3], "-");
+  await expect(compareHistory("--paired-history")).rejects.toMatchObject({ code: 2, stdout: "" });
+  const growth = JSON.parse((await compareHistory("--paired-growth")).stdout);
+  expect(growth).toMatchObject({ requiresReview: false, inventory: { verified: 2 },
+    earlier: { inventory: { verified: 1, components: { sql: { settled: 1, recordedActualMicroUsd: "4" } } } },
+    continuity: { history: "extended", extendedIntents: 0,
+      growth: { retained: 1, added: { count: 1, outcomes: { failed: 1 }, totalMicroUsd: "9" } } } });
+  const substituted = await compareHistory("--paired-growth", "rest").catch(e => e);
+  expect(substituted.code).toBe(1);
+  expect(JSON.parse(substituted.stdout)).not.toHaveProperty("continuity");
   expect(await readBudgetReconciliation(owner, "b")).toEqual(report);
 }, 30000);

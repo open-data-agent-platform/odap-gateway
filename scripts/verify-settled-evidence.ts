@@ -7,7 +7,7 @@ const usage = "Usage: verify-settled-evidence <bundle.json> <tenant> <intent> <e
   "   or: verify-settled-evidence [--diagnose-transfers] --pinned-inventory <expected.sha256> <pins.jsonl> <tenant> <bundle.json> ...\n" +
   "   or: verify-settled-evidence --sql-history <current.sha256> <current.jsonl> <previous.sha256> <previous.jsonl> <tenant> <bundle.json> ...\n" +
   "   or: verify-settled-evidence [--diagnose-transfers] --paired-inventory <expected.sha256> <pins.jsonl> <tenant> <sql.json> <aux.json> ...\n" +
-  "   or: verify-settled-evidence --paired-history <current.sha256> <current.jsonl> <previous.sha256> <previous.jsonl> <tenant> <sql.json> <current-aux.json> <previous-aux.json> ...\n" +
+  "   or: verify-settled-evidence (--paired-history | --paired-growth) <current.sha256> <current.jsonl> <previous.sha256> <previous.jsonl> <tenant> <sql.json> <current-aux.json> <previous-aux.json> ...\n" +
   batchUsage;
 
 async function main(args: string[]) {
@@ -17,8 +17,9 @@ async function main(args: string[]) {
   }
   const diagnose = args[0] === "--diagnose-transfers";
   if (diagnose) args = args.slice(1);
-  const paired = args[0] === "--paired-history" || args[0] === "--paired-inventory";
-  const compare = args[0] === "--paired-history" || args[0] === "--sql-history";
+  const growth = args[0] === "--paired-growth";
+  const paired = growth || args[0] === "--paired-history" || args[0] === "--paired-inventory";
+  const compare = growth || args[0] === "--paired-history" || args[0] === "--sql-history";
   const pinned = paired || compare || args[0] === "--pinned-inventory";
   if (diagnose && (!pinned || compare)) {
     console.error(usage);
@@ -36,7 +37,7 @@ async function main(args: string[]) {
       return;
     }
     const inventory = await loadInventory(list, files, paired, pinned ? args[1] : undefined,
-      compare ? { pin: args[3], list: args[4] } : undefined);
+      compare ? { pin: args[3], list: args[4], growth } : undefined);
     if (diagnose) {
       const mismatch = await diagnoseTransfers(inventory.entries);
       if (mismatch) {

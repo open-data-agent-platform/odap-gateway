@@ -103,13 +103,12 @@ export class SqlInventoryBindings {
 }
 
 // Preserve both manifest orders for diagnostics. Only the auxiliary pin may advance.
-export function alignInventory(pins: InventoryPin[], earlier: InventoryPin[], paired: boolean) {
+export function alignInventory(pins: InventoryPin[], earlier: InventoryPin[], requireSameSet: boolean) {
   const prior = new Map(earlier.map((pin, index) => [pin.intentId, { pin, index }]));
   const matches = pins.map(pin => {
     const match = prior.get(pin.intentId);
     const old = match?.pin;
-    // SQL history can grow. Paired history compares only the same intent set.
-    if ((paired && !old) || (old && (old.digest !== pin.digest || old.audience !== pin.audience))) {
+    if ((requireSameSet && !old) || (old && (old.digest !== pin.digest || old.audience !== pin.audience))) {
       throw new Error("Evidence history mismatch");
     }
     prior.delete(pin.intentId);
@@ -120,7 +119,8 @@ export function alignInventory(pins: InventoryPin[], earlier: InventoryPin[], pa
 }
 
 export const batchUsage = "Replace paths for indexed inputs: [--batches LIST ...] [--earlier-batches OLD_LIST ... (history only)] " +
-  "--bundles DIR. Supply at least one index. In current order from 1: N.sql.json, plus N.aux.json for pairs and N.previous.json for paired history.";
+  "--bundles DIR. Supply at least one index. In current order from 1: N.sql.json, plus N.aux.json for pairs and N.previous.json for retained pairs in history. " +
+  "With --paired-growth use - instead of the previous auxiliary path for new rows in flat input.";
 
 export type InventorySources = string[] | { directory: string; batches?: string[]; earlierBatches?: string[] };
 
@@ -142,14 +142,18 @@ export function parseInventoryFiles(args: string[], { paired, history = false, p
 }
 
 // No values from the manifest are interpolated into a filename.
-function bindFiles(pins: InventoryPin[], sources: InventorySources, paired: boolean, earlier?: InventoryPin[]): InventoryEntry[] {
+function bindFiles(pins: InventoryPin[], sources: InventorySources, paired: boolean, growth: boolean, earlier?: InventoryPin[]): InventoryEntry[] {
   const stride = paired ? (earlier ? 3 : 2) : 1;
   if (Array.isArray(sources) && pins.length * stride !== sources.length) throw new Error("Inventory count mismatch");
-  const matches = earlier && alignInventory(pins, earlier, paired);
+  const matches = earlier && alignInventory(pins, earlier, paired && !growth);
   return pins.map((pin, index) => {
     const path = (offset: number, role: string) => Array.isArray(sources) ? sources[index * stride + offset] :
       join(sources.directory, (index + 1) + "." + role + ".json");
     const old = matches?.[index]?.pin;
+    if (growth && Array.isArray(sources)) {
+      const placeholder = path(2, "previous") === "-";
+      if (placeholder !== (old === undefined)) throw new Error("Evidence history mismatch");
+    }
     return { ...pin, file: path(0, "sql"), retained: Boolean(old), numbered: !Array.isArray(sources),
       auxiliary: pin.auxiliaryDigest ? { digest: pin.auxiliaryDigest, file: path(1, "aux") } : undefined,
       previous: old?.auxiliaryDigest ? { digest: old.auxiliaryDigest, file: path(2, "previous") } : undefined };
@@ -157,14 +161,15 @@ function bindFiles(pins: InventoryPin[], sources: InventorySources, paired: bool
 }
 
 export async function loadInventory(list: string, files: InventorySources, paired: boolean, pinFile?: string,
-  earlier?: { pin: string; list: string }) {
+  earlier?: { pin: string; list: string; growth?: boolean }) {
   const indexed = Array.isArray(files) ? undefined : files;
   if (((earlier || indexed) && !pinFile) || (indexed?.earlierBatches && !earlier)) throw new Error("Invalid pin");
   const current = pinFile === undefined ? { entries: await readInventory(list, paired), inventoryDigest: undefined, batches: undefined } :
     await readPinnedInventory(list, pinFile, paired, indexed?.batches);
   const previous = earlier && await readPinnedInventory(earlier.list, earlier.pin, paired, indexed?.earlierBatches);
-  const entries = bindFiles(current.entries, files, paired, previous?.entries);
-  return { ...current, entries, paired, previousInventoryDigest: previous?.inventoryDigest, earlierBatches: previous?.batches };
+  const growth = paired && earlier?.growth === true;
+  const entries = bindFiles(current.entries, files, paired, growth, previous?.entries);
+  return { ...current, entries, paired, growth, previousInventoryDigest: previous?.inventoryDigest, earlierBatches: previous?.batches };
 }
 
 async function matchesTransfer(input: EvidenceFile, limit: number, numbered: boolean) {
@@ -217,13 +222,13 @@ export class AuxiliaryInventoryBindings {
 
 export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadInventory>>, tenantId: string,
   onPair?: (pair: VerifiedPair) => void, onEarlierPair?: (pair: VerifiedPair) => void) {
-  const { entries, paired, inventoryDigest, previousInventoryDigest, batches, earlierBatches } = inventory;
+  const { entries, paired, growth, inventoryDigest, previousInventoryDigest, batches, earlierBatches } = inventory;
   const history = paired && previousInventoryDigest ? new AuxiliaryCostHistory() : undefined;
   let extendedIntents = 0;
   const bindings = new SqlInventoryBindings();
   const costBindings = new AuxiliaryInventoryBindings();
   const outcomes = { succeeded: 0, failed: 0, cancelled: 0 };
-  const added = !paired && previousInventoryDigest ? { count: 0, outcomes: { ...outcomes }, total: 0n } : undefined;
+  const added = (!paired || growth) && previousInventoryDigest ? { count: 0, outcomes: { ...outcomes }, total: 0n } : undefined;
   let total = 0n, auxiliaryActual = 0n, pendingReserved = 0n, intentsWithPendingComponents = 0;
   for (const { intentId, digest, audience, file, auxiliary: pair, previous, retained, numbered } of entries) {
     const json = await readText(file, settledEvidenceMaxBytes, numbered);
@@ -245,7 +250,9 @@ export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadI
     const costs = await verifyAuxiliaryCostEvidence(auxiliaryJson, { tenantId, intentId }, pair.digest);
     const auxiliary = costBindings.add(auxiliaryJson, sql.intent);
     const amounts = { budgetId: auxiliary.intent.budgetId, sqlActualMicroUsd: report.actualMicroUsd };
-    if (history) {
+    if (history && growth && !retained) {
+      history.addIntent(auxiliary);
+    } else if (history) {
       if (!previous) throw new Error("Missing historical input");
       const earlier = await readText(previous.file, auxiliaryCostMaxBytes, numbered);
       await verifyAuxiliaryCostEvidence(earlier, { tenantId, intentId }, previous.digest);
@@ -259,16 +266,17 @@ export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadI
     auxiliaryActual += BigInt(costs.settledActualMicroUsd);
     pendingReserved += BigInt(costs.pendingReservedMicroUsd);
   }
+  const expansion = added && { retained: entries.length - added.count,
+    added: { count: added.count, outcomes: added.outcomes, totalMicroUsd: added.total.toString() } };
   if (paired) return {
     scope: "listed-settlements-and-recorded-components-only", verified: entries.length, outcomes, inventoryDigest, batches, earlierBatches,
-    ...(history && { previousInventoryDigest, extendedIntents, ...history.report() }),
+    ...(history && { previousInventoryDigest, extendedIntents, growth: expansion, ...history.report() }),
     sqlActualMicroUsd: total.toString(),
     auxiliary: { ...costBindings.counts(), intentsWithPendingComponents,
       settledActualMicroUsd: auxiliaryActual.toString(), pendingReservedMicroUsd: pendingReserved.toString() },
     completeWorkflowCost: false, issuerAuthenticated: false, archiveCompletenessVerified: false
   };
   return { scope: "listed-settlements-only", verified: entries.length, outcomes, totalMicroUsd: total.toString(),
-    inventoryDigest, batches, earlierBatches, continuity: added && { previousInventoryDigest, retained: entries.length - added.count,
-      added: { count: added.count, outcomes: added.outcomes, totalMicroUsd: added.total.toString() } },
+    inventoryDigest, batches, earlierBatches, continuity: expansion && { previousInventoryDigest, ...expansion },
     issuerAuthenticated: false, archiveCompletenessVerified: false };
 }

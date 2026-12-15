@@ -347,7 +347,7 @@ without leading zeros or a reset between lists, supply:
 | --- | --- |
 | `N.sql.json` | Current SQL export in all modes |
 | `N.aux.json` | Current auxiliary export in paired modes |
-| `N.previous.json` | Earlier auxiliary export for the same intent in paired history only |
+| `N.previous.json` | Earlier auxiliary export for retained intents in either paired history mode |
 
 For example, after a 100-row list the next file is `101.sql.json`.
 Number earlier auxiliary files by **current** position even when the
@@ -455,8 +455,9 @@ node dist/evidence/scripts/check-settled-snapshot.js --sql-history end.db end.sh
 Use either batch option independently. A side without its batch option
 still takes an ordinary inventory and pin. Supply current files first,
 then earlier files (history only), then any coverage or budget policy.
-All snapshot modes accept current batches. SQL history may grow; paired
-history requires the same intents. Batch boundaries and order may change
+All snapshot modes accept current batches. SQL history and
+[`--paired-growth`](#check-a-growing-paired-inventory) allow additions;
+`--paired-history` requires the same intents. Batch boundaries and order may change
 between copies. A duplicate intent across lists, an omitted file or a
 digest mismatch in the index or its lists exits 2 without a partial report.
 
@@ -518,7 +519,9 @@ node dist/evidence/scripts/check-settled-snapshot.js --paired-history current.db
 The first command reproduces **both** exports in one read-only transaction.
 The second checks two distinct copies from one tenant ledger, newest first,
 with an active owner in each. List the same intents with unchanged SQL
-digests and audiences, in either order. Neither command needs bundle files.
+digests and audiences, in either order. To allow more settled intents in
+the current copy, substitute `--paired-growth` for `--paired-history`.
+Neither command needs bundle files.
 
 On exit 0, `auxiliary` counts recorded, settled and pending components.
 Pending is not a zero bill. History mode also returns `earlier` and
@@ -624,8 +627,8 @@ Supply one triple per **current** line: the shared SQL file, the current
 auxiliary file, then the earlier auxiliary file for that intent. The older
 inventory may list the intents in a different order. Each intent must have
 the same SQL digest and audience in both inventories. A missing, additional,
-duplicate or substituted intent fails the comparison. Use separate checks
-for different sets. To check two physical copies of the SQL archive, run
+duplicate or substituted intent fails the comparison. To check two
+physical copies of the SQL archive, run
 `--paired-inventory` separately on each copy.
 
 The [single-intent history rules](AUXILIARY_COST_EVIDENCE.md#compare-retained-snapshots)
@@ -644,6 +647,40 @@ unchanged. This does not establish completeness, simultaneous capture,
 issuer identity or total workflow cost. A conflict exits 1 without partial
 totals. Incomplete triples or combining this mode with
 `--diagnose-transfers` exits 2.
+
+### Check a growing paired inventory
+
+Use `--paired-growth` when additional SQL receipts can appear alongside
+late model or tool bills. Keep both independently pinned four-field
+manifests. Supply triples in **current** order. Use a literal `-` as the
+third argument only for a newly listed intent, never for a missing file
+on a retained intent. For example, if only the second row was present
+in the earlier manifest:
+
+```sh
+npm run --silent evidence:verify -- --paired-growth current.sha256 current.jsonl earlier.sha256 earlier.jsonl TENANT \
+  sql2.json current-aux2.json - \
+  sql1.json current-aux1.json earlier-aux1.json
+```
+
+For indexed batches omit `N.previous.json` for new rows. Each earlier
+intent must still match by ID, SQL digest and audience. All auxiliary
+events on newly listed intents must pass the same ledger-wide sequence
+and time cutoffs as additions on retained intents. A previously unlisted
+hold can therefore prevent a continuity claim even if SQL settled later.
+
+`growth.retained` counts earlier rows. `growth.added` gives the new SQL
+count, outcomes and exact `totalMicroUsd` already included in SQL totals.
+A new receipt alone makes history `extended`. Only changed retained pairs
+increment `extendedIntents`. New auxiliary components on either group
+count toward `addedComponents`, not `lateSettlements`.
+
+The snapshot command returns just the counts in `continuity.growth`.
+On review it omits continuity and splits current mismatches into
+`retainedMismatchLines` and `addedMismatchLines`. Use `--coverage` to
+check settlement counts or `--budget ID` to compare each recorded budget.
+New here means newly listed, not proof of when a job ran or that all
+receipts were captured.
 
 ### Locate incomplete transfers
 

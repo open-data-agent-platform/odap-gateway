@@ -113,6 +113,40 @@ async function review(command: ReturnType<typeof check>) {
   return report;
 }
 
+const growth = (current: string, earlier: string, ...args: string[]) =>
+  check("--paired-growth", current, "pin", "inventory", earlier, "old-pin", "old-inventory", "t", "owner", ...args);
+
+it("checks paired growth against separate snapshot cohorts and keeps opening holds visible", async () => {
+  await inventory([empty[0]], "old-");
+  await inventory([final[1], final[0]]);
+  await expect(history("final.db", "before.db")).rejects.toMatchObject(invalid);
+  const result = await growth("final.db", "before.db", "--coverage", "--require-attribution");
+  expect(JSON.parse(result.stdout)).toMatchObject({ requiresReview: false, matched: 2,
+    earlier: { matched: 1, coverage: { settlementDelta: 0, counts: { pendingBilling: 1 } } },
+    continuity: { history: "extended", extendedIntents: 1, addedComponents: 2, addedSettled: 2,
+      growth: { retained: 1, added: { count: 1 } } } });
+  expect(result.stdout).not.toMatch(/fixture|owner|tenantId|intentId|MicroUsd|\.db/);
+  const report = await review(growth("final.db", "before.db", "--budget", "b"));
+  expect(report.earlier.budget.differences).toContain("sql.pending");
+  expect(report).not.toHaveProperty("continuity");
+});
+
+it("withholds paired growth for a mismatched new auxiliary export across batches", async () => {
+  const old = await batches([[empty[0]]], "old-"), current = await batches([[final[0]], [final[1]]]);
+  const flags = ["--batches", ...current.files, "--earlier-batches", ...old.files];
+  const clean = await growth("final.db", "before.db", ...flags);
+  expect(JSON.parse(clean.stdout).continuity.growth).toEqual({ retained: 1, added: { count: 1 } });
+  const report = await review(growth("late.db", "before.db", ...flags));
+  expect(report).toMatchObject({ matched: 1, auxiliaryMismatchLines: [2], addedMismatchLines: [2], retainedMismatchLines: [] });
+  expect(report).not.toHaveProperty("continuity");
+});
+
+it("checks new snapshot components against the entire retained audit history", async () => {
+  await inventory([late[1]], "old-");
+  await inventory(final);
+  await expect(growth("final.db", "late.db")).rejects.toMatchObject(invalid);
+});
+
 it("compares the full budget in the same read-only copy without printing amounts or identifiers", async () => {
   await inventory(final);
   const before = await readFile(file("final.db"));
