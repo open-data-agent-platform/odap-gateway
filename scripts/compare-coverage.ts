@@ -128,17 +128,38 @@ async function compareTraffic(path: string, rest: Inventory, mcp: Inventory, mod
 }
 
 async function compareSettlements([pin, list, ...inputs]: string[], files: InventorySources, rest: Inventory, mcp: Inventory,
-  traffic?: Awaited<ReturnType<typeof compareTraffic>>, opening?: Opening) {
-  const earlier = opening && { pin: inputs[0], list: inputs[1] };
+  { paired, growth }: { paired: boolean; growth: boolean }, traffic?: Awaited<ReturnType<typeof compareTraffic>>, opening?: Opening) {
+  const earlier = opening && { pin: inputs[0], list: inputs[1], growth };
   const tenant = opening ? inputs[2] : inputs[0];
-  const archive = await loadInventory(list, files, false, pin, earlier);
-  const { inventoryDigest, outcomes, verified, continuity, batches, earlierBatches } = await verifyInventory(archive, tenant);
-  const baseline = opening && continuity && {
-    previousInventoryDigest: continuity.previousInventoryDigest, retained: continuity.retained,
-    added: { count: continuity.added.count, outcomes: continuity.added.outcomes },
+  const archive = await loadInventory(list, files, paired, pin, earlier);
+  const prior = { recordedComponents: 0, settledComponents: 0, pendingComponents: 0, intentsWithPendingComponents: 0 };
+  const report = await verifyInventory(archive, tenant, undefined, ({ components }) => {
+    const pending = components.filter(c => !c.settlement).length;
+    prior.recordedComponents += components.length;
+    prior.settledComponents += components.length - pending;
+    prior.pendingComponents += pending;
+    if (pending) prior.intentsWithPendingComponents++;
+  });
+  const { inventoryDigest, outcomes, verified, batches, earlierBatches } = report;
+  const changes = "auxiliary" in report ? report : undefined;
+  const auxiliary = changes?.auxiliary;
+  const history = changes?.lateSettlements && changes.addedComponents && {
+    earlier: prior, history: changes.history, extendedIntents: changes.extendedIntents,
+    lateSettlements: changes.lateSettlements.components, addedComponents: changes.addedComponents.recorded,
+    addedSettled: changes.addedComponents.settled
+  };
+  if (opening && (paired ? !history : !report.continuity)) throw new Error("Missing inventory history");
+  const expansion = report.continuity ?? changes?.growth;
+  const retained = expansion?.retained ?? verified;
+  // Coverage reports disclose counts only, never the verifier's monetary totals.
+  const baseline = opening && {
+    previousInventoryDigest: report.continuity?.previousInventoryDigest ?? changes?.previousInventoryDigest, retained,
+    added: { count: expansion?.added.count ?? 0,
+      outcomes: expansion?.added.outcomes ?? { succeeded: 0, failed: 0, cancelled: 0 } },
+    auxiliary: history,
     opening: { restDigest: opening[0].inputDigest, mcpDigest: opening[1].inputDigest,
       attributedSettlements: opening[0].counts.attributedSettlements },
-    openingDelta: continuity.retained - opening[0].counts.attributedSettlements
+    openingDelta: retained - opening[0].counts.attributedSettlements
   };
   const restDelta = verified - rest.counts.attributedSettlements;
   const mcpDelta = verified - mcp.counts.attributedSettlements;
@@ -154,6 +175,8 @@ async function compareSettlements([pin, list, ...inputs]: string[], files: Inven
     : null;
   return {
     scope: "closing-attributed-settlements", inventoryDigest, verified, outcomes, restDelta, mcpDelta,
+    auxiliary: auxiliary && { recordedComponents: auxiliary.recordedComponents, settledComponents: auxiliary.settledComponents,
+      pendingComponents: auxiliary.pendingComponents, intentsWithPendingComponents: auxiliary.intentsWithPendingComponents },
     continuity: baseline, timedOutcomeDifferences, batches, earlierBatches,
     requiresReview: Boolean(restDelta || mcpDelta || baseline?.openingDelta || timedOutcomeDifferences?.length),
     archiveCompletenessVerified: false, issuerAuthenticated: false
@@ -167,12 +190,17 @@ async function main(args: string[]) {
     "   or: compare-coverage <rest> <mcp> --baseline <start-rest> <start-mcp> " +
     "[(--traffic|--client-traffic|--timed-traffic) <observations.jsonl>] " +
     "--sql-history <current.sha256> <current.jsonl> <previous.sha256> <previous.jsonl> <tenant> <bundle.json> ... [--require-attribution]\n" +
-    batchUsage;
+    "For paired exports, replace --pinned-inventory with --paired-inventory (SQL AUX per row) or --sql-history with " +
+    "--paired-history or --paired-growth (SQL AUX OLD_AUX per row).\n" + batchUsage;
   if (args.length === 1 && args[0] === "--help") { console.log(usage); return; }
   const strict = args.at(-1) === "--require-attribution";
   if (strict) args = args.slice(0, -1);
-  const index = args.findIndex((v, i) => i >= 2 && (v === "--pinned-inventory" || v === "--sql-history"));
-  const history = args[index] === "--sql-history";
+  const histories = ["--sql-history", "--paired-history", "--paired-growth"];
+  const modes = ["--pinned-inventory", "--paired-inventory", ...histories];
+  const index = args.findIndex((v, i) => i >= 2 && modes.includes(v));
+  const archiveMode = args[index];
+  const history = histories.includes(archiveMode);
+  const format = { paired: archiveMode?.startsWith("--paired-") ?? false, growth: archiveMode === "--paired-growth" };
   const inputs = index < 0 ? undefined : args.slice(index + 1);
   if (inputs) args = args.slice(0, index);
   const windowed = args[2] === "--baseline";
@@ -181,7 +209,7 @@ async function main(args: string[]) {
   const validTraffic = (args.length === offset && (!windowed || history)) ||
     (args.length === offset + 2 && ["--traffic", "--client-traffic", "--timed-traffic"].includes(mode));
   const tenantIndex = history ? 4 : 2;
-  const files = inputs && parseInventoryFiles(inputs.slice(tenantIndex + 1), { paired: false, history });
+  const files = inputs && parseInventoryFiles(inputs.slice(tenantIndex + 1), { ...format, history });
   const validArchive = !inputs || (files && /^[A-Za-z0-9_-]{1,128}$/.test(inputs[tenantIndex]) &&
     inputs.slice(0, tenantIndex + 1).every(value => value.trim() && !value.startsWith("--")));
   if (!validTraffic || !validArchive || (history && !windowed)) {
@@ -190,7 +218,7 @@ async function main(args: string[]) {
   const rest = await inventory(args[0]), mcp = await inventory(args[1]);
   const opening = windowed ? await readOpening(args[3], args[4], rest, mcp) : undefined;
   const traffic = mode ? await compareTraffic(args[offset + 1], rest, mcp, mode, opening) : undefined;
-  const settlements = inputs && files && await compareSettlements(inputs, files, rest, mcp, traffic, history ? opening : undefined);
+  const settlements = inputs && files && await compareSettlements(inputs, files, rest, mcp, format, traffic, history ? opening : undefined);
   const differences = keys.filter(key => rest.counts[key] !== mcp.counts[key]);
   const gaps = strict ? { rest: attributionGaps(rest.counts), mcp: attributionGaps(mcp.counts) } : undefined;
   const requiresReview = Boolean(differences.length || traffic?.requiresReview || settlements?.requiresReview ||

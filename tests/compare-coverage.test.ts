@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildDetachedVerifier } from "./fixtures/detached-verifier";
+import { historyRow, writePairedArchive } from "./fixtures/settled-history";
 import { canonicalControlJson } from "../lib/control-objects";
 import bundle from "./fixtures/settled-job.json";
 
@@ -85,6 +86,105 @@ describe("detached REST and MCP coverage counts", () => {
     return compare(end, end, "--baseline", "initial", "initial", ...(traffic ? ["--traffic", "observed"] : []),
       "--sql-history", pin, manifest, "prior-pin", "prior", tenant, file, "--require-attribution");
   }
+  async function pairs(start = one) {
+    await writeFile(join(directory, "opening"), start);
+    const earlier = await writePairedArchive(directory, "private-earlier", await historyRow("retained", 1, null));
+    const retained = await historyRow("retained", 1, 0, 4);
+    const same = await writePairedArchive(directory, "private-same", retained);
+    const current = await writePairedArchive(directory, "private-current", await historyRow("added", 2, null), retained);
+    const baseline = ["--baseline", "opening", "opening"];
+    const single = ["--paired-inventory", current.pin, current.list, "t", ...current.paths.flatMap(p => [p.sql, p.aux])];
+    const strict = ["--paired-history", same.pin, same.list, earlier.pin, earlier.list, "t",
+      same.paths[0].sql, same.paths[0].aux, earlier.paths[0].aux];
+    const growth = ["--paired-growth", current.pin, current.list, earlier.pin, earlier.list, "t",
+      current.paths[0].sql, current.paths[0].aux, "-", current.paths[1].sql, current.paths[1].aux, earlier.paths[0].aux];
+    return { earlier, current, baseline, single, strict, growth };
+  }
+
+  it("compares paired coverage without treating a pending component as missing SQL attribution", async () => {
+    const { single, current } = await pairs();
+    const result = await compare(two, two, ...single, "--require-attribution");
+    expect(JSON.parse(result.stdout)).toMatchObject({ requiresReview: false, inventory: {
+      verified: 2, inventoryDigest: current.digest, restDelta: 0, mcpDelta: 0,
+      auxiliary: { recordedComponents: 2, settledComponents: 1, pendingComponents: 1, intentsWithPendingComponents: 1 } } });
+    expect(result.stdout).not.toMatch(/private-|MicroUsd|tenantId|intentId|billingRef|operationRef|budgetId|model-/);
+    const mismatch = await timed(two, [["admitted", "failed", 1, 2, 1], ["admitted", "cancelled", 1, 2, 1]],
+      false, ...single).catch(e => e);
+    expect(mismatch.code).toBe(1);
+    expect(JSON.parse(mismatch.stdout).inventory.timedOutcomeDifferences).toEqual(["failed", "cancelled"]);
+  });
+
+  it("shows paired history changes as counts and retains the strict intent set", async () => {
+    const { baseline, strict, growth } = await pairs();
+    const result = await compare(one, one, ...baseline, ...strict);
+    expect(JSON.parse(result.stdout).inventory.continuity).toMatchObject({ retained: 1, added: { count: 0 },
+      openingDelta: 0, auxiliary: { history: "extended", extendedIntents: 1, lateSettlements: 1,
+        addedComponents: 0, addedSettled: 0, earlier: { recordedComponents: 1, pendingComponents: 1 } } });
+    expect(result.stdout).not.toMatch(/MicroUsd|model-|operationRef|billingRef/);
+    await expect(compare(two, two, ...baseline, "--paired-history", ...growth.slice(1))).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
+
+  it("checks paired growth with a late zero charge without confusing admissions and settlements", async () => {
+    const start = body({ recordedAttempts: 2, admitted: 2, attributedSettlements: 1, pendingBilling: 1 });
+    const { baseline, growth, earlier } = await pairs(start);
+    const end = body({ recordedAttempts: 3, admitted: 2, missingReleaseRefusals: 1, attributedSettlements: 2 });
+    const lines = [JSON.stringify([start, start, end, end].map(digest)), row("missingReleaseRefusals")];
+    const check = async () => {
+      await writeFile(join(directory, "recent"), lines.join("\n"));
+      return compare(end, end, ...baseline, "--traffic", "recent", ...growth, "--require-attribution");
+    };
+    const result = await check();
+    expect(result.stdout).not.toMatch(/MicroUsd|private-|tenantId|principalId|budgetId|intentId|billingRef/);
+    expect(JSON.parse(result.stdout)).toMatchObject({ requiresReview: false, traffic: { counts: { admitted: 0 } },
+      inventory: { verified: 2, continuity: { previousInventoryDigest: earlier.digest, retained: 1,
+        added: { count: 1, outcomes: { cancelled: 1 } }, openingDelta: 0,
+        auxiliary: { lateSettlements: 1, addedComponents: 1, addedSettled: 0 } } } });
+    lines.push(row("unclassified", "b"));
+    const review = await check().catch(e => e);
+    expect(review.code).toBe(1);
+    expect(JSON.parse(review.stdout)).toMatchObject({ requiresReview: true, traffic: { requiresReview: true },
+      inventory: { requiresReview: false } });
+  });
+
+  it("reconciles paired indexes with a new first row and only one earlier file", async () => {
+    const { earlier, current, baseline } = await pairs();
+    const writeIndex = async (name: string, hash: string) => {
+      await writeFile(join(directory, name), hash + "\n");
+      await writeFile(join(directory, name + ".pin"), digest(hash + "\n"));
+      return [name + ".pin", name];
+    };
+    for (const [i, pair] of current.paths.entries()) {
+      await copyFile(pair.sql, join(directory, i + 1 + ".sql.json"));
+      await copyFile(pair.aux, join(directory, i + 1 + ".aux.json"));
+    }
+    await copyFile(earlier.paths[0].aux, join(directory, "2.previous.json"));
+    const result = await compare(two, two, ...baseline, "--paired-growth",
+      ...await writeIndex("end-set", current.digest), ...await writeIndex("prior-set", earlier.digest), "t",
+      "--batches", current.list, "--earlier-batches", earlier.list, "--bundles", ".");
+    expect(JSON.parse(result.stdout)).toMatchObject({ requiresReview: false, inventory: { verified: 2,
+      batches: [{ listed: 2 }], earlierBatches: [{ listed: 1 }], continuity: { retained: 1, added: { count: 1 } } } });
+  });
+
+  it("reports both paired coverage deltas even when transport counts match", async () => {
+    for (const [start, end, openingDelta, delta] of [[two, two, -1, 0], [one, one, 0, 1]] as const) {
+      const { baseline, growth } = await pairs(start);
+      const result = await compare(end, end, ...baseline, ...growth).catch(e => e);
+      expect(result.code).toBe(1);
+      expect(JSON.parse(result.stdout)).toMatchObject({ countsMatch: true, requiresReview: true, inventory: {
+        requiresReview: true, restDelta: delta, mcpDelta: delta, continuity: { openingDelta } } });
+    }
+  });
+
+  it.each(["opening", "closing", "placeholder", "baseline"])("rejects invalid paired coverage %s without partial counts", async field => {
+    const { baseline, growth, earlier, current } = await pairs();
+    if (field === "opening") await writeFile(earlier.paths[0].aux, "invalid");
+    if (field === "closing") await writeFile(current.paths[0].aux, "invalid");
+    if (field === "placeholder") growth[growth.indexOf("-")] = earlier.paths[0].aux;
+    await expect(compare(two, two, ...(field === "baseline" ? [] : baseline), ...growth))
+      .rejects.toMatchObject({ code: 2, stdout: "", stderr: field === "baseline" ? expect.stringContaining("Usage:")
+        : "Unreadable or invalid coverage input\n" });
+  });
+
   it("reconciles indexed SQL captures and preserves opening and closing review decisions", async () => {
     const [, , list] = await archive();
     const index = digest(line + "\r\n") + "\n";

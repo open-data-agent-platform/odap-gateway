@@ -91,7 +91,7 @@ node dist/evidence/scripts/compare-coverage.js rest.json mcp.json --pinned-inven
   --batches a.jsonl b.jsonl --bundles exports --require-attribution
 ~~~
 
-With `--sql-history`, put any `--earlier-batches` after the current lists
+With any history mode, put `--earlier-batches` after the current lists
 and before `--bundles`. Compare both captures once against the combined
 inventory, not separately against each part.
 
@@ -146,6 +146,41 @@ or insert a windowed traffic option and its file before `--sql-history`.
 Window observations are checked separately, never compared with the
 settlement outcome mix. The optional final `--require-attribution`
 applies to the closing reports only.
+
+### Reuse paired SQL and cost inventories
+
+To check coverage with the **same pins** used for budget reconciliation,
+use a [paired inventory](SETTLED_EVIDENCE.md#check-paired-cost-exports).
+Coverage is tenant-wide. A single budget's inventory may be a valid subset
+but still fall short of a tenant's attributed count.
+
+~~~sh
+node dist/evidence/scripts/compare-coverage.js rest.json mcp.json \
+  --paired-inventory end.sha256 end.jsonl TENANT first.sql.json first.aux.json
+
+node dist/evidence/scripts/compare-coverage.js end-rest.json end-mcp.json \
+  --baseline start-rest.json start-mcp.json --client-traffic window.jsonl \
+  --paired-growth end.sha256 end.jsonl start.sha256 start.jsonl TENANT \
+  first.sql.json first.aux.json first.previous.json second.sql.json second.aux.json - \
+  --require-attribution
+~~~
+
+Use `--paired-history` when the two lists must contain exactly the same
+intents. Use [`--paired-growth`](SETTLED_EVIDENCE.md#check-a-growing-paired-inventory)
+to allow additions. Both require a baseline; traffic is optional.
+The example adds the second receipt. With indexed inputs, use the same
+numbered files and batch options as the paired verifier. Any invalid
+auxiliary file or history conflict exits 2 without partial counts.
+
+`inventory.auxiliary` shows closing component counts and how many listed
+intents have pending charges. In history modes, `inventory.continuity.auxiliary`
+includes the earlier counts, changed retained intent count, late bills and
+new component counts. No charge amounts are printed. These counts come
+from the verified exports, not from the coverage endpoints. SQL attribution
+does not imply final model or tool bills: use the [budget check](BUDGET_RECONCILIATION.md#reconcile-a-budget-at-two-boundaries)
+with `--require-settled` for that decision. Always check the top-level
+`requiresReview`: a valid archive cannot resolve a discrepancy in traffic
+or captured counts.
 
 ### Reconcile independent observations
 
