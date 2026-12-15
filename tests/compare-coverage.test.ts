@@ -334,6 +334,90 @@ describe("detached REST and MCP coverage counts", () => {
     }
   });
 
+  function measured(id: string, client: string, ...fields: unknown[]) {
+    const [kind, ...timings] = fields;
+    return JSON.stringify([id.padStart(64, "0"), kind, client, ...timings]);
+  }
+  async function byClient(capture: string, observations: string[], start?: string, ...options: string[]) {
+    const pins = start ? [start, start, capture, capture] : [capture, capture];
+    if (start) await writeFile(join(directory, "begin"), start);
+    await writeFile(join(directory, "private-times"), [JSON.stringify(pins.map(digest)), ...observations].join("\r\n"));
+    return compare(capture, capture, ...(start ? ["--baseline", "begin", "begin"] : []),
+      "--timed-client-traffic", "private-times", ...options);
+  }
+  it("computes client percentiles independently when the aggregate hides a slow cohort", async () => {
+    const capture = body({ recordedAttempts: 20, admitted: 20, attributedSettlements: 20 });
+    const samples = Array.from({ length: 19 }, (_, i) => measured(i.toString(16), "clientA", "admitted", "succeeded", 299, 5000, 2));
+    samples.unshift(measured("ab", "clientB", "admitted", "failed", 300, 5001, 8));
+    const result = await byClient(capture, samples, undefined, "--require-attribution");
+    expect(result.stdout).not.toMatch(/private-times|0{62}ab/);
+    expect(JSON.parse(result.stdout)).toMatchObject({ pilotAcceptance: false, policyParityVerified: false, traffic: {
+      observed: 20, requiresReview: false,
+      timings: { controlMs: { samples: 20, p95: 299, atLeast300: 1 }, receiptMs: { p95: 5000, over5000: 1 } },
+      clients: { independenceVerified: false, withoutAdmissions: [], clientA: { admitted: 19 }, clientB: { admitted: 1 },
+        timings: {
+          clientA: { controlMs: { samples: 19, p95: 299, atLeast300: 0 }, receiptMs: { p95: 5000, over5000: 0 },
+            outcomes: { succeeded: 19 }, maxObservedConcurrency: 2 },
+          clientB: { controlMs: { samples: 1, p95: 300, atLeast300: 1 }, receiptMs: { p95: 5001, over5000: 1 },
+            outcomes: { failed: 1 }, maxObservedConcurrency: 8, measurementsVerified: false },
+          unknown: { controlMs: { samples: 0, missing: 0, p95: null }, maxObservedConcurrency: null }
+        } } } });
+  });
+  it("isolates missing client samples from ineligible receipts and measured zeros", async () => {
+    const capture = body({ recordedAttempts: 3, admitted: 3, attributedSettlements: 2, pendingOutcome: 1 });
+    const result = await byClient(capture, [
+      measured("a", "clientA", "admitted", "cancelled", null, 0, 1),
+      measured("b", "clientB", "admitted", "failed", 0, null, 1),
+      measured("c", "clientA", "admitted", "pending", 7, null, 2),
+      measured("d", "clientB", "otherRefusals", "notAdmitted", 11, null, 3)
+    ]).catch(e => e);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout).traffic).toMatchObject({ requiresReview: true,
+      timings: { controlMs: { samples: 3, missing: 1 }, receiptMs: { samples: 1, missing: 1 } },
+      clients: { timings: {
+        clientA: { controlMs: { samples: 1, missing: 1, p95: 7 }, receiptMs: { samples: 1, missing: 0, p95: 0 },
+          outcomes: { pending: 1, cancelled: 1 } },
+        clientB: { controlMs: { samples: 2, missing: 0, p95: 11 }, receiptMs: { samples: 0, missing: 1, p95: null },
+          outcomes: { notAdmitted: 1, failed: 1 } }
+      } } });
+  });
+  it("keeps unassigned timed observations in aggregate and flags clients with no new admissions", async () => {
+    const result = await byClient(two, [
+      measured("a", "clientA", "admitted", "succeeded", 1, 2, 3),
+      measured("b", "clientB", "otherRefusals", "notAdmitted", 0, null, 1),
+      measured("c", "unknown", "unclassified", "notAdmitted", 900, null, 5)
+    ], one).catch(e => e);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout).traffic).toMatchObject({ requiresReview: true, restDelta: { admitted: 0 },
+      timings: { controlMs: { samples: 3, p95: 900 } }, clients: { withoutAdmissions: ["clientB"],
+        unknown: { unclassified: 1 }, timings: { unknown: { controlMs: { p95: 900 }, maxObservedConcurrency: 5 },
+          clientB: { receiptMs: { samples: 0, missing: 0 } } } } });
+  });
+  it("compares timed client outcomes to paired receipts only for a cumulative closed cohort", async () => {
+    const { single } = await pairs();
+    const rows = [measured("a", "clientA", "admitted", "cancelled", 1, 1, 2),
+      measured("b", "clientB", "admitted", "failed", 1, 1, 2)];
+    const mismatch = await byClient(two, rows, undefined, ...single).catch(e => e);
+    expect(mismatch.code).toBe(1);
+    expect(JSON.parse(mismatch.stdout)).toMatchObject({ requiresReview: true, traffic: { requiresReview: false },
+      inventory: { timedOutcomeDifferences: ["failed", "cancelled"] } });
+    const interval = JSON.parse((await byClient(two, rows, body(), ...single)).stdout);
+    expect(interval).toMatchObject({ requiresReview: false, inventory: { timedOutcomeDifferences: null } });
+    expect(interval.traffic.clients.timings.clientB.outcomes.failed).toBe(1);
+  });
+  it.each([
+    ["duplicate", measured("a", "clientB", "admitted", "succeeded", 2, 3, 1)],
+    ["label", measured("b", "private", "admitted", "succeeded", 2, 3, 1)],
+    ["mixed", clientRow("b", "admitted", "clientB")],
+    ["receipt", measured("b", "clientB", "admitted", "pending", 2, 3, 1)],
+    ["duration", measured("b", "clientB", "admitted", "failed", -1, 0, 1)],
+    ["canonical", measured("b", "clientB", "admitted", "failed", 2, 3, 1) + " "]
+  ])("rejects invalid combined timing rows without partial data: %s", async (_, bad) => {
+    const first = measured("a", "clientA", "admitted", "succeeded", 1, 1, 1);
+    await expect(byClient(two, [first, bad])).rejects.toMatchObject({
+      code: 2, stdout: "", stderr: "Unreadable or invalid coverage input\n" });
+  });
+
   it("reports timed traffic with inclusive receipt and exclusive control thresholds", async () => {
     const capture = body({ recordedAttempts: 20, admitted: 20, attributedSettlements: 20 });
     const rows = Array.from({ length: 19 }, () => ["admitted", "succeeded", 299, 5000, 2]);

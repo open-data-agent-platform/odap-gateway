@@ -103,7 +103,7 @@ but outside this comparison. Even with `--baseline`, use the **entire closing
 inventory**: older admissions can settle inside the window.
 
 `inventory.outcomes` comes from the verified files, not the captures.
-With cumulative `--timed-traffic`, the tool also compares the outcome mix
+With cumulative `--timed-traffic` or `--timed-client-traffic`, the tool also compares the outcome mix
 when both captures are fully attributed and both admission counts, observed
 admissions and verified file count agree. An observed pending admission then
 conflicts with the closed set. `inventory.timedOutcomeDifferences` lists
@@ -354,6 +354,39 @@ Labels describe reported clients, not the REST and MCP capture channels.
 The tool cannot verify independence, assign ledger rows to clients, establish
 policy parity or certify pilot acceptance. Keep the client mapping and
 independent review evidence separately.
+
+### Compare timings by client
+
+Use `--timed-client-traffic` instead of two separate observation files.
+Keep the same two-digest header for cumulative measurements, or four
+digests with `--baseline`. Each following row is a compact JSON array:
+
+```text
+[observationHash,classification,client,outcome,controlMs,receiptMs,concurrent]
+```
+
+```sh
+node dist/evidence/scripts/compare-coverage.js end-rest.json end-mcp.json \
+  --baseline start-rest.json start-mcp.json --timed-client-traffic observations.jsonl
+```
+
+The [timing rules](#measure-observed-timings), unique hashes across all
+labels and both input limits (10,000 rows and 1 MiB) still apply.
+Do not mix row formats. `traffic.timings` includes every observation.
+`traffic.clients.timings` reports the same measures separately for
+`clientA`, `clientB` and `unknown`. Each P95 is calculated from that
+group's own samples. The overall P95 is not an average of client P95s.
+Concurrency is the maximum observed at entry for requests in the group,
+not a count of simultaneous requests from that client alone.
+
+For example, if 19 requests from A took 100 ms each and one from B took
+900 ms, the overall control P95 is 100 ms but B's is 900 ms. No samples
+means a null P95, not zero. An empty group also has null peak concurrency.
+Pending and refused requests count toward control observations but do not
+need a receipt measurement. Missing eligible timings, unknown labels or
+either named client without admissions set `traffic.requiresReview` and
+exit 1, even when both captures agree. The report does not verify clocks
+or prove which client produced a particular receipt.
 
 ### Local stdio transport
 

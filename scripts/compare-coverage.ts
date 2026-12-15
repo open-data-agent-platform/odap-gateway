@@ -29,7 +29,7 @@ const keys = ["recordedAttempts", "admitted", "missingReleaseRefusals", ...bucke
 function timingCollector() {
   const outcomes = { succeeded: 0, failed: 0, cancelled: 0, pending: 0, notAdmitted: 0 };
   const control: number[] = [], receipt: number[] = [];
-  let maxObservedConcurrency = 0;
+  let total = 0, maxObservedConcurrency = 0;
   function record(values: number[], value: unknown) {
     if (value === null) return;
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new Error("Invalid duration");
@@ -41,11 +41,12 @@ function timingCollector() {
       p95: values.length ? values[Math.ceil(values.length * 0.95) - 1] : null };
   }
   return {
-    add([, kind, outcome, controlMs, receiptMs, concurrent]: unknown[]) {
+    add(kind: string, [outcome, controlMs, receiptMs, concurrent]: unknown[]) {
       if (typeof outcome !== "string" || !Object.hasOwn(outcomes, outcome) ||
           (kind !== "admitted") !== (outcome === "notAdmitted") ||
           typeof concurrent !== "number" || !Number.isSafeInteger(concurrent) || concurrent < 1)
         throw new Error("Invalid observation");
+      total++;
       outcomes[outcome as keyof typeof outcomes]++;
       maxObservedConcurrency = Math.max(maxObservedConcurrency, concurrent);
       record(control, controlMs);
@@ -53,12 +54,12 @@ function timingCollector() {
         if (receiptMs !== null) throw new Error("Unexpected receipt");
       } else record(receipt, receiptMs);
     },
-    report(total: number) {
+    report() {
       return {
         controlMs: { ...summary(control, total), atLeast300: control.filter(ms => ms >= 300).length },
         receiptMs: { ...summary(receipt, total - outcomes.pending - outcomes.notAdmitted),
           over5000: receipt.filter(ms => ms > 5000).length },
-        outcomes, maxObservedConcurrency, measurementsVerified: false
+        outcomes, maxObservedConcurrency: total ? maxObservedConcurrency : null, measurementsVerified: false
       };
     }
   };
@@ -75,9 +76,15 @@ async function readOpening(left: string, right: string, rest: Inventory, mcp: In
   return [a, b];
 }
 
+const trafficModes = ["--traffic", "--client-traffic", "--timed-traffic", "--timed-client-traffic"];
+
 async function compareTraffic(path: string, rest: Inventory, mcp: Inventory, mode: string, opening?: Opening) {
-  const byClient = mode === "--client-traffic";
-  const collector = mode === "--timed-traffic" ? timingCollector() : undefined;
+  const combined = mode === "--timed-client-traffic";
+  const byClient = combined || mode === "--client-traffic";
+  const collector = combined || mode === "--timed-traffic" ? timingCollector() : undefined;
+  const perClient = combined ? { clientA: timingCollector(), clientB: timingCollector(), unknown: timingCollector() } : undefined;
+  const timingOffset = byClient ? 3 : 2;
+  const fields = timingOffset + (collector ? 4 : 0);
   const text = await readEvidenceText(path, 1024 * 1024);
   const lines = text.replace(/\r?\n$/, "").split(/\r?\n/);
   if (lines.length < 2 || lines.length > 10001) throw new Error("Invalid traffic size");
@@ -90,7 +97,7 @@ async function compareTraffic(path: string, rest: Inventory, mcp: Inventory, mod
   const cohorts = { clientA: { ...counts }, clientB: { ...counts }, unknown: { ...counts } };
   for (const line of lines.slice(1)) {
     const entry: unknown = JSON.parse(line);
-    if (!Array.isArray(entry) || entry.length !== (collector ? 6 : byClient ? 3 : 2)) throw new Error("Invalid traffic entry");
+    if (!Array.isArray(entry) || entry.length !== fields) throw new Error("Invalid traffic entry");
     if (collector && JSON.stringify(entry) !== line) throw new Error("Ambiguous timing");
     const [id, kind, client]: unknown[] = entry;
     if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id) || seen.has(id) ||
@@ -98,13 +105,16 @@ async function compareTraffic(path: string, rest: Inventory, mcp: Inventory, mod
     seen.add(id);
     const category = kind as keyof typeof counts;
     counts[category]++;
-    collector?.add(entry);
+    const measurements = collector && entry.slice(timingOffset);
+    if (measurements) collector.add(kind, measurements);
     if (byClient) {
       if (client !== "clientA" && client !== "clientB" && client !== "unknown") throw new Error("Invalid client");
       cohorts[client][category]++;
+      if (measurements && perClient) perClient[client].add(kind, measurements);
     }
   }
   const clients = byClient ? { ...cohorts, independenceVerified: false,
+    timings: perClient && { clientA: perClient.clientA.report(), clientB: perClient.clientB.report(), unknown: perClient.unknown.report() },
     withoutAdmissions: (["clientA", "clientB"] as const).filter(key => cohorts[key].admitted === 0) } : undefined;
   const start = opening?.[0].counts;
   const delta = ({ counts: recorded }: Inventory) => {
@@ -113,7 +123,7 @@ async function compareTraffic(path: string, rest: Inventory, mcp: Inventory, mod
     return { admitted: counts.admitted - admitted, missingReleaseRefusals: counts.missingReleaseRefusals - refusals };
   };
   const restDelta = delta(rest), mcpDelta = delta(mcp);
-  const timings = collector?.report(seen.size);
+  const timings = collector?.report();
   return {
     inputDigest: "sha256:" + createHash("sha256").update(text).digest("hex"),
     baseline: opening && { restDigest: opening[0].inputDigest, mcpDigest: opening[1].inputDigest,
@@ -184,11 +194,12 @@ async function compareSettlements([pin, list, ...inputs]: string[], files: Inven
 }
 
 async function main(args: string[]) {
+  const trafficInput = "(" + trafficModes.join("|") + ") <observations.jsonl>";
   const usage = "Usage: compare-coverage <rest-body.json> <mcp-text.json> " +
-    "[[--baseline <start-rest> <start-mcp>] (--traffic|--client-traffic|--timed-traffic) <observations.jsonl>] " +
+    "[[--baseline <start-rest> <start-mcp>] " + trafficInput + "] " +
     "[--pinned-inventory <expected.sha256> <pins.jsonl> <tenant> <bundle.json> ...] [--require-attribution]\n" +
     "   or: compare-coverage <rest> <mcp> --baseline <start-rest> <start-mcp> " +
-    "[(--traffic|--client-traffic|--timed-traffic) <observations.jsonl>] " +
+    "[" + trafficInput + "] " +
     "--sql-history <current.sha256> <current.jsonl> <previous.sha256> <previous.jsonl> <tenant> <bundle.json> ... [--require-attribution]\n" +
     "For paired exports, replace --pinned-inventory with --paired-inventory (SQL AUX per row) or --sql-history with " +
     "--paired-history or --paired-growth (SQL AUX OLD_AUX per row).\n" + batchUsage;
@@ -207,7 +218,7 @@ async function main(args: string[]) {
   const offset = windowed ? 5 : 2;
   const mode = args[offset];
   const validTraffic = (args.length === offset && (!windowed || history)) ||
-    (args.length === offset + 2 && ["--traffic", "--client-traffic", "--timed-traffic"].includes(mode));
+    (args.length === offset + 2 && trafficModes.includes(mode));
   const tenantIndex = history ? 4 : 2;
   const files = inputs && parseInventoryFiles(inputs.slice(tenantIndex + 1), { ...format, history });
   const validArchive = !inputs || (files && /^[A-Za-z0-9_-]{1,128}$/.test(inputs[tenantIndex]) &&
