@@ -24,9 +24,9 @@ const file = (name: string) => join(dir,name + ".sqlite");
 const access = (name: string, readonly = false) => ({db:jobDatabase(() => file(name),readonly ? "readonly" : "readwrite"),
   tenantId:"t",principalId:"google:operator"});
 const sql = (name: string, query: string, params: string[] = []) => jobSqlite(file(name),"run",query,params);
-async function compare(restored: string, reference: string, code = 0, tenant = "t") {
+async function compare(restored: string, reference: string, code = 0, tenant = "t", ...pins: string[]) {
   const result = await exec(python,["-B","scripts/check-restore-cancellations.py","--restored",file(restored),
-    "--reference",file(reference),"--tenant",tenant]).then(r => ({...r,code:0}),
+    "--reference",file(reference),"--tenant",tenant,...pins.flatMap(path=>["--request-pins",path])]).then(r => ({...r,code:0}),
     (e: {code:number;stdout:string;stderr:string}) => e);
   expect(result.code).toBe(code);
   if (code === 2) {
@@ -37,6 +37,7 @@ async function compare(restored: string, reference: string, code = 0, tenant = "
   expect(result.stderr).toBe("");
   expect(result.stdout).not.toContain(intentId);
   expect(result.stdout).not.toMatch(/google:|SELECT |net_amount|sha256:|odap_/);
+  expect(result.stdout).not.toContain(dir);
   return JSON.parse(result.stdout);
 }
 async function corrupted(name: string, queries: string[], source = "requested") {
@@ -114,6 +115,76 @@ describe("offline cancellation request restore comparison", {timeout:25000}, () 
     expect(await compare("unrequested","parked")).toMatchObject({requestComparison:"equal",restored:{requests:0},retryAuthorized:false});
     expect(await compare("unrequested","requested",1)).toMatchObject({referenceOnly:1,restoredOnly:0,changed:0,cancellationConfirmed:false});
     expect(await compare("requested","unrequested",1)).toMatchObject({referenceOnly:0,restoredOnly:1,changed:0,retryAuthorized:false});
+  });
+  async function requestPins(name: string, contents = exported!.digest + "\r\n") {
+    const path = join(dir,name+".sha256");
+    await writeFile(path,contents);
+    return path;
+  }
+  it("reproduces retained export pins after owner withdrawal and final billing without writes",async () => {
+    const pins=await requestPins("original");
+    const paths=[file("revoked"),file("billed"),pins];
+    const before=await Promise.all(paths.map(path=>readFile(path))), names=await readdir(dir);
+    expect(await compare("revoked","billed",0,"t",pins)).toMatchObject({
+      requestComparison:"equal",issuerAuthenticated:false,cancellationConfirmed:false,retryAuthorized:false,servingAuthorized:false,
+      retainedPins:{expected:1,missingFromRestored:0,missingFromReference:0,missingFromBoth:0,allPresent:true}});
+    for(let i=0;i<paths.length;i++) expect((await readFile(paths[i])).equals(before[i])).toBe(true);
+    expect(await readdir(dir)).toEqual(names);
+    expect(await compare("requested","billed")).not.toHaveProperty("retainedPins");
+  });
+  it("detects shared cancellation omissions in equal backups and distinguishes one-sided loss",async () => {
+    const pins=await requestPins("omitted",exported!.digest);
+    await copyFile(file("unrequested"),file("also-empty"));
+    expect(await compare("unrequested","also-empty",1,"t",pins)).toMatchObject({requestComparison:"equal",
+      retainedPins:{expected:1,missingFromRestored:1,missingFromReference:1,missingFromBoth:1,allPresent:false}});
+    for(const [left,right,missing] of [["requested","unrequested",0],["unrequested","requested",1]] as const) {
+      expect(await compare(left,right,1,"t",pins)).toMatchObject({requestComparison:"different",
+        retainedPins:{missingFromRestored:missing,missingFromReference:1-missing,missingFromBoth:0,allPresent:false}});
+    }
+  });
+  it("matches the exact recorded requester bytes and reports only missing pin counts",async () => {
+    await corrupted("renamed",[requestUpdate,"UPDATE bigquery_cancellation_requests SET requested_by=char(233,34,92,19978)"]);
+    await copyFile(file("renamed"),file("renamed-copy"));
+    const changed=await exportCancellationEvidence(access("renamed",true),audience,intentId);
+    expect(changed?.digest).toBeTruthy();
+    expect(changed!.digest).not.toBe(exported!.digest);
+    const original=await requestPins("different-actor");
+    expect(await compare("renamed","renamed-copy",1,"t",original)).toMatchObject({
+      requestComparison:"equal",retainedPins:{allPresent:false,missingFromBoth:1}});
+    const both=await requestPins("two",changed!.digest+"\n"+exported!.digest);
+    expect(await compare("renamed","requested",1,"t",both)).toMatchObject({changed:1,
+      retainedPins:{expected:2,missingFromRestored:1,missingFromReference:1,missingFromBoth:0}});
+  });
+  it("does not match delegated pins to legacy, direct or peer records",async () => {
+    const pins=await requestPins("scope");
+    for(const name of ["legacy","direct"]) {
+      await copyFile(file(name),file(name+"-pinned-copy"));
+      expect(await compare(name,name+"-pinned-copy",1,"t",pins)).toMatchObject({
+        requestComparison:"equal",retainedPins:{missingFromBoth:1}});
+    }
+    expect(await compare("requested","revoked",1,"peer",pins)).toMatchObject({
+      requestComparison:"equal",retainedPins:{missingFromBoth:1}});
+    await compare("pre34","requested",2,"t",pins);
+  });
+  it("rejects invalid pin lists without partial counts",async () => {
+    const pin=exported!.digest;
+    for(const text of ["",pin+"\n\n",pin+"\r",pin+" ",pin.toUpperCase(),"\uFEFF"+pin,pin+"\n"+pin,"not a pin"]) {
+      await compare("requested","billed",2,"t",await requestPins("malformed",text));
+    }
+    const path=await requestPins("only-once");
+    await compare("requested","billed",2,"t",path,path);
+    await compare("requested","billed",2,"t",dir);
+    await compare("requested","billed",2,"t",join(dir,"absent"));
+  });
+  it("checks the full pin limit without truncating an additional digest",async () => {
+    const values=Array.from({length:10000},(_,i)=>"sha256:"+i.toString(16).padStart(64,"0"));
+    const path=await requestPins("bounded",values.join("\r\n")+"\r\n");
+    expect(await compare("requested","billed",1,"t",path)).toMatchObject({
+      retainedPins:{expected:10000,missingFromBoth:10000}});
+    await writeFile(path,values.join("\n")+"\n"+exported!.digest);
+    await compare("requested","billed",2,"t",path);
+    await writeFile(path,values.join("\r\n")+"\r\n"+exported!.digest);
+    await compare("requested","billed",2,"t",path);
   });
   it("keeps pre-upgrade delegated requests unattributed instead of manufacturing consent",async () => {
     await copyFile(file("legacy"),file("legacy-copy"));

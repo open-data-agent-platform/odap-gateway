@@ -1,6 +1,7 @@
 """Compare recorded cancellation requests in two detached Gateway snapshots."""
 import argparse
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -28,7 +29,30 @@ def timestamp(value):
     return datetime.fromisoformat(value[:-1] + "+00:00")
 
 
-def requests(path, tenant):
+def read_request_pins(paths):
+    if not paths:
+        return set()
+    if len(paths) != 1 or paths[0].is_symlink() or not paths[0].is_file():
+        raise ValueError("invalid pin file")
+    limit = MAX_ROWS * 73  # sha256: plus 64 hex digits and CRLF
+    with paths[0].open("rb") as src:
+        data = src.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("pin file too large")
+    lines = data.decode("ascii").replace("\r\n", "\n").removesuffix("\n").split("\n")
+    pins = set(lines)
+    if len(lines) > MAX_ROWS or len(pins) != len(lines) or not all(digest(line) for line in lines):
+        raise ValueError("invalid request pins")
+    return pins
+
+
+def request_digest(record):
+    # The v1 export uses fixed ASCII keys, strings and one safe integer.
+    raw = json.dumps(record, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def requests(path, tenant, pins=()):
     # Never start from current eligibility: revocation cannot erase an old request.
     query = """
       SELECT r.intent_id,r.job_id,r.requested_by,r.requested_at,r.delegation_audience,r.claim_body_digest,
@@ -49,6 +73,7 @@ def requests(path, tenant):
     if len(rows) > MAX_ROWS:
         raise ValueError("inventory limit")
     result = {}
+    missing = set(pins)
     counts = dict(requests=0, attributedDelegatedRequests=0, unattributedDelegatedRequests=0, nonDelegatedRequests=0)
     for row in rows:
         (intent, requested_job, actor, at, audience, body, claimant, claimed_at, cap, claim_audience, claim_body,
@@ -78,34 +103,53 @@ def requests(path, tenant):
                 kind = "attributedDelegatedRequests"
             else:
                 raise ValueError("inconsistent request attribution")
+        if missing and kind == "attributedDelegatedRequests":
+            record = dict(
+                profile="odap.gateway.local.delegated-cancellation-request.v1", scope="recorded-request-only",
+                tenantId=tenant, intentId=intent, audience=audience, contractId=contract, actionDigest=action,
+                job=dict(projectId=project, location=location, jobId=job, actionTag=tag, pendingReceiptId=receipt),
+                claim=dict(audience=claim_audience, bodyDigest=claim_body, maximumBytesBilled=cap,
+                           claimedBy=claimant, claimedAt=claimed_at),
+                request=dict(jobId=requested_job, audience=audience, claimBodyDigest=body,
+                             requestedBy=actor, requestedAt=at))
+            missing.discard(request_digest(record))
         counts[kind] += 1
         counts["requests"] += 1
         result[intent] = row[1:]
-    return result, counts
+    return result, counts, missing
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--restored", required=True, type=Path)
     parser.add_argument("--reference", required=True, type=Path)
     parser.add_argument("--tenant", required=True)
+    parser.add_argument("--request-pins", type=Path, action="append", metavar="FILE",
+                        help="One retained list of delegated cancellation request SHA-256 digests")
     args = parser.parse_args()
     try:
         if not text(args.tenant) or len(args.tenant) > 256:
             raise ValueError("invalid tenant")
         restored, reference = distinct_snapshots(args.restored, args.reference)
-        old, old_counts = requests(restored, args.tenant)
-        other, other_counts = requests(reference, args.tenant)
+        pins = read_request_pins(args.request_pins)
+        old, old_counts, old_missing = requests(restored, args.tenant, pins)
+        other, other_counts, other_missing = requests(reference, args.tenant, pins)
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
         print("No comparison: unusable standalone snapshots, tenant or cancellation bindings.", file=sys.stderr)
         return 2
     differences = dict(referenceOnly=len(other.keys() - old.keys()), restoredOnly=len(old.keys() - other.keys()),
                        changed=sum(old[k] != other[k] for k in old.keys() & other.keys()))
     different = any(differences.values())
-    print(json.dumps(dict(requestComparison="different" if different else "equal", **differences,
-                          restored=old_counts, reference=other_counts, scope="recorded-tenant-cancellation-requests-only",
-                          issuerAuthenticated=False, cancellationConfirmed=False, retryAuthorized=False, servingAuthorized=False)))
-    return int(different)
+    report = dict(requestComparison="different" if different else "equal", **differences,
+                  restored=old_counts, reference=other_counts, scope="recorded-tenant-cancellation-requests-only",
+                  issuerAuthenticated=False, cancellationConfirmed=False, retryAuthorized=False, servingAuthorized=False)
+    all_present = not old_missing and not other_missing
+    if pins:
+        report["retainedPins"] = dict(expected=len(pins), missingFromRestored=len(old_missing),
+                                      missingFromReference=len(other_missing),
+                                      missingFromBoth=len(old_missing & other_missing), allPresent=all_present)
+    print(json.dumps(report))
+    return int(different or not all_present)
 
 
 if __name__ == "__main__":
