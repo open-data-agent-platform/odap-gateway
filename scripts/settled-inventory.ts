@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { sha256Text } from "../lib/control-objects";
 import { auxiliaryCostMaxBytes, verifyAuxiliaryCostEvidence } from "../lib/auxiliary-cost-evidence";
 import { settledEvidenceMaxBytes, verifySettledEvidence } from "../lib/settled-evidence";
@@ -24,7 +25,7 @@ type InventoryPin = {
 };
 type EvidenceFile = { digest: string; file: string };
 type InventoryEntry = InventoryPin & {
-  file: string; auxiliary?: EvidenceFile; previous?: EvidenceFile; retained: boolean;
+  file: string; auxiliary?: EvidenceFile; previous?: EvidenceFile; retained: boolean; numbered: boolean;
 };
 
 async function readInventory(path: string, paired: boolean, inventoryDigest?: string, seen = new Set<string>()): Promise<InventoryPin[]> {
@@ -45,13 +46,31 @@ async function readInventory(path: string, paired: boolean, inventoryDigest?: st
   });
 }
 
+const maxBatches = 10;
+
+export function parseBatchLists(args: string[], history: boolean) {
+  let cursor = 0;
+  function paths(flag: string) {
+    if (args[cursor] !== flag) return;
+    const start = ++cursor;
+    while (cursor < args.length && !args[cursor].startsWith("--")) cursor++;
+    return args.slice(start, cursor);
+  }
+  const batches = paths("--batches");
+  const earlierBatches = history ? paths("--earlier-batches") : undefined;
+  for (const group of [batches, earlierBatches]) {
+    if (group && (!group.length || group.some(file => !file.trim()))) return;
+  }
+  return { batches, earlierBatches, rest: args.slice(cursor) };
+}
+
 export async function readPinnedInventory(list: string, pinFile: string, paired: boolean, files?: string[]) {
   const inventoryDigest = await readPin(pinFile);
   if (!files) return { inventoryDigest, entries: await readInventory(list, paired, inventoryDigest) };
 
   // The pinned index names no files. Only open paths explicitly supplied
   // by the caller, checking each digest before accepting any of its rows.
-  if (!files.length || files.length > 10) throw new Error("Invalid batch count");
+  if (!files.length || files.length > maxBatches) throw new Error("Invalid batch count");
   const index = await readText(list, 1024);
   if (await sha256Text(index) !== inventoryDigest) throw new Error("Batch index checksum mismatch");
   const digests = index.replace(/\r?\n$/, "").split(/\r?\n/);
@@ -100,34 +119,57 @@ export function alignInventory(pins: InventoryPin[], earlier: InventoryPin[], pa
   return matches;
 }
 
-// File paths always come from the caller in current inventory order.
-function bindFiles(pins: InventoryPin[], files: string[], paired: boolean, earlier?: InventoryPin[]): InventoryEntry[] {
+export const batchUsage = "Replace paths for indexed inputs: [--batches LIST ...] [--earlier-batches OLD_LIST ... (history only)] " +
+  "--bundles DIR. Supply at least one index. In current order from 1: N.sql.json, plus N.aux.json for pairs and N.previous.json for paired history.";
+
+export type InventorySources = string[] | { directory: string; batches?: string[]; earlierBatches?: string[] };
+
+export function parseInventoryFiles(args: string[], { paired, history = false, pinned = true }:
+  { paired: boolean; history?: boolean; pinned?: boolean }): InventorySources | undefined {
+  const parsed = parseBatchLists(args, history);
+  if (!parsed) return;
+  const { batches, earlierBatches, rest } = parsed;
+  if (batches || earlierBatches) {
+    if ((batches?.length ?? 0) > maxBatches || (earlierBatches?.length ?? 0) > maxBatches) return;
+    if (pinned && rest.length === 2 && rest[0] === "--bundles" && rest[1].trim() && !rest[1].startsWith("--")) {
+      return { directory: rest[1], batches, earlierBatches };
+    }
+    return;
+  }
+  const stride = paired ? (history ? 3 : 2) : 1;
+  if (args.length && args.length <= 100 * stride && args.length % stride === 0 &&
+      args.every(file => file.trim() && !file.startsWith("--"))) return args;
+}
+
+// No values from the manifest are interpolated into a filename.
+function bindFiles(pins: InventoryPin[], sources: InventorySources, paired: boolean, earlier?: InventoryPin[]): InventoryEntry[] {
   const stride = paired ? (earlier ? 3 : 2) : 1;
-  if (pins.length * stride !== files.length) throw new Error("Inventory count mismatch");
+  if (Array.isArray(sources) && pins.length * stride !== sources.length) throw new Error("Inventory count mismatch");
   const matches = earlier && alignInventory(pins, earlier, paired);
   return pins.map((pin, index) => {
-    const offset = index * stride;
+    const path = (offset: number, role: string) => Array.isArray(sources) ? sources[index * stride + offset] :
+      join(sources.directory, (index + 1) + "." + role + ".json");
     const old = matches?.[index]?.pin;
-    return { ...pin, file: files[offset], retained: Boolean(old),
-      auxiliary: pin.auxiliaryDigest ? { digest: pin.auxiliaryDigest, file: files[offset + 1] } : undefined,
-      previous: old?.auxiliaryDigest ? { digest: old.auxiliaryDigest, file: files[offset + 2] } : undefined };
+    return { ...pin, file: path(0, "sql"), retained: Boolean(old), numbered: !Array.isArray(sources),
+      auxiliary: pin.auxiliaryDigest ? { digest: pin.auxiliaryDigest, file: path(1, "aux") } : undefined,
+      previous: old?.auxiliaryDigest ? { digest: old.auxiliaryDigest, file: path(2, "previous") } : undefined };
   });
 }
 
-export async function loadInventory(list: string, files: string[], paired: boolean, pinFile?: string,
+export async function loadInventory(list: string, files: InventorySources, paired: boolean, pinFile?: string,
   earlier?: { pin: string; list: string }) {
-  if (earlier && !pinFile) throw new Error("Invalid pin");
-  const inventoryDigest = pinFile === undefined ? undefined : await readPin(pinFile);
-  const pins = await readInventory(list, paired, inventoryDigest);
-  const previousInventoryDigest = earlier && await readPin(earlier.pin);
-  const previous = earlier && await readInventory(earlier.list, paired, previousInventoryDigest);
-  const entries = bindFiles(pins, files, paired, previous);
-  return { entries, paired, inventoryDigest, previousInventoryDigest };
+  const indexed = Array.isArray(files) ? undefined : files;
+  if (((earlier || indexed) && !pinFile) || (indexed?.earlierBatches && !earlier)) throw new Error("Invalid pin");
+  const current = pinFile === undefined ? { entries: await readInventory(list, paired), inventoryDigest: undefined, batches: undefined } :
+    await readPinnedInventory(list, pinFile, paired, indexed?.batches);
+  const previous = earlier && await readPinnedInventory(earlier.list, earlier.pin, paired, indexed?.earlierBatches);
+  const entries = bindFiles(current.entries, files, paired, previous?.entries);
+  return { ...current, entries, paired, previousInventoryDigest: previous?.inventoryDigest, earlierBatches: previous?.batches };
 }
 
-async function matchesTransfer(input: EvidenceFile, limit: number) {
+async function matchesTransfer(input: EvidenceFile, limit: number, numbered: boolean) {
   try {
-    return await sha256Text(await readText(input.file, limit)) === input.digest;
+    return await sha256Text(await readText(input.file, limit, numbered)) === input.digest;
   } catch {
     return false;
   }
@@ -136,8 +178,8 @@ async function matchesTransfer(input: EvidenceFile, limit: number) {
 export async function diagnoseTransfers(entries: InventoryEntry[]) {
   const sqlLines: number[] = [], auxiliaryLines: number[] = [];
   for (const [index, entry] of entries.entries()) {
-    if (!await matchesTransfer(entry, settledEvidenceMaxBytes)) sqlLines.push(index + 1);
-    if (entry.auxiliary && !await matchesTransfer(entry.auxiliary, auxiliaryCostMaxBytes)) auxiliaryLines.push(index + 1);
+    if (!await matchesTransfer(entry, settledEvidenceMaxBytes, entry.numbered)) sqlLines.push(index + 1);
+    if (entry.auxiliary && !await matchesTransfer(entry.auxiliary, auxiliaryCostMaxBytes, entry.numbered)) auxiliaryLines.push(index + 1);
   }
   if (sqlLines.length || auxiliaryLines.length) return { error: "transfer_mismatch", sqlLines, auxiliaryLines };
 }
@@ -176,7 +218,7 @@ export class AuxiliaryInventoryBindings {
 
 export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadInventory>>, tenantId: string,
   onPair?: (pair: VerifiedPair) => void) {
-  const { entries, paired, inventoryDigest, previousInventoryDigest } = inventory;
+  const { entries, paired, inventoryDigest, previousInventoryDigest, batches, earlierBatches } = inventory;
   const history = paired && previousInventoryDigest ? new AuxiliaryCostHistory() : undefined;
   let extendedIntents = 0;
   const bindings = new SqlInventoryBindings();
@@ -184,8 +226,8 @@ export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadI
   const outcomes = { succeeded: 0, failed: 0, cancelled: 0 };
   const added = !paired && previousInventoryDigest ? { count: 0, outcomes: { ...outcomes }, total: 0n } : undefined;
   let total = 0n, auxiliaryActual = 0n, pendingReserved = 0n, intentsWithPendingComponents = 0;
-  for (const { intentId, digest, audience, file, auxiliary: pair, previous, retained } of entries) {
-    const json = await readText(file, settledEvidenceMaxBytes);
+  for (const { intentId, digest, audience, file, auxiliary: pair, previous, retained, numbered } of entries) {
+    const json = await readText(file, settledEvidenceMaxBytes, numbered);
     const report = await verifySettledEvidence(json, { tenantId, intentId, audience: audience ?? undefined }, digest);
     if (audience === null && report.delegation) throw new Error("Evidence scope mismatch");
     const sql = bindings.add(json);
@@ -200,12 +242,12 @@ export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadI
     }
     if (!paired) continue;
     if (!pair) throw new Error("Missing auxiliary input");
-    const auxiliaryJson = await readText(pair.file, auxiliaryCostMaxBytes);
+    const auxiliaryJson = await readText(pair.file, auxiliaryCostMaxBytes, numbered);
     const costs = await verifyAuxiliaryCostEvidence(auxiliaryJson, { tenantId, intentId }, pair.digest);
     const auxiliary = costBindings.add(auxiliaryJson, sql.intent);
     if (history) {
       if (!previous) throw new Error("Missing historical input");
-      const earlier = await readText(previous.file, auxiliaryCostMaxBytes);
+      const earlier = await readText(previous.file, auxiliaryCostMaxBytes, numbered);
       await verifyAuxiliaryCostEvidence(earlier, { tenantId, intentId }, previous.digest);
       history.compare(earlier, auxiliary);
       if (previous.digest !== pair.digest) extendedIntents++;
@@ -216,7 +258,7 @@ export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadI
     pendingReserved += BigInt(costs.pendingReservedMicroUsd);
   }
   if (paired) return {
-    scope: "listed-settlements-and-recorded-components-only", verified: entries.length, outcomes, inventoryDigest,
+    scope: "listed-settlements-and-recorded-components-only", verified: entries.length, outcomes, inventoryDigest, batches, earlierBatches,
     ...(history && { previousInventoryDigest, extendedIntents, ...history.report() }),
     sqlActualMicroUsd: total.toString(),
     auxiliary: { ...costBindings.counts(), intentsWithPendingComponents,
@@ -224,7 +266,7 @@ export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadI
     completeWorkflowCost: false, issuerAuthenticated: false, archiveCompletenessVerified: false
   };
   return { scope: "listed-settlements-only", verified: entries.length, outcomes, totalMicroUsd: total.toString(),
-    inventoryDigest, continuity: added && { previousInventoryDigest, retained: entries.length - added.count,
+    inventoryDigest, batches, earlierBatches, continuity: added && { previousInventoryDigest, retained: entries.length - added.count,
       added: { count: added.count, outcomes: added.outcomes, totalMicroUsd: added.total.toString() } },
     issuerAuthenticated: false, archiveCompletenessVerified: false };
 }

@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, expect, it } from "vitest";
@@ -133,6 +133,22 @@ async function checked(files: string[], rest: object, mcp = rest, ...options: st
   await writeFile(right, capture(mcp) + "\n");
   return invoke("t", "b", left, right, ...options, "--paired-inventory", ...files);
 }
+
+it("applies budget policies to indexed pairs and withholds totals for unreadable bundles", async () => {
+  const { digest, files: [, list, sql, costs] } = await archive([component("one", "model", 1, null)]);
+  await writeFile(join(dir, "set"), digest);
+  await writeFile(join(dir, "pin"), await sha256Text(digest));
+  await copyFile(sql, join(dir, "1.sql.json"));
+  await copyFile(costs, join(dir, "1.aux.json"));
+  const args = ["pin", "set", "--batches", list, "--bundles", "."];
+  const report = { model: { ...part, recorded: 1, pending: 1, pendingReservedMicroUsd: "30" },
+    ledger: { ...empty.ledger, reservedMicroUsd: "30" }, totals: { ...empty.totals, pendingReservedMicroUsd: "30", pendingComponents: 1 } };
+  expect(JSON.parse((await checked(args, report)).stdout)).toMatchObject({ requiresReview: false, inventory: {
+    inventoryDigest: await sha256Text(digest), verified: 1, restDifferences: [], mcpDifferences: [] } });
+  await expect(checked(args, report, report, "--require-settled")).rejects.toMatchObject({ code: 1 });
+  await writeFile(join(dir, "1.aux.json"), "partial");
+  await expect(checked(args, report)).rejects.toMatchObject({ code: 2, stdout: "" });
+});
 
 it("checks pinned SQL, model and tool totals against both captures without double counting", async () => {
   const { files, digest } = await archive([component("one", "model", 1, 12), component("two", "tool", 3, null)]);

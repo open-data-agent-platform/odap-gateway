@@ -85,6 +85,23 @@ describe("detached REST and MCP coverage counts", () => {
     return compare(end, end, "--baseline", "initial", "initial", ...(traffic ? ["--traffic", "observed"] : []),
       "--sql-history", pin, manifest, "prior-pin", "prior", tenant, file, "--require-attribution");
   }
+  it("reconciles indexed SQL captures and preserves opening and closing review decisions", async () => {
+    const [, , list] = await archive();
+    const index = digest(line + "\r\n") + "\n";
+    await writeFile(join(directory, "set"), index);
+    await writeFile(join(directory, "pin"), digest(index));
+    await writeFile(join(directory, "1.sql.json"), sql);
+    await writeFile(join(directory, "start"), one);
+    const tail = ["--batches", list, "--bundles", ".", "--require-attribution"];
+    const result = await compare(one, one, "--baseline", "start", "start", "--sql-history", "pin", "set",
+      "pin", "set", "t", "--batches", list, "--earlier-batches", list, ...tail.slice(2));
+    expect(result.stdout).not.toMatch(/private-|MicroUsd/);
+    expect(JSON.parse(result.stdout)).toMatchObject({ requiresReview: false, inventory: {
+      inventoryDigest: digest(index), verified: 1, continuity: { previousInventoryDigest: digest(index), openingDelta: 0 } } });
+    const short = await compare(two, two, "--pinned-inventory", "pin", "set", "t", ...tail).catch(e => e);
+    expect(short.code).toBe(1);
+    expect(JSON.parse(short.stdout)).toMatchObject({ requiresReview: true, inventory: { restDelta: -1, mcpDelta: -1 } });
+  });
   it("compares both SQL history boundaries without requiring traffic or disclosing charges", async () => {
     const result = await history(one, one);
     expect(result.stdout).not.toMatch(/private-|intentId|MicroUsd/);

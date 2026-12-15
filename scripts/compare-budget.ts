@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { validBudgetReport, type BudgetReport } from "../lib/budget-inspection";
 import { budgetInventory } from "./budget-inventory";
 import { readEvidenceText } from "./evidence-input";
-import { loadInventory, verifyInventory } from "./settled-inventory";
+import { batchUsage, type InventorySources, loadInventory, parseInventoryFiles, verifyInventory } from "./settled-inventory";
 
 async function capture(path: string, tenant: string, budget: string) {
   const text = await readEvidenceText(path, 16384);
@@ -23,33 +23,33 @@ async function capture(path: string, tenant: string, budget: string) {
   } };
 }
 
-async function compareInventory([pin, list, ...files]: string[], rest: BudgetReport, mcp: BudgetReport) {
+async function compareInventory([pin, list]: string[], files: InventorySources, rest: BudgetReport, mcp: BudgetReport) {
   const inventory = await loadInventory(list, files, true, pin);
   const totals = budgetInventory(rest.budgetId);
   const report = await verifyInventory(inventory, rest.tenantId, totals.add);
-  return { scope: report.scope, inventoryDigest: report.inventoryDigest, verified: report.verified,
+  return { scope: report.scope, inventoryDigest: report.inventoryDigest, batches: report.batches, verified: report.verified,
     components: totals.components(), restDifferences: totals.differences(rest), mcpDifferences: totals.differences(mcp),
     archiveCompletenessVerified: false };
 }
 
 async function main(args: string[]) {
   const usage = "Usage: compare-budget <tenant> <budget> <rest-body.json> <mcp-text.json> [--require-settled] [--reject-overrun]" +
-    " [--paired-inventory <expected.sha256> <pairs.jsonl> <sql.json> <aux.json> ...]";
+    " [--paired-inventory <expected.sha256> <pairs.jsonl> <sql.json> <aux.json> ...]\n" + batchUsage;
   if (args.length === 1 && args[0] === "--help") { console.log(usage); return; }
   const [tenant, budget, left, right, ...options] = args;
   const index = options.indexOf("--paired-inventory");
   const flags = index < 0 ? options : options.slice(0, index);
   const inputs = index < 0 ? undefined : options.slice(index + 1);
+  const files = inputs && parseInventoryFiles(inputs.slice(2), { paired: true });
   if (args.length < 4 || new Set(flags).size !== flags.length ||
       flags.some(flag => flag !== "--require-settled" && flag !== "--reject-overrun") ||
-      (inputs && (inputs.length < 4 || inputs.length > 202 || inputs.length % 2 !== 0 ||
-        inputs.some(path => !path.trim() || path.startsWith("--")))) ||
+      (inputs && (!files || inputs.slice(0, 2).some(path => !path.trim() || path.startsWith("--")))) ||
       ![tenant, budget].every(id => /^[A-Za-z0-9_-]{1,128}$/.test(id))) {
     console.error(usage); process.exitCode = 2; return;
   }
   const rest = await capture(left, tenant, budget);
   const mcp = await capture(right, tenant, budget);
-  const inventory = inputs && await compareInventory(inputs, rest.report, mcp.report);
+  const inventory = inputs && files && await compareInventory(inputs, files, rest.report, mcp.report);
   const keys = Object.keys(rest.report) as (keyof BudgetReport)[];
   const differences = keys.filter(k => !isDeepStrictEqual(rest.report[k], mcp.report[k]));
   const unresolved = [rest.report, mcp.report].some(r => r.totals.pendingComponents > 0 ||

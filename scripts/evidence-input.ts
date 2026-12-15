@@ -1,10 +1,14 @@
 import { constants } from "node:fs";
-import { open } from "node:fs/promises";
+import { lstat, open } from "node:fs/promises";
 
-export async function readEvidenceText(path: string, limit: number) {
+export async function readEvidenceText(path: string, limit: number, standalone = false) {
+  // Numbered bundles are selected implicitly inside a caller-owned directory.
+  const before = standalone ? await lstat(path) : undefined;
+  if (before && (!before.isFile() || before.nlink !== 1)) throw new Error("Invalid bundle file");
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();
+    if (before && (before.dev !== stat.dev || before.ino !== stat.ino || stat.nlink !== 1)) throw new Error("Bundle changed");
     if (!stat.isFile() || stat.size > limit) throw new Error("Invalid input file");
     const bytes = Buffer.alloc(stat.size + 1);
     let size = 0;

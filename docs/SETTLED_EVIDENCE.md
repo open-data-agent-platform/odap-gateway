@@ -325,6 +325,45 @@ checking the bundles. A mismatch exits 1 without a report. Success adds
 complete, authenticates the issuer, establishes retention duration or
 reconciles a provider invoice.
 
+### Verify detached batches
+
+Use the [same pinned index format](#verify-multiple-snapshot-batches) for
+detached exports when you have no SQLite copy. Each independent index
+pin covers up to ten ordered manifests of at most 100 rows each. Supply
+the index in place of the manifest, and replace the bundle paths with
+the list paths and **one** trusted, stationary local directory:
+
+~~~sh
+npm run --silent evidence:verify -- --pinned-inventory end.sha256 end.index TENANT \
+  --batches a.jsonl b.jsonl --bundles exports
+npm run --silent evidence:verify -- --paired-history end-pairs.sha256 end-pairs.index start-pairs.sha256 start-pairs.index TENANT \
+  --batches now1.jsonl now2.jsonl --earlier-batches old1.jsonl old2.jsonl --bundles pairs
+~~~
+
+For each row **N** in the concatenated current lists, starting at 1
+without leading zeros or a reset between lists, supply:
+
+| Filename | Contents |
+| --- | --- |
+| `N.sql.json` | Current SQL export in all modes |
+| `N.aux.json` | Current auxiliary export in paired modes |
+| `N.previous.json` | Earlier auxiliary export for the same intent in paired history only |
+
+For example, after a 100-row list the next file is `101.sql.json`.
+Number earlier auxiliary files by **current** position even when the
+opening order differs. Use separate regular files, not links. No paths
+are taken from receipt data or manifests. Unlisted files are ignored;
+this is not a directory completeness check.
+
+History accepts one indexed side and one ordinary pinned manifest:
+omit the corresponding list flag on the ordinary side. With no index,
+keep using explicit paths. Unpinned `--inventory` cannot select a directory.
+The SQL retention, pair uniqueness and append-only checks run across
+the entire set, not once per batch. Each indexed side reports the index
+digest and its `batches` or `earlierBatches` ranges (`firstLine`, `listed`).
+Transfer diagnostics for a pinned current set use global row numbers.
+All list pins must match before any missing-file positions are reported.
+
 ### Recover listed receipts from a SQLite snapshot
 
 When the detached bundles are missing, compare a trusted, isolated Gateway
@@ -520,7 +559,8 @@ npm run --silent evidence:verify -- --sql-history current.sha256 current.jsonl e
 ```
 
 Each inventory uses the [three-field format](#check-a-retained-set) above
-and must contain 1 to 100 distinct intents. Use the same tenant ledger.
+and must contain 1 to 100 distinct intents per list, or up to 1,000
+with [detached batches](#verify-detached-batches). Use the same tenant ledger.
 Earlier rows may move, but each intent must still have its original digest
 and audience. The verifier checks every current bundle and checks unique
 contracts, reservations and bill references across retained and new rows.
@@ -570,7 +610,8 @@ and inventory pin; preserve the original pair for historical verification.
 
 ### Reconcile a batch after late bills
 
-Use `--paired-history` to compare **the same 1 to 100 settled intents** in
+Use `--paired-history` to compare **the same settled intents** (1 to 100
+per list, up to 1,000 with [detached batches](#verify-detached-batches)) in
 two independently pinned paired inventories from one tenant ledger:
 
 ```sh

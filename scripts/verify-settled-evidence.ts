@@ -1,5 +1,5 @@
 import { settledEvidenceMaxBytes, verifySettledEvidence } from "../lib/settled-evidence";
-import { diagnoseTransfers, loadInventory, readPin, verifyInventory } from "./settled-inventory";
+import { batchUsage, diagnoseTransfers, loadInventory, parseInventoryFiles, readPin, verifyInventory } from "./settled-inventory";
 import { readEvidenceText as readText } from "./evidence-input";
 
 const usage = "Usage: verify-settled-evidence <bundle.json> <tenant> <intent> <expected.sha256> [--audience <expected-audience>]\n" +
@@ -7,7 +7,8 @@ const usage = "Usage: verify-settled-evidence <bundle.json> <tenant> <intent> <e
   "   or: verify-settled-evidence [--diagnose-transfers] --pinned-inventory <expected.sha256> <pins.jsonl> <tenant> <bundle.json> ...\n" +
   "   or: verify-settled-evidence --sql-history <current.sha256> <current.jsonl> <previous.sha256> <previous.jsonl> <tenant> <bundle.json> ...\n" +
   "   or: verify-settled-evidence [--diagnose-transfers] --paired-inventory <expected.sha256> <pins.jsonl> <tenant> <sql.json> <aux.json> ...\n" +
-  "   or: verify-settled-evidence --paired-history <current.sha256> <current.jsonl> <previous.sha256> <previous.jsonl> <tenant> <sql.json> <current-aux.json> <previous-aux.json> ...";
+  "   or: verify-settled-evidence --paired-history <current.sha256> <current.jsonl> <previous.sha256> <previous.jsonl> <tenant> <sql.json> <current-aux.json> <previous-aux.json> ...\n" +
+  batchUsage;
 
 async function main(args: string[]) {
   if (args.length === 1 && args[0] === "--help") {
@@ -26,10 +27,10 @@ async function main(args: string[]) {
   }
   if (args[0] === "--inventory" || pinned) {
     const list = args[pinned ? 2 : 1];
-    const [tenant, ...files] = args.slice(compare ? 5 : pinned ? 3 : 2);
-    const stride = paired ? (compare ? 3 : 2) : 1;
-    if (!files.length || files.length > 100 * stride || files.length % stride !== 0 ||
-        args.some(v => !v.trim())) {
+    const tenantIndex = compare ? 5 : pinned ? 3 : 2;
+    const tenant = args[tenantIndex];
+    const files = parseInventoryFiles(args.slice(tenantIndex + 1), { paired, history: compare, pinned });
+    if (!files || args.slice(1, tenantIndex + 1).some(v => !v.trim() || v.startsWith("--"))) {
       console.error(usage);
       process.exitCode = 2;
       return;

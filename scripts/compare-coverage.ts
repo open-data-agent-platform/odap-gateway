@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { buckets, validReport } from "../lib/coverage-inspection";
 import { attributionGaps, counterRegressions } from "./coverage-policy";
 import { readEvidenceText } from "./evidence-input";
-import { loadInventory, verifyInventory } from "./settled-inventory";
+import { batchUsage, type InventorySources, loadInventory, parseInventoryFiles, verifyInventory } from "./settled-inventory";
 
 async function inventory(path: string) {
   const text = await readEvidenceText(path, 16384);
@@ -127,12 +127,12 @@ async function compareTraffic(path: string, rest: Inventory, mcp: Inventory, mod
   };
 }
 
-async function compareSettlements([pin, list, ...inputs]: string[], rest: Inventory, mcp: Inventory,
+async function compareSettlements([pin, list, ...inputs]: string[], files: InventorySources, rest: Inventory, mcp: Inventory,
   traffic?: Awaited<ReturnType<typeof compareTraffic>>, opening?: Opening) {
   const earlier = opening && { pin: inputs[0], list: inputs[1] };
-  const [tenant, ...files] = opening ? inputs.slice(2) : inputs;
+  const tenant = opening ? inputs[2] : inputs[0];
   const archive = await loadInventory(list, files, false, pin, earlier);
-  const { inventoryDigest, outcomes, verified, continuity } = await verifyInventory(archive, tenant);
+  const { inventoryDigest, outcomes, verified, continuity, batches, earlierBatches } = await verifyInventory(archive, tenant);
   const baseline = opening && continuity && {
     previousInventoryDigest: continuity.previousInventoryDigest, retained: continuity.retained,
     added: { count: continuity.added.count, outcomes: continuity.added.outcomes },
@@ -154,7 +154,7 @@ async function compareSettlements([pin, list, ...inputs]: string[], rest: Invent
     : null;
   return {
     scope: "closing-attributed-settlements", inventoryDigest, verified, outcomes, restDelta, mcpDelta,
-    continuity: baseline, timedOutcomeDifferences,
+    continuity: baseline, timedOutcomeDifferences, batches, earlierBatches,
     requiresReview: Boolean(restDelta || mcpDelta || baseline?.openingDelta || timedOutcomeDifferences?.length),
     archiveCompletenessVerified: false, issuerAuthenticated: false
   };
@@ -166,7 +166,8 @@ async function main(args: string[]) {
     "[--pinned-inventory <expected.sha256> <pins.jsonl> <tenant> <bundle.json> ...] [--require-attribution]\n" +
     "   or: compare-coverage <rest> <mcp> --baseline <start-rest> <start-mcp> " +
     "[(--traffic|--client-traffic|--timed-traffic) <observations.jsonl>] " +
-    "--sql-history <current.sha256> <current.jsonl> <previous.sha256> <previous.jsonl> <tenant> <bundle.json> ... [--require-attribution]";
+    "--sql-history <current.sha256> <current.jsonl> <previous.sha256> <previous.jsonl> <tenant> <bundle.json> ... [--require-attribution]\n" +
+    batchUsage;
   if (args.length === 1 && args[0] === "--help") { console.log(usage); return; }
   const strict = args.at(-1) === "--require-attribution";
   if (strict) args = args.slice(0, -1);
@@ -180,15 +181,16 @@ async function main(args: string[]) {
   const validTraffic = (args.length === offset && (!windowed || history)) ||
     (args.length === offset + 2 && ["--traffic", "--client-traffic", "--timed-traffic"].includes(mode));
   const tenantIndex = history ? 4 : 2;
-  const validArchive = !inputs || (inputs.length >= tenantIndex + 2 && inputs.length <= tenantIndex + 101 &&
-    /^[A-Za-z0-9_-]{1,128}$/.test(inputs[tenantIndex]) && inputs.every(value => value.trim() && !value.startsWith("--")));
+  const files = inputs && parseInventoryFiles(inputs.slice(tenantIndex + 1), { paired: false, history });
+  const validArchive = !inputs || (files && /^[A-Za-z0-9_-]{1,128}$/.test(inputs[tenantIndex]) &&
+    inputs.slice(0, tenantIndex + 1).every(value => value.trim() && !value.startsWith("--")));
   if (!validTraffic || !validArchive || (history && !windowed)) {
     console.error(usage); process.exitCode = 2; return;
   }
   const rest = await inventory(args[0]), mcp = await inventory(args[1]);
   const opening = windowed ? await readOpening(args[3], args[4], rest, mcp) : undefined;
   const traffic = mode ? await compareTraffic(args[offset + 1], rest, mcp, mode, opening) : undefined;
-  const settlements = inputs && await compareSettlements(inputs, rest, mcp, traffic, history ? opening : undefined);
+  const settlements = inputs && files && await compareSettlements(inputs, files, rest, mcp, traffic, history ? opening : undefined);
   const differences = keys.filter(key => rest.counts[key] !== mcp.counts[key]);
   const gaps = strict ? { rest: attributionGaps(rest.counts), mcp: attributionGaps(mcp.counts) } : undefined;
   const requiresReview = Boolean(differences.length || traffic?.requiresReview || settlements?.requiresReview ||

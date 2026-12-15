@@ -10,7 +10,7 @@ import { exportAuxiliaryCostEvidence } from "../lib/auxiliary-cost-evidence-expo
 import { AuxiliaryCostHistory } from "./auxiliary-cost-history";
 import { budgetInventory } from "./budget-inventory";
 import { attributionGaps, counterRegressions } from "./coverage-policy";
-import { alignInventory, AuxiliaryInventoryBindings, readPinnedInventory, SqlInventoryBindings } from "./settled-inventory";
+import { alignInventory, AuxiliaryInventoryBindings, parseBatchLists, readPinnedInventory, SqlInventoryBindings } from "./settled-inventory";
 
 function invalid(): never { throw new Error("Invalid snapshot"); }
 
@@ -63,19 +63,10 @@ function parseOptions(paired: boolean, [option, id, ...flags]: string[]): Option
 }
 
 function parseInputs(paired: boolean, history: boolean, args: string[]) {
-  let cursor = 0;
-  function paths(flag: string) {
-    if (args[cursor] !== flag) return;
-    const start = ++cursor;
-    while (cursor < args.length && !args[cursor].startsWith("--")) cursor++;
-    return args.slice(start, cursor);
-  }
-  const batches = paths("--batches");
-  const earlierBatches = history ? paths("--earlier-batches") : undefined;
-  for (const group of [batches, earlierBatches]) {
-    if (group && (!group.length || group.some(file => !file.trim()))) return;
-  }
-  const options = parseOptions(paired, args.slice(cursor));
+  const lists = parseBatchLists(args, history);
+  if (!lists) return;
+  const { batches, earlierBatches, rest } = lists;
+  const options = parseOptions(paired, rest);
   if (options) return { batches, earlierBatches, options };
 }
 

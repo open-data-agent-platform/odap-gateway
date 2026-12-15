@@ -143,6 +143,14 @@ node dist/evidence/scripts/compare-budget.js tenant-id budget-id rest.json mcp.j
   --paired-inventory pairs.sha256 pairs.jsonl sql1.json aux1.json sql2.json aux2.json
 ~~~
 
+For up to 1,000 pairs, use the [numbered detached layout](SETTLED_EVIDENCE.md#verify-detached-batches).
+The same policies and totals apply across all lists together:
+
+~~~sh
+node dist/evidence/scripts/compare-budget.js tenant-id budget-id rest.json mcp.json --require-settled \
+  --paired-inventory pairs.sha256 pairs.index --batches a.jsonl b.jsonl --bundles exports
+~~~
+
 Use one tenant, budget and quiet capture interval. The verifier checks the
 inventory bytes, both profiles, attribution and cross-pair uniqueness.
 The auxiliary export supplies the budget ID for its matched SQL intent,

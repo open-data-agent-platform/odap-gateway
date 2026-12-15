@@ -84,6 +84,17 @@ arguments and before the optional final `--require-attribution`.
 node dist/evidence/scripts/compare-coverage.js rest.json mcp.json --pinned-inventory inventory.sha256 pins.jsonl TENANT first.json second.json
 ```
 
+For up to 1,000 files use [detached batches](SETTLED_EVIDENCE.md#verify-detached-batches):
+
+~~~sh
+node dist/evidence/scripts/compare-coverage.js rest.json mcp.json --pinned-inventory end.sha256 end.index TENANT \
+  --batches a.jsonl b.jsonl --bundles exports --require-attribution
+~~~
+
+With `--sql-history`, put any `--earlier-batches` after the current lists
+and before `--bundles`. Compare both captures once against the combined
+inventory, not separately against each part.
+
 `inventory.restDelta` and `inventory.mcpDelta` each subtract the capture's
 `attributedSettlements` from the verified file count. For example, two files
 against three attributed settlements give -1. Refusals, pending work,

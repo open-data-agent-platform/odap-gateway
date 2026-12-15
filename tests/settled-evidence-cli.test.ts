@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -91,12 +91,122 @@ type SqlArchive = Awaited<ReturnType<typeof sqlArchive>>;
 const sqlHistory = (before: SqlArchive, after: SqlArchive) =>
   invoke("--sql-history", after.pin, after.list, before.pin, before.list, "t", ...after.files);
 
+async function batchIndex(name: string, ...parts: (SqlArchive | Archive)[]) {
+  const index = join(dir, name + ".index");
+  const bytes = parts.map(p => p.digest).join("\r\n") + "\r\n";
+  const digest = await sha256Text(bytes);
+  await writeFile(index, bytes);
+  await writeFile(index + ".pin", digest);
+  return { digest, args: [index + ".pin", index], lists: parts.map(p => p.list) };
+}
+
+async function stage(parts: (SqlArchive | Archive)[], previous: Archive[] = []) {
+  const folder = await mkdtemp(join(dir, "private-"));
+  const prior = previous.flatMap(p => p.paths);
+  let n = 0;
+  for (const part of parts) {
+    if ("files" in part) {
+      for (const file of part.files) await copyFile(file, join(folder, ++n + ".sql.json"));
+    } else {
+      for (const row of part.paths) {
+        await copyFile(row.sql, join(folder, ++n + ".sql.json"));
+        await copyFile(row.aux, join(folder, n + ".aux.json"));
+        const old = prior.find(p => p.id === row.id);
+        if (old) await copyFile(old.aux, join(folder, n + ".previous.json"));
+      }
+    }
+  }
+  return folder;
+}
+
 describe("detached file verifier", () => {
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), "odap-detached-"));
     invoke = await buildDetachedVerifier(dir);
   }, 30_000);
   afterAll(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  it("verifies 101 detached receipts and locates a missing transfer across the batch boundary", async () => {
+    const rows = await Promise.all(Array.from({ length: 101 }, (_, i) => settlement("row" + i)));
+    const parts = [await sqlArchive("hundred", ...rows.slice(0, 100)), await sqlArchive("last", rows[100])];
+    const index = await batchIndex("all", ...parts), folder = await stage(parts);
+    const args = ["--pinned-inventory", ...index.args, "t", "--batches", ...index.lists, "--bundles", folder];
+    const result = await invoke(...args);
+    expect(result.stdout).not.toMatch(/private-|row100/);
+    expect(JSON.parse(result.stdout)).toMatchObject({ verified: 101, inventoryDigest: index.digest,
+      batches: [{ firstLine: 1, listed: 100 }, { firstLine: 101, listed: 1 }], archiveCompletenessVerified: false });
+    await rm(join(folder, "101.sql.json"));
+    await expect(invoke("--diagnose-transfers", ...args)).rejects.toMatchObject({ code: 1, stdout: "",
+      stderr: JSON.stringify({ error: "transfer_mismatch", sqlLines: [101], auxiliaryLines: [] }) + "\n" });
+  }, 30000);
+
+  it("checks a flat SQL baseline against reordered indexed additions and the reverse layout", async () => {
+    const a = await settlement("first"), b = await settlement("second");
+    const parts = [await sqlArchive("second", b), await sqlArchive("first", a)];
+    const index = await batchIndex("closing", ...parts), old = parts[1], folder = await stage(parts);
+    const flat = await sqlArchive("flat", b, a), earlier = await batchIndex("opening", old);
+    for (const [args, digest] of [
+      [[...index.args, old.pin, old.list, "t", "--batches", ...index.lists], old.digest],
+      [[flat.pin, flat.list, ...earlier.args, "t", "--earlier-batches", ...earlier.lists], earlier.digest]
+    ] as const) {
+      const result = await invoke("--sql-history", ...args, "--bundles", folder);
+      expect(JSON.parse(result.stdout)).toMatchObject({ verified: 2,
+        continuity: { previousInventoryDigest: digest, retained: 1, added: { count: 1 } } });
+    }
+  });
+
+  it("matches indexed paired history by intent across reordered batches and checks earlier bytes", async () => {
+    const a = await historyRow("a", 1, null), b = await historyRow("b", 2, 5);
+    const before = [await pairedArchive("before1", a), await pairedArchive("before2", b)];
+    const after = [await pairedArchive("after1", b), await pairedArchive("after2", await historyRow("a", 1, 8, 4))];
+    const old = await batchIndex("before", ...before), now = await batchIndex("after", ...after);
+    const folder = await stage(after, before);
+    const args = ["--paired-history", ...now.args, ...old.args, "t", "--batches", ...now.lists,
+      "--earlier-batches", ...old.lists, "--bundles", folder];
+    expect(JSON.parse((await invoke(...args)).stdout)).toMatchObject({ verified: 2, extendedIntents: 1,
+      previousInventoryDigest: old.digest, inventoryDigest: now.digest, lateSettlements: { components: 1, actualMicroUsd: "8" } });
+    await copyFile(after[1].paths[0].aux, join(folder, "2.previous.json"));
+    await expect(invoke(...args)).rejects.toMatchObject({ code: 1, stdout: "" });
+    await writeFile(join(folder, "2.aux.json"), "truncated");
+    await expect(invoke("--diagnose-transfers", "--paired-inventory", ...now.args, "t", "--batches", ...now.lists,
+      "--bundles", folder)).rejects.toMatchObject({ code: 1, stdout: "",
+      stderr: JSON.stringify({ error: "transfer_mismatch", sqlLines: [], auxiliaryLines: [2] }) + "\n" });
+  });
+
+  it("checks the whole pinned index before diagnosing transfers and rejects linked numbered files", async () => {
+    const a = await sqlArchive("a", await settlement("a")), b = await sqlArchive("b", await settlement("b"));
+    const index = await batchIndex("ab", a, b), folder = await stage([a]);
+    const scan = (...lists: string[]) => invoke("--diagnose-transfers", "--pinned-inventory", ...index.args,
+      "t", "--batches", ...lists, "--bundles", folder);
+    await link(b.files[0], join(folder, "2.sql.json"));
+    await expect(scan(a.list, b.list)).rejects.toMatchObject({ code: 1, stdout: "",
+      stderr: JSON.stringify({ error: "transfer_mismatch", sqlLines: [2], auxiliaryLines: [] }) + "\n" });
+    for (const paths of [[a.list], [b.list, a.list], [a.list, a.list]]) {
+      await expect(scan(...paths)).rejects.toMatchObject({ code: 1, stdout: "",
+        stderr: expect.not.stringMatching(/transfer_mismatch|private-/) });
+    }
+  });
+
+  it.each(["bill", "sequence"])("rejects cross-batch %s reuse after clean transfers", async field => {
+    const a = await historyRow("a", 1, 0), b = await historyRow("b", field === "sequence" ? 1 : 3, 0);
+    if (field === "bill") b.sql.bill.reference = a.sql.bill.reference;
+    const parts = [await pairedArchive("pair1", a), await pairedArchive("pair2", b)];
+    for (const part of parts) expect(JSON.parse((await paired(part)).stdout).verified).toBe(1);
+    const index = await batchIndex("pairs", ...parts);
+    await expect(invoke("--diagnose-transfers", "--paired-inventory", ...index.args, "t", "--batches",
+      ...index.lists, "--bundles", await stage(parts))).rejects.toMatchObject({ code: 1, stdout: "",
+      stderr: "Unreadable or invalid evidence input\n" });
+  });
+
+  it("requires pinned batches and a single explicit bundle directory", async () => {
+    const tail = ["--batches", "list", "--bundles", "folder"];
+    const usage = { code: 2, stdout: "", stderr: expect.stringContaining("Usage:") };
+    await expect(invoke("--inventory", "index", "t", ...tail)).rejects.toMatchObject(usage);
+    for (const args of [tail.slice(0, 2), tail.slice(2), ["--batches", ...tail.slice(2)], [...tail, "extra"],
+      ["--earlier-batches", "old", ...tail.slice(2)], ["--batches", ...Array(11).fill("part"), ...tail.slice(2)]]) {
+      await expect(invoke("--pinned-inventory", "pin", "index", "t", ...args)).rejects.toMatchObject(usage);
+    }
+  });
 
   it("checks an ordered inventory with exact totals and no partial success", async () => {
     const list = join(dir, "inventory.jsonl"), paths: string[] = [], lines: string[] = [];
