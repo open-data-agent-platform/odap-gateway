@@ -343,7 +343,8 @@ copy pass. Keep the directory private and unchanged throughout the check.
 Supply an active owner principal **as recorded in that tenant's snapshot**.
 This is a scope check, not authentication or a check of current permissions.
 
-One read-only transaction covers all 1 to 100 listed intents. For each,
+One read-only transaction covers the entire list (1 to 100 intents) or
+[indexed set of lists](#verify-multiple-snapshot-batches). For each,
 the command runs the normal settled export and checks the canonical digest,
 exact audience (including null) and unique contract, reservation and bill
 bindings. It does not write bundles, migrate, repair, dispatch or contact a
@@ -386,6 +387,46 @@ For example, if line 1 is a new receipt and line 2 was retained, a missing
 line 2 is reported in `retainedMismatchLines` even if it was line 1 earlier.
 This mode does not require model or tool tables and accepts no budget flags.
 
+### Verify multiple snapshot batches
+
+For more than 100 receipts, give the snapshot command a pinned **index**
+and the ordered paths to its lists. The command checks the whole set in
+one transaction per copy. Do not add up independent per-list coverage
+or budget results.
+
+1. At capture time, retain 1 to 10 ordinary inventories. Each contains
+   1 to 100 distinct intents and is at most 65,536 bytes. Use three fields
+   for SQL or four for paired evidence throughout the set.
+2. Write an index with one inventory digest per line, in order. Each line
+   is `sha256:` followed by the 64 lowercase hex digits of the SHA-256 of
+   that inventory's exact bytes. Use UTF-8 without a BOM, LF or CRLF, an
+   optional final newline and no paths, spaces or empty lines.
+3. Retain the SHA-256 of the **exact index bytes** in an independent
+   pin file, using the same `sha256:` format. Never reconstruct the
+   expected pin from restored data.
+
+```sh
+node dist/evidence/scripts/check-settled-snapshot.js restored.db set.sha256 set.index TENANT OWNER \
+  --batches first.jsonl second.jsonl --coverage
+node dist/evidence/scripts/check-settled-snapshot.js --sql-history end.db end.sha256 end.index \
+  start.db start.sha256 start.index TENANT OWNER \
+  --batches a.jsonl b.jsonl c.jsonl --earlier-batches old-a.jsonl old-b.jsonl --coverage
+```
+
+Use either batch option independently. A side without its batch option
+still takes an ordinary inventory and pin. Supply current files first,
+then earlier files (history only), then any coverage or budget policy.
+All snapshot modes accept current batches. SQL history may grow; paired
+history requires the same intents. Batch boundaries and order may change
+between copies. A duplicate intent across lists, an omitted file or a
+digest mismatch in the index or its lists exits 2 without a partial report.
+
+For a batched copy, `inventoryDigest` covers the index. Top-level line
+numbers refer to the concatenated lists in index order. Each entry in
+`batches` gives its global `firstLine`, its `listed` count and its own
+one-based `mismatchLines`. For example, line 101 after a 100-row first
+list is line 1 of the second. A receipt mismatch still exits 1.
+
 ### Check tenant settlement coverage
 
 Two manifests can agree while both omit the same receipt. Append
@@ -404,8 +445,8 @@ node dist/evidence/scripts/check-settled-snapshot.js --sql-history current.db cu
 subtracts `attributedSettlements` from the number of verified SQL receipts.
 For example, a `coverage.settlementDelta` of -1 means the list has one
 fewer receipt than the tenant's attributed total, even if the omitted bill
-was zero. Equal counts do not establish archive completeness. A list is
-still limited to 100 entries; a larger total cannot reconcile with one list.
+was zero. Equal counts do not establish archive completeness. The maximum
+is 100 entries per list or 1,000 per indexed set.
 
 For an open period, inspect `coverage.attributionGaps` for pending outcomes
 or bills, missing evidence and unattributed settlements. These are not

@@ -62,6 +62,23 @@ function parseOptions(paired: boolean, [option, id, ...flags]: string[]): Option
   }
 }
 
+function parseInputs(paired: boolean, history: boolean, args: string[]) {
+  let cursor = 0;
+  function paths(flag: string) {
+    if (args[cursor] !== flag) return;
+    const start = ++cursor;
+    while (cursor < args.length && !args[cursor].startsWith("--")) cursor++;
+    return args.slice(start, cursor);
+  }
+  const batches = paths("--batches");
+  const earlierBatches = history ? paths("--earlier-batches") : undefined;
+  for (const group of [batches, earlierBatches]) {
+    if (group && (!group.length || group.some(file => !file.trim()))) return;
+  }
+  const options = parseOptions(paired, args.slice(cursor));
+  if (options) return { batches, earlierBatches, options };
+}
+
 function checkScope(db: DatabaseSync, tenant: string, owner: string, { paired, budget, coverage }: Options) {
   const tables = new Set(db.prepare("PRAGMA main.table_list").all()
     .filter(row => row.schema === "main" && row.type === "table").map(row => row.name));
@@ -152,8 +169,12 @@ function openSnapshot(input: string, inventory: Inventory, tenantId: string, pri
       const assessment = await reconcile();
       const coverage = await compareCoverage(closing);
       const requiresReview = mismatchLines.length > 0 || assessment?.requiresReview === true || coverage?.requiresReview === true;
+      const lines = ordered(mismatchLines);
+      const batches = inventory.batches?.map(({ firstLine, listed }) => ({
+        firstLine, listed, mismatchLines: lines.filter(n => n >= firstLine && n < firstLine + listed).map(n => n - firstLine + 1)
+      }));
       return { inventoryDigest, listed: entries.length, matched: entries.length - mismatchLines.length,
-        mismatchLines: ordered(mismatchLines), requiresReview, budget: assessment, coverage,
+        mismatchLines: lines, batches, requiresReview, budget: assessment, coverage,
         ...(paired && { sqlMismatchLines: ordered(sqlMismatchLines), auxiliaryMismatchLines: ordered(auxiliaryMismatchLines),
           auxiliary: mismatchLines.length ? undefined : costs.counts() }) };
     },
@@ -165,8 +186,8 @@ function openSnapshot(input: string, inventory: Inventory, tenantId: string, pri
 }
 
 async function compare(current: ReturnType<typeof openSnapshot>, inventory: Inventory, tenant: string, owner: string,
-  [input, pin, list]: string[], options: Options) {
-  const previous = await readPinnedInventory(list, pin, options.paired);
+  [input, pin, list]: string[], options: Options, earlierBatches?: string[]) {
+  const previous = await readPinnedInventory(list, pin, options.paired, earlierBatches);
   const matches = alignInventory(inventory.entries, previous.entries, options.paired);
   const earlier = openSnapshot(input, previous, tenant, owner, options);
   async function historyReport() {
@@ -218,21 +239,23 @@ async function main(args: string[]) {
   const inputs = paired || history ? args.slice(1) : args;
   const count = history ? 8 : 5;
   const fields = inputs.slice(0, count);
-  const options = parseOptions(paired, inputs.slice(count));
-  if (!options || fields.length !== count || fields.some(arg => !arg.trim() || arg.startsWith("--"))) {
+  const parsed = parseInputs(paired, history, inputs.slice(count));
+  if (!parsed || fields.length !== count || fields.some(arg => !arg.trim() || arg.startsWith("--"))) {
     console.error("Usage: check-settled-snapshot [--paired-inventory] SNAPSHOT PIN INVENTORY TENANT OWNER\n" +
       "   or: check-settled-snapshot (--sql-history | --paired-history) SNAPSHOT PIN INVENTORY OLD_SNAPSHOT OLD_PIN OLD_INVENTORY TENANT OWNER\n" +
+      "Optional pinned indexes: append [--batches LIST ...] [--earlier-batches OLD_LIST ...] before policies.\n" +
       "Append --coverage [--require-attribution] or, in paired modes only, --budget ID [--require-settled] [--reject-overrun]");
     process.exitCode = 2;
     return;
   }
   const [input, pin, list] = fields;
   const [tenant, owner] = fields.slice(-2);
-  const inventory = await readPinnedInventory(list, pin, paired);
+  const { options, batches, earlierBatches } = parsed;
+  const inventory = await readPinnedInventory(list, pin, paired, batches);
   const current = openSnapshot(input, inventory, tenant, owner, options);
   let report;
   try {
-    if (history) report = await compare(current, inventory, tenant, owner, fields.slice(3, 6), options);
+    if (history) report = await compare(current, inventory, tenant, owner, fields.slice(3, 6), options, earlierBatches);
     else {
       for (const index of inventory.entries.keys()) await current.read(index);
       report = await current.report();

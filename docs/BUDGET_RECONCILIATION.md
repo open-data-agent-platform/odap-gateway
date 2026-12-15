@@ -195,7 +195,9 @@ snapshot report emits field names, counts and flags, not amounts or IDs.
 - Exit 2 without a report covers invalid input, missing or mixed budgets,
   unavailable owner scope and unsupported snapshots. The ledger reader
   accepts at most 1,024 SQL and 1,024 auxiliary records per budget, and
-  each inventory still has a separate limit of 100 settled pairs.
+  each inventory still has a separate limit of 100 settled pairs. Use
+  [indexed snapshot batches](SETTLED_EVIDENCE.md#verify-multiple-snapshot-batches)
+  before `--budget` to reconcile up to 1,000 pairs in the same budget.
 
 Append `--require-settled` to flag pending components and/or
 `--reject-overrun` to flag recorded overruns. Both policies apply to

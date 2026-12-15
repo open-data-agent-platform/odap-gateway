@@ -2,6 +2,7 @@ import { copyFile, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/pro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, expect, it } from "vitest";
+import { openPostgresSqliteControl } from "../integrations/postgresql/sqlite-control";
 import { exportAuxiliaryCostEvidence } from "../lib/auxiliary-cost-evidence-export";
 import { reserveAuxiliaryCost, settleAuxiliaryCost } from "../lib/auxiliary-costs";
 import { prepareIntentJob } from "../lib/bigquery-job-storage";
@@ -32,6 +33,22 @@ async function inventory(entries: Row[] | Pair[] = rows, prefix = "") {
   return digest;
 }
 const run = (snapshot = "after.db", owner = "owner", tenant = "t") => check(snapshot, "pin", "inventory", tenant, owner);
+
+async function batches(groups: (Row | Pair)[][], prefix = "") {
+  const files: string[] = [], digests: string[] = [];
+  for (const group of groups) {
+    const name = prefix + "part-" + files.length;
+    const data = group.map(row => JSON.stringify(row)).join("\n") + "\n";
+    await writeFile(file(name), data);
+    files.push(name);
+    digests.push(await sha256Text(data));
+  }
+  const index = digests.join("\r\n") + "\r\n";
+  const digest = await sha256Text(index);
+  await writeFile(file(prefix + "inventory"), index);
+  await writeFile(file(prefix + "pin"), digest);
+  return { files, digest };
+}
 
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), "odap-snapshot-"));
@@ -441,6 +458,119 @@ it("keeps tenant coverage and single-budget policies mutually exclusive", async 
       .rejects.toMatchObject({ code: 2, stdout: "", stderr: expect.stringContaining("Usage:") });
   }
 });
+
+const batchCheck = (...files: string[]) => check("after.db", "pin", "inventory", "t", "owner", "--batches", ...files);
+
+it("reconciles 101 actual receipts across two pinned batches and one tenant snapshot", async () => {
+  const path = file("many-live.db");
+  await copyFile(file("after.db"), path);
+  const { db, close } = openPostgresSqliteControl(path);
+  const owner = { db, tenantId: "t", principalId: "owner" };
+  const all = [...rows];
+  const sql = (query: string, ...args: string[]) => db.prepare(query).bind(...args).run();
+  try {
+    for (let n = 3; n <= 101; n++) {
+      const id = "i" + n, contract = "c" + n, reservationId = "s" + n;
+      await sql(`INSERT INTO approval_contracts(tenant_id,id,release_id,payload,created_by)
+        SELECT tenant_id,?,release_id,json_set(payload,'$.id',?,'$.reservationId',?),'owner'
+        FROM approval_contracts WHERE id='c'`, contract, contract, reservationId);
+      await sql(`INSERT INTO execution_intents(tenant_id,id,contract_id,budget_id,reservation_id,principal_id,action_digest,reserved_units)
+        SELECT tenant_id,?,?,budget_id,?,principal_id,action_digest,0 FROM execution_intents WHERE id='i'`, id, contract, reservationId);
+      await prepareIntentJob(owner, id, { BIGQUERY_PROJECT_ID: "demo-project", BIGQUERY_LOCATION: "US" });
+      await sql("INSERT INTO dispatch_claims(tenant_id,intent_id,claimed_by,maximum_bytes_billed) VALUES('t',?,'owner',1024)", id);
+      await sql("INSERT INTO bigquery_terminal_observations(tenant_id,intent_id,outcome,observed_by,has_bytes) VALUES('t',?,'failed','owner',0)", id);
+      await reconcileBigQueryBill(owner, id, async key => ({ ...key, reference: "fixture:" + id,
+        status: "final", unit: "micro-USD", amount: 0 }));
+      const receipt = await exportSettledEvidence(owner, id);
+      if (!receipt) throw new Error("Missing batch fixture");
+      all.push([id, receipt.digest, null]);
+    }
+  } finally { close(); }
+  await jobSqlite(path, "run", "VACUUM INTO ?", [file("many.db")]);
+  const { digest, files } = await batches([all.slice(0, 100), all.slice(100)]);
+  const before = await readFile(file("many.db"));
+  const result = await check("many.db", "pin", "inventory", "t", "owner", "--batches", ...files,
+    "--coverage", "--require-attribution");
+  expect(JSON.parse(result.stdout)).toMatchObject({ inventoryDigest: digest, listed: 101, matched: 101,
+    batches: [{ firstLine: 1, listed: 100, mismatchLines: [] }, { firstLine: 101, listed: 1, mismatchLines: [] }],
+    coverage: { counts: { attributedSettlements: 101 }, settlementDelta: 0 }, archiveCompletenessVerified: false });
+  expect((await readFile(file("many.db"))).equals(before)).toBe(true);
+  await inventory(all.slice(0, 100));
+  expect((await review(coverage("many.db"))).coverage.settlementDelta).toBe(-1);
+}, 60000);
+
+it("maps global mismatches to one-based batch lines without disclosing filenames", async () => {
+  const { files } = await batches([[rows[1]], [rows[0], ["absent", rows[0][1], null]]]);
+  const report = await review(batchCheck(...files, "--coverage"));
+  expect(report).toMatchObject({ matched: 2, mismatchLines: [3],
+    batches: [{ firstLine: 1, listed: 1, mismatchLines: [] }, { firstLine: 2, listed: 2, mismatchLines: [2] }] });
+  expect(report).not.toHaveProperty("coverage");
+  expect(JSON.stringify(report)).not.toMatch(/part-|absent|fixture|owner|\.db/);
+});
+
+it("allows SQL history to grow from a single list into reordered batches", async () => {
+  await inventory([rows[0]], "old-");
+  const { files } = await batches([[rows[1]], [rows[0]]]);
+  const report = JSON.parse((await coverageBatchHistory("before.db", ...files, "--coverage")).stdout);
+  expect(report).toMatchObject({ matched: 2, earlier: { matched: 1 }, continuity: { retained: 1, added: { count: 1 } } });
+  expect(report.earlier).not.toHaveProperty("batches");
+});
+
+function coverageBatchHistory(old: string, ...args: string[]) {
+  return check("--sql-history", "after.db", "pin", "inventory", old, "old-pin", "old-inventory", "t", "owner",
+    "--batches", ...args);
+}
+
+it("preserves earlier batch line order and requires both index pins", async () => {
+  const current = await batches([[rows[0]], [rows[1]]]);
+  const prior = await batches([[rows[1]], [rows[0]]], "old-");
+  const verify = () => coverageBatchHistory("before.db", ...current.files, "--earlier-batches", ...prior.files);
+  const report = await review(verify());
+  expect(report.earlier).toMatchObject({ mismatchLines: [1], batches: [{ mismatchLines: [1] }, { mismatchLines: [] }] });
+  expect(report).not.toHaveProperty("continuity");
+  await writeFile(file("old-pin"), current.digest);
+  await expect(verify()).rejects.toMatchObject(invalid);
+});
+
+it("checks one budget and one append-only history across every batch", async () => {
+  const current = await batches([[late[0]], [late[1]]]);
+  const prior = await batches([[pending[1]], [pending[0]]], "old-");
+  const verify = (...flags: string[]) => check("--paired-history", "late.db", "pin", "inventory",
+    "pending.db", "old-pin", "old-inventory", "t", "owner", "--batches", ...current.files,
+    "--earlier-batches", ...prior.files, "--budget", "b", ...flags);
+  expect(JSON.parse((await verify()).stdout)).toMatchObject({ budget: { differences: [] },
+    earlier: { budget: { differences: [] } }, continuity: { lateSettlements: 1, addedComponents: 1 } });
+  expect(await review(verify("--require-settled"))).not.toHaveProperty("continuity");
+});
+
+it("rejects duplicate intent bindings across individually valid batches", async () => {
+  const { files } = await batches([[rows[0]], [rows[1], [rows[0][0], rows[1][1], "other"]]]);
+  await expect(batchCheck(...files)).rejects.toMatchObject(invalid);
+});
+
+it("binds batch order, count and exact bytes before reporting any receipts", async () => {
+  const { files } = await batches([[rows[0]], [rows[1]]]);
+  for (const paths of [[files[1], files[0]], [files[0]], [...files, "extra"]]) {
+    await expect(batchCheck(...paths)).rejects.toMatchObject(invalid);
+  }
+  await writeFile(file(files[1]), JSON.stringify(rows[1]) + "\r\n");
+  await expect(batchCheck(...files)).rejects.toMatchObject(invalid);
+  await batches([[rows[0]], [rows[1]]]);
+  await writeFile(file("pin"), await sha256Text("other index"));
+  await expect(batchCheck(...files)).rejects.toMatchObject(invalid);
+}, 15000);
+
+it("bounds both batch size and batch count and refuses misplaced flags", async () => {
+  const group = (offset: number, n: number) => Array.from({ length: n }, (_, i): Row => ["absent" + (i + offset), rows[0][1], null]);
+  const limit = await batches(Array.from({ length: 10 }, (_, i) => group(100 * i, 100)));
+  expect(await review(batchCheck(...limit.files))).toMatchObject({ listed: 1000, matched: 0 });
+  for (const groups of [[group(0, 101)], Array.from({ length: 11 }, (_, i) => group(i, 1)), [[]]]) {
+    await expect(batchCheck(...(await batches(groups)).files)).rejects.toMatchObject(invalid);
+  }
+  for (const flags of [[], ["--coverage"], ["a", "--batches", "b"], ["a", "--earlier-batches", "b"]]) {
+    await expect(batchCheck(...flags)).rejects.toMatchObject({ code: 2, stdout: "", stderr: expect.stringContaining("Usage:") });
+  }
+}, 30000);
 
 it("checks a growing SQL list against both backups without changing either copy", async () => {
   const inventoryDigest = await inventory([rows[1], rows[0]]);

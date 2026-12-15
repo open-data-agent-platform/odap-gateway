@@ -27,12 +27,11 @@ type InventoryEntry = InventoryPin & {
   file: string; auxiliary?: EvidenceFile; previous?: EvidenceFile; retained: boolean;
 };
 
-async function readInventory(path: string, paired: boolean, inventoryDigest?: string): Promise<InventoryPin[]> {
+async function readInventory(path: string, paired: boolean, inventoryDigest?: string, seen = new Set<string>()): Promise<InventoryPin[]> {
   const text = await readText(path, 65536);
   if (inventoryDigest && await sha256Text(text) !== inventoryDigest) throw new Error("Inventory checksum mismatch");
   const lines = text.replace(/\r?\n$/, "").split(/\r?\n/);
   if (lines.length > 100) throw new Error("Inventory count mismatch");
-  const seen = new Set<string>();
   return lines.map(line => {
     const entry: unknown = JSON.parse(line);
     if (!Array.isArray(entry) || entry.length !== (paired ? 4 : 3)) throw new Error("Invalid inventory");
@@ -46,9 +45,27 @@ async function readInventory(path: string, paired: boolean, inventoryDigest?: st
   });
 }
 
-export async function readPinnedInventory(list: string, pinFile: string, paired: boolean) {
+export async function readPinnedInventory(list: string, pinFile: string, paired: boolean, files?: string[]) {
   const inventoryDigest = await readPin(pinFile);
-  return { inventoryDigest, entries: await readInventory(list, paired, inventoryDigest) };
+  if (!files) return { inventoryDigest, entries: await readInventory(list, paired, inventoryDigest) };
+
+  // The pinned index names no files. Only open paths explicitly supplied
+  // by the caller, checking each digest before accepting any of its rows.
+  if (!files.length || files.length > 10) throw new Error("Invalid batch count");
+  const index = await readText(list, 1024);
+  if (await sha256Text(index) !== inventoryDigest) throw new Error("Batch index checksum mismatch");
+  const digests = index.replace(/\r?\n$/, "").split(/\r?\n/);
+  if (digests.length !== files.length || digests.some(d => !/^sha256:[0-9a-f]{64}$/.test(d))) {
+    throw new Error("Invalid batch index");
+  }
+  const seen = new Set<string>(), entries: InventoryPin[] = [];
+  const batches: { firstLine: number; listed: number }[] = [];
+  for (const [i, file] of files.entries()) {
+    const batch = await readInventory(file, paired, digests[i], seen);
+    batches.push({ firstLine: entries.length + 1, listed: batch.length });
+    entries.push(...batch);
+  }
+  return { inventoryDigest, entries, batches };
 }
 
 // Pass only canonical SQL bytes already checked by the profile verifier.
