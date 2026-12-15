@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -49,12 +49,13 @@ describe("detached REST and MCP coverage counts", () => {
   const clientRow = (id: string, kind: string, client: string) => JSON.stringify([id.repeat(64), kind, client]);
   const two = body({ recordedAttempts: 2, admitted: 2, attributedSettlements: 2 });
   const pair = [clientRow("a", "admitted", "clientA"), clientRow("b", "admitted", "clientB")];
-  async function timed(capture: string, rows: unknown[][], baseline = false, ...flags: string[]) {
+  async function timed(capture: string, rows: unknown[][], baseline: boolean | string = false, ...flags: string[]) {
     const end = join(directory, "end.json"), start = join(directory, "start.json");
     const path = join(directory, "timed.jsonl");
-    await writeFile(start, body());
+    const opening = typeof baseline === "string" ? baseline : body();
+    await writeFile(start, opening);
     await writeFile(end, capture);
-    const pins = baseline ? [body(), body(), capture, capture] : [capture, capture];
+    const pins = baseline ? [opening, opening, capture, capture] : [capture, capture];
     await writeFile(path, [JSON.stringify(pins.map(digest)), ...rows.map((fields, i) =>
       JSON.stringify([i.toString(16).padStart(64, "0"), ...fields]))].join("\n"));
     return invoke(end, end, ...(baseline ? ["--baseline", start, start] : []), "--timed-traffic", path, ...flags);
@@ -273,6 +274,74 @@ describe("detached REST and MCP coverage counts", () => {
       expect(JSON.parse(result.stdout).inventory).toMatchObject({ requiresReview: true, restDelta, mcpDelta });
     }
   });
+  it("compares only new paired outcomes in a closed timing window", async () => {
+    const { growth } = await pairs();
+    const match = await timed(two, [["admitted", "cancelled", 1, 2, 1]], one, ...growth);
+    expect(JSON.parse(match.stdout)).toMatchObject({ requiresReview: false, inventory: {
+      outcomes: { cancelled: 2 }, continuity: { added: { outcomes: { cancelled: 1 } } },
+      timedOutcomeScope: "window-additions", timedOutcomeDifferences: [] } });
+    for (const outcome of ["failed", "pending"]) {
+      const result = await timed(two, [["admitted", outcome, 1, outcome === "pending" ? null : 2, 1]],
+        one, ...growth).catch(e => e);
+      expect(result.code).toBe(1);
+      expect(JSON.parse(result.stdout)).toMatchObject({ countsMatch: true, requiresReview: true,
+        traffic: { requiresReview: false }, inventory: { requiresReview: true,
+          timedOutcomeScope: "window-additions", timedOutcomeDifferences:
+            outcome === "failed" ? ["failed", "cancelled"] : ["cancelled", "pending"] } });
+    }
+  });
+
+  it("uses the SQL history addition for timed client comparisons despite unrelated traffic findings", async () => {
+    const { earlier, current } = await pairs();
+    async function pins(group: typeof current) {
+      const list = group.list + ".sql-only";
+      const rows = await Promise.all(group.paths.map(async p =>
+        JSON.stringify([p.id, digest(await readFile(p.sql, "utf8")), null])));
+      const text = rows.join("\n") + "\n";
+      await writeFile(list, text);
+      await writeFile(list + ".pin", digest(text));
+      return [list + ".pin", list];
+    }
+    const args = ["--sql-history", ...await pins(current), ...await pins(earlier), "t", ...current.paths.map(p => p.sql)];
+    const result = await byClient(two, [measured("a", "clientA", "admitted", "succeeded", 10, 22, 1),
+      measured("b", "clientB", "otherRefusals", "notAdmitted", 1, null, 1)], one, ...args).catch(e => e);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({ requiresReview: true, traffic: { requiresReview: true,
+      clients: { withoutAdmissions: ["clientB"] } }, inventory: { requiresReview: true,
+      timedOutcomeScope: "window-additions", timedOutcomeDifferences: ["succeeded", "cancelled"] } });
+    expect(result.stdout).not.toMatch(/private-|MicroUsd|intentId|tenantId/);
+  });
+
+  it("withholds outcome comparison across carryover, incomplete coverage and unmatched admissions", async () => {
+    const { growth, strict } = await pairs();
+    const pending = body({ recordedAttempts: 2, admitted: 2, attributedSettlements: 1, pendingBilling: 1 });
+    const partial = body({ recordedAttempts: 3, admitted: 3, attributedSettlements: 2, missingEvidence: 1 });
+    const failure = ["admitted", "failed", 0, 1, 2], refusal = ["otherRefusals", "notAdmitted", 1, null, 1];
+    for (const [start, end, rows, files, code] of [
+      [pending, two, [refusal], growth, 0], [pending, partial, [failure], growth, 0],
+      [one, partial, [failure, failure], growth, 0], [one, two, [failure, failure], growth, 1],
+      [body(), two, [failure, failure], growth, 1], [admitted, two, [failure], growth, 1],
+      [pending, two, [failure], growth, 1], [one, one, [refusal], strict, 0]
+    ] as const) {
+      const result = await timed(end, [...rows], start, ...files).catch(e => e);
+      expect(result.code ?? 0).toBe(code);
+      expect(JSON.parse(result.stdout).inventory).toMatchObject({ timedOutcomeScope: null, timedOutcomeDifferences: null });
+    }
+  });
+
+  it("requires both closing captures to agree with the full admission count for window outcomes", async () => {
+    const { baseline, growth } = await pairs();
+    const partial = body({ recordedAttempts: 3, admitted: 3, attributedSettlements: 2, pendingOutcome: 1 });
+    for (const [rest, mcp] of [[two, partial], [partial, two]]) {
+      const pins = JSON.stringify([one, one, rest, mcp].map(digest));
+      const observation = JSON.stringify(["b".repeat(64), "admitted", "failed", 9, 10, 1]);
+      await writeFile(join(directory, "recent"), [pins, observation].join("\n"));
+      const result = await compare(rest, mcp, ...baseline, "--timed-traffic", "recent", ...growth).catch(e => e);
+      expect(result.code).toBe(1);
+      expect(JSON.parse(result.stdout)).toMatchObject({ countsMatch: false, requiresReview: true,
+        inventory: { restDelta: 0, mcpDelta: 0, timedOutcomeScope: null, timedOutcomeDifferences: null } });
+    }
+  });
   it("checks timed outcomes for fully attributed cumulative admissions only", async () => {
     const flags = await archive();
     const rows = [["admitted", "succeeded", 5, 9, 1]];
@@ -282,7 +351,7 @@ describe("detached REST and MCP coverage counts", () => {
       timedOutcomeDifferences: ["succeeded", "cancelled"], requiresReview: true } });
     const match = await timed(settled, [["admitted", "cancelled", 0, 0, 1],
       ["missingReleaseRefusals", "notAdmitted", 1, null, 1]], false, ...flags);
-    expect(JSON.parse(match.stdout).inventory.timedOutcomeDifferences).toEqual([]);
+    expect(JSON.parse(match.stdout).inventory).toMatchObject({ timedOutcomeScope: "cumulative", timedOutcomeDifferences: [] });
     const pending = await timed(one, [["admitted", "pending", 1, null, 1]], false, ...flags).catch(e => e);
     expect(pending.code).toBe(1);
     expect(JSON.parse(pending.stdout).inventory.timedOutcomeDifferences).toContain("pending");
@@ -418,6 +487,36 @@ describe("detached REST and MCP coverage counts", () => {
       code: 2, stdout: "", stderr: "Unreadable or invalid coverage input\n" });
   });
 
+  it("separates terminal latency tails, missing durations and non-terminal observations", async () => {
+    const capture = body({ recordedAttempts: 23, admitted: 23, attributedSettlements: 22, pendingOutcome: 1 });
+    const rows = Array.from({ length: 20 }, (_, i) => ["admitted", "succeeded", i, i + 1, 2]);
+    const result = await timed(capture, [...rows, ["admitted", "failed", 300, 5001, 8],
+      ["admitted", "cancelled", null, 0, 3], ["admitted", "pending", 32, null, 2],
+      ["otherRefusals", "notAdmitted", 1, null, 5]]).catch(e => e);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout).traffic.timings).toMatchObject({ controlMs: { p95: 32, missing: 1 },
+      receiptMs: { p95: 20, missing: 0 }, byOutcome: {
+        succeeded: { controlMs: { samples: 20, p95: 18 }, receiptMs: { p95: 19 }, maxObservedConcurrency: 2 },
+        failed: { controlMs: { p95: 300, atLeast300: 1 }, receiptMs: { p95: 5001, over5000: 1 }, maxObservedConcurrency: 8 },
+        cancelled: { controlMs: { samples: 0, missing: 1, p95: null }, receiptMs: { samples: 1, missing: 0, p95: 0 } },
+        pending: { controlMs: { p95: 32 }, receiptMs: { samples: 0, missing: 0, p95: null } },
+        notAdmitted: { controlMs: { p95: 1 }, receiptMs: { samples: 0, missing: 0, p95: null } }
+      } });
+  });
+  it("keeps outcome samples separate within each timed client including unknown labels", async () => {
+    const end = body({ recordedAttempts: 4, admitted: 4, attributedSettlements: 4 });
+    const result = await byClient(end, [measured("a", "clientA", "admitted", "failed", 2, 3, 2),
+      measured("b", "clientB", "admitted", "failed", 7, null, 3),
+      measured("c", "unknown", "admitted", "cancelled", 1, 5, 1)], one).catch(e => e);
+    expect(result.code).toBe(1);
+    const traffic = JSON.parse(result.stdout).traffic;
+    expect(traffic.timings.byOutcome.failed.receiptMs).toEqual({ samples: 1, missing: 1, p95: 3, over5000: 0 });
+    expect(traffic.clients.timings).toMatchObject({
+      clientA: { byOutcome: { failed: { receiptMs: { p95: 3, missing: 0 } }, cancelled: { maxObservedConcurrency: null } } },
+      clientB: { byOutcome: { failed: { receiptMs: { p95: null, missing: 1 } } } },
+      unknown: { byOutcome: { cancelled: { receiptMs: { p95: 5 } }, failed: { controlMs: { samples: 0, p95: null } } } }
+    });
+  });
   it("reports timed traffic with inclusive receipt and exclusive control thresholds", async () => {
     const capture = body({ recordedAttempts: 20, admitted: 20, attributedSettlements: 20 });
     const rows = Array.from({ length: 19 }, () => ["admitted", "succeeded", 299, 5000, 2]);
@@ -427,6 +526,7 @@ describe("detached REST and MCP coverage counts", () => {
       controlMs: { samples: 20, missing: 0, p95: 299, atLeast300: 1 },
       receiptMs: { samples: 20, missing: 0, p95: 5000, over5000: 1 },
       outcomes: { succeeded: 19, failed: 1, cancelled: 0, pending: 0, notAdmitted: 0 },
+      byOutcome: expect.objectContaining({ failed: expect.objectContaining({ maxObservedConcurrency: 3 }) }),
       maxObservedConcurrency: 3, measurementsVerified: false
     });
   });

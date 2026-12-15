@@ -103,11 +103,13 @@ but outside this comparison. Even with `--baseline`, use the **entire closing
 inventory**: older admissions can settle inside the window.
 
 `inventory.outcomes` comes from the verified files, not the captures.
-With cumulative `--timed-traffic` or `--timed-client-traffic`, the tool also compares the outcome mix
-when both captures are fully attributed and both admission counts, observed
-admissions and verified file count agree. An observed pending admission then
-conflicts with the closed set. `inventory.timedOutcomeDifferences` lists
-differing outcomes, is empty on agreement and is null when not comparable.
+With cumulative `--timed-traffic` or `--timed-client-traffic`, the tool
+compares the outcome mix when both captures are fully attributed and both
+admission counts, observed admissions and verified file count agree.
+Then `inventory.timedOutcomeScope` is `cumulative`. An observed pending
+admission conflicts with the closed set. `inventory.timedOutcomeDifferences`
+lists differing outcomes, is empty on agreement and is null along with
+the scope when not comparable.
 
 Either nonzero delta or a differing outcome sets `inventory.requiresReview`
 and exits 1. In this mode the top-level `requiresReview` also includes
@@ -143,9 +145,21 @@ inputs or a changed or omitted earlier row exit 2 without a report.
 settlements, not charges or new admissions. Two pending jobs can settle
 without any new traffic. Omit traffic to leave bypass attempts unknown,
 or insert a windowed traffic option and its file before `--sql-history`.
-Window observations are checked separately, never compared with the
-settlement outcome mix. The optional final `--require-attribution`
-applies to the closing reports only.
+The optional final `--require-attribution` applies to the closing reports only.
+
+With timed observations and `--sql-history` or `--paired-growth`, the tool
+compares the observed outcomes to **additions only** when both boundaries
+are fully attributed, both pinned inventories match their capture counts,
+and at least one new admission was observed with as many new settlements.
+The scope is then `window-additions`. For example, with ten existing and
+two new settlements, reporting two successes when one new receipt records
+a cancellation gives `["succeeded","cancelled"]` and exit 1.
+
+An opening job still awaiting its bill can settle inside the window.
+In that case the tool leaves the outcome comparison null, even if totals
+coincide. A closing inventory alone also cannot establish which settlements
+are new. A null comparison is not agreement. Traffic and archive checks
+still run independently.
 
 ### Reuse paired SQL and cost inventories
 
@@ -257,6 +271,14 @@ receipt time covers only terminal admissions, including failures. Missing
 eligible measurements are counted separately and require review (exit 1).
 Counts at or above 300 ms control time and above 5000 ms receipt time are
 descriptive, not exit conditions. Exit 0 does not certify performance.
+The `byOutcome` field in each timing report, including each client report,
+gives the same duration and concurrency measures for `succeeded`, `failed`,
+`cancelled`, `pending` and `notAdmitted` separately. For the last two,
+receipt samples and missing counts are both zero. A slow failure can thus
+remain visible even when successes dominate the overall P95. These groups
+use the observed labels; verified files can corroborate aggregate outcome
+counts, not individual durations or client assignments.
+
 Retain hardware, workload, timing methodology and raw observations separately:
 the tool cannot verify clocks, outcomes or completeness from aggregate captures.
 

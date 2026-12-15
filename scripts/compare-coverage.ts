@@ -26,14 +26,33 @@ type Inventory = Awaited<ReturnType<typeof inventory>>;
 
 const keys = ["recordedAttempts", "admitted", "missingReleaseRefusals", ...buckets.map(([key]) => key)] as const;
 
-function timingCollector() {
-  const outcomes = { succeeded: 0, failed: 0, cancelled: 0, pending: 0, notAdmitted: 0 };
-  const control: number[] = [], receipt: number[] = [];
-  let total = 0, maxObservedConcurrency = 0;
-  function record(values: number[], value: unknown) {
-    if (value === null) return;
+const outcomeNames = ["succeeded", "failed", "cancelled", "pending", "notAdmitted"] as const;
+
+function readTiming(kind: string, [name, controlMs, receiptMs, concurrent]: unknown[]) {
+  const outcome = outcomeNames.find(value => value === name);
+  if (!outcome || (kind !== "admitted") !== (outcome === "notAdmitted") ||
+      typeof concurrent !== "number" || !Number.isSafeInteger(concurrent) || concurrent < 1)
+    throw new Error("Invalid observation");
+  const terminal = outcome !== "pending" && outcome !== "notAdmitted";
+  if (!terminal && receiptMs !== null) throw new Error("Unexpected receipt");
+  function duration(value: unknown) {
+    if (value === null) return null;
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new Error("Invalid duration");
-    values.push(value);
+    return value;
+  }
+  return { outcome, terminal, controlMs: duration(controlMs), receiptMs: duration(receiptMs), concurrent };
+}
+
+type Timing = ReturnType<typeof readTiming>;
+
+function timingDistribution(rows: Timing[]) {
+  const control: number[] = [], receipt: number[] = [];
+  let eligible = 0, peak = 0;
+  for (const row of rows) {
+    if (row.controlMs !== null) control.push(row.controlMs);
+    if (row.terminal) eligible++;
+    if (row.receiptMs !== null) receipt.push(row.receiptMs);
+    peak = Math.max(peak, row.concurrent);
   }
   function summary(values: number[], total: number) {
     values.sort((a, b) => a - b);
@@ -41,27 +60,19 @@ function timingCollector() {
       p95: values.length ? values[Math.ceil(values.length * 0.95) - 1] : null };
   }
   return {
-    add(kind: string, [outcome, controlMs, receiptMs, concurrent]: unknown[]) {
-      if (typeof outcome !== "string" || !Object.hasOwn(outcomes, outcome) ||
-          (kind !== "admitted") !== (outcome === "notAdmitted") ||
-          typeof concurrent !== "number" || !Number.isSafeInteger(concurrent) || concurrent < 1)
-        throw new Error("Invalid observation");
-      total++;
-      outcomes[outcome as keyof typeof outcomes]++;
-      maxObservedConcurrency = Math.max(maxObservedConcurrency, concurrent);
-      record(control, controlMs);
-      if (outcome === "pending" || outcome === "notAdmitted") {
-        if (receiptMs !== null) throw new Error("Unexpected receipt");
-      } else record(receipt, receiptMs);
-    },
-    report() {
-      return {
-        controlMs: { ...summary(control, total), atLeast300: control.filter(ms => ms >= 300).length },
-        receiptMs: { ...summary(receipt, total - outcomes.pending - outcomes.notAdmitted),
-          over5000: receipt.filter(ms => ms > 5000).length },
-        outcomes, maxObservedConcurrency: total ? maxObservedConcurrency : null, measurementsVerified: false
-      };
-    }
+    controlMs: { ...summary(control, rows.length), atLeast300: control.filter(ms => ms >= 300).length },
+    receiptMs: { ...summary(receipt, eligible), over5000: receipt.filter(ms => ms > 5000).length },
+    maxObservedConcurrency: rows.length ? peak : null
+  };
+}
+
+function timingReport(rows: Timing[]) {
+  const groups = outcomeNames.map(name => [name, rows.filter(row => row.outcome === name)] as const);
+  return {
+    ...timingDistribution(rows),
+    outcomes: Object.fromEntries(groups.map(([name, group]) => [name, group.length] as const)),
+    byOutcome: Object.fromEntries(groups.map(([name, group]) => [name, timingDistribution(group)] as const)),
+    measurementsVerified: false
   };
 }
 
@@ -81,10 +92,11 @@ const trafficModes = ["--traffic", "--client-traffic", "--timed-traffic", "--tim
 async function compareTraffic(path: string, rest: Inventory, mcp: Inventory, mode: string, opening?: Opening) {
   const combined = mode === "--timed-client-traffic";
   const byClient = combined || mode === "--client-traffic";
-  const collector = combined || mode === "--timed-traffic" ? timingCollector() : undefined;
-  const perClient = combined ? { clientA: timingCollector(), clientB: timingCollector(), unknown: timingCollector() } : undefined;
+  const samples: Timing[] | undefined = combined || mode === "--timed-traffic" ? [] : undefined;
+  const perClient: Record<"clientA" | "clientB" | "unknown", Timing[]> | undefined =
+    combined ? { clientA: [], clientB: [], unknown: [] } : undefined;
   const timingOffset = byClient ? 3 : 2;
-  const fields = timingOffset + (collector ? 4 : 0);
+  const fields = timingOffset + (samples ? 4 : 0);
   const text = await readEvidenceText(path, 1024 * 1024);
   const lines = text.replace(/\r?\n$/, "").split(/\r?\n/);
   if (lines.length < 2 || lines.length > 10001) throw new Error("Invalid traffic size");
@@ -98,23 +110,24 @@ async function compareTraffic(path: string, rest: Inventory, mcp: Inventory, mod
   for (const line of lines.slice(1)) {
     const entry: unknown = JSON.parse(line);
     if (!Array.isArray(entry) || entry.length !== fields) throw new Error("Invalid traffic entry");
-    if (collector && JSON.stringify(entry) !== line) throw new Error("Ambiguous timing");
+    if (samples && JSON.stringify(entry) !== line) throw new Error("Ambiguous timing");
     const [id, kind, client]: unknown[] = entry;
     if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id) || seen.has(id) ||
         typeof kind !== "string" || !Object.hasOwn(counts, kind)) throw new Error("Invalid traffic classification");
     seen.add(id);
     const category = kind as keyof typeof counts;
     counts[category]++;
-    const measurements = collector && entry.slice(timingOffset);
-    if (measurements) collector.add(kind, measurements);
+    const measurement = samples && readTiming(kind, entry.slice(timingOffset));
+    if (measurement) samples.push(measurement);
     if (byClient) {
       if (client !== "clientA" && client !== "clientB" && client !== "unknown") throw new Error("Invalid client");
       cohorts[client][category]++;
-      if (measurements && perClient) perClient[client].add(kind, measurements);
+      if (measurement && perClient) perClient[client].push(measurement);
     }
   }
   const clients = byClient ? { ...cohorts, independenceVerified: false,
-    timings: perClient && { clientA: perClient.clientA.report(), clientB: perClient.clientB.report(), unknown: perClient.unknown.report() },
+    timings: perClient && { clientA: timingReport(perClient.clientA), clientB: timingReport(perClient.clientB),
+      unknown: timingReport(perClient.unknown) },
     withoutAdmissions: (["clientA", "clientB"] as const).filter(key => cohorts[key].admitted === 0) } : undefined;
   const start = opening?.[0].counts;
   const delta = ({ counts: recorded }: Inventory) => {
@@ -123,7 +136,7 @@ async function compareTraffic(path: string, rest: Inventory, mcp: Inventory, mod
     return { admitted: counts.admitted - admitted, missingReleaseRefusals: counts.missingReleaseRefusals - refusals };
   };
   const restDelta = delta(rest), mcpDelta = delta(mcp);
-  const timings = collector?.report();
+  const timings = samples && timingReport(samples);
   return {
     inputDigest: "sha256:" + createHash("sha256").update(text).digest("hex"),
     baseline: opening && { restDigest: opening[0].inputDigest, mcpDigest: opening[1].inputDigest,
@@ -174,20 +187,27 @@ async function compareSettlements([pin, list, ...inputs]: string[], files: Inven
   const restDelta = verified - rest.counts.attributedSettlements;
   const mcpDelta = verified - mcp.counts.attributedSettlements;
 
-  // Only a cumulative, fully attributed cohort has a comparable outcome mix.
-  // Older admissions can settle during a window without appearing in its traffic.
   const observed = traffic?.timings?.outcomes;
-  const comparable = !traffic?.baseline && traffic?.counts.admitted === verified &&
-    restDelta === 0 && mcpDelta === 0 && rest.counts.admitted === verified && mcp.counts.admitted === verified;
-  const expected = { ...outcomes, pending: 0 };
-  const timedOutcomeDifferences = observed && comparable
+  const closed = restDelta === 0 && mcpDelta === 0 &&
+    rest.counts.admitted === verified && mcp.counts.admitted === verified;
+  // A pending opening admission could settle alongside new admissions.
+  // Compare additions only when every opening admission was already accounted for.
+  let timedOutcomeScope: "cumulative" | "window-additions" | null = null;
+  if (observed && closed) {
+    if (!traffic.baseline && traffic.counts.admitted === verified) timedOutcomeScope = "cumulative";
+    if (traffic.baseline && baseline && baseline.openingDelta === 0 && traffic.baseline.admitted === retained &&
+        baseline.added.count > 0 && traffic.counts.admitted === baseline.added.count)
+      timedOutcomeScope = "window-additions";
+  }
+  const expected = { ...(baseline ? baseline.added.outcomes : outcomes), pending: 0 };
+  const timedOutcomeDifferences = observed && timedOutcomeScope
     ? (["succeeded", "failed", "cancelled", "pending"] as const).filter(key => observed[key] !== expected[key])
     : null;
   return {
     scope: "closing-attributed-settlements", inventoryDigest, verified, outcomes, restDelta, mcpDelta,
     auxiliary: auxiliary && { recordedComponents: auxiliary.recordedComponents, settledComponents: auxiliary.settledComponents,
       pendingComponents: auxiliary.pendingComponents, intentsWithPendingComponents: auxiliary.intentsWithPendingComponents },
-    continuity: baseline, timedOutcomeDifferences, batches, earlierBatches,
+    continuity: baseline, timedOutcomeScope, timedOutcomeDifferences, batches, earlierBatches,
     requiresReview: Boolean(restDelta || mcpDelta || baseline?.openingDelta || timedOutcomeDifferences?.length),
     archiveCompletenessVerified: false, issuerAuthenticated: false
   };
