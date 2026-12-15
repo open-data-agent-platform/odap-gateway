@@ -3,10 +3,13 @@ import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { D1Database, D1PreparedStatement } from "../lib/d1";
 import { readBudgetReconciliation } from "../lib/budget-reconciliation";
+import { validReport } from "../lib/coverage-inspection";
+import { readEvidenceCoverage } from "../lib/evidence-coverage";
 import { exportSettledEvidence } from "../lib/settled-evidence-export";
 import { exportAuxiliaryCostEvidence } from "../lib/auxiliary-cost-evidence-export";
 import { AuxiliaryCostHistory } from "./auxiliary-cost-history";
 import { budgetInventory } from "./budget-inventory";
+import { attributionGaps, counterRegressions } from "./coverage-policy";
 import { alignInventory, AuxiliaryInventoryBindings, readPinnedInventory, SqlInventoryBindings } from "./settled-inventory";
 
 function invalid(): never { throw new Error("Invalid snapshot"); }
@@ -28,7 +31,7 @@ function standalone(path: string) {
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
 }
 
-// Only the exporters and the budget reader supply SQL. Reuse their
+// Only the exporters and the ledger readers supply SQL. Reuse their
 // statements within this copy's read transaction.
 function exportReader(db: DatabaseSync): D1Database {
   const statements = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
@@ -46,12 +49,24 @@ function exportReader(db: DatabaseSync): D1Database {
 }
 
 type BudgetPolicy = { id: string; requireSettled: boolean; rejectOverrun: boolean };
-type Options = { paired: boolean; budget?: BudgetPolicy };
+type Options = { paired: boolean; budget?: BudgetPolicy; coverage?: "compare" | "require-attribution" };
 
-function checkScope(db: DatabaseSync, tenant: string, owner: string, { paired, budget }: Options) {
+function parseOptions(paired: boolean, [option, id, ...flags]: string[]): Options | undefined {
+  if (option === undefined) return { paired };
+  if (option === "--coverage" && !flags.length && (id === undefined || id === "--require-attribution")) {
+    return { paired, coverage: id ? "require-attribution" : "compare" };
+  }
+  if (paired && option === "--budget" && id && !id.startsWith("--") && /^[A-Za-z0-9_-]{1,128}$/.test(id) &&
+      new Set(flags).size === flags.length && flags.every(flag => flag === "--require-settled" || flag === "--reject-overrun")) {
+    return { paired, budget: { id, requireSettled: flags.includes("--require-settled"), rejectOverrun: flags.includes("--reject-overrun") } };
+  }
+}
+
+function checkScope(db: DatabaseSync, tenant: string, owner: string, { paired, budget, coverage }: Options) {
   const tables = new Set(db.prepare("PRAGMA main.table_list").all()
     .filter(row => row.schema === "main" && row.type === "table").map(row => row.name));
   if (budget && !tables.has("control_budgets")) invalid();
+  if (coverage && !tables.has("missing_release_denials")) invalid();
   for (const name of ["control_memberships", "execution_intents", "approval_contracts", "semantic_releases",
     "bigquery_job_bindings", "dispatch_claims", "evidence_receipts", "bigquery_terminal_observations",
     "bigquery_billing_evidence", "cost_settlements", "control_object_events", "delegated_admissions",
@@ -83,6 +98,17 @@ function openSnapshot(input: string, inventory: Inventory, tenantId: string, pri
   const totals = budget && budgetInventory(budget.id);
   const mismatchLines: number[] = [], sqlMismatchLines: number[] = [], auxiliaryMismatchLines: number[] = [];
   const { inventoryDigest, entries } = inventory;
+  async function compareCoverage(closing: boolean) {
+    if (!options.coverage) return;
+    const counts = await readEvidenceCoverage(access);
+    if (!validReport(counts)) invalid();
+    if (mismatchLines.length) return;
+    const settlementDelta = entries.length - counts.attributedSettlements;
+    const gaps = attributionGaps(counts);
+    const requireAttribution = closing && options.coverage === "require-attribution";
+    return { counts, settlementDelta, attributionGaps: gaps, requireAttribution,
+      requiresReview: settlementDelta !== 0 || (requireAttribution && gaps.length > 0) };
+  }
   async function reconcile() {
     if (!budget || !totals) return;
     const ledger = await readBudgetReconciliation(access, budget.id);
@@ -121,12 +147,13 @@ function openSnapshot(input: string, inventory: Inventory, tenantId: string, pri
         return { json: exported.json, auxiliary };
       }
     },
-    async report() {
+    async report(closing = true) {
       const ordered = (lines: number[]) => lines.sort((a, b) => a - b);
       const assessment = await reconcile();
-      const requiresReview = mismatchLines.length > 0 || assessment?.requiresReview === true;
+      const coverage = await compareCoverage(closing);
+      const requiresReview = mismatchLines.length > 0 || assessment?.requiresReview === true || coverage?.requiresReview === true;
       return { inventoryDigest, listed: entries.length, matched: entries.length - mismatchLines.length,
-        mismatchLines: ordered(mismatchLines), requiresReview, budget: assessment,
+        mismatchLines: ordered(mismatchLines), requiresReview, budget: assessment, coverage,
         ...(paired && { sqlMismatchLines: ordered(sqlMismatchLines), auxiliaryMismatchLines: ordered(auxiliaryMismatchLines),
           auxiliary: mismatchLines.length ? undefined : costs.counts() }) };
     },
@@ -142,6 +169,13 @@ async function compare(current: ReturnType<typeof openSnapshot>, inventory: Inve
   const previous = await readPinnedInventory(list, pin, options.paired);
   const matches = alignInventory(inventory.entries, previous.entries, options.paired);
   const earlier = openSnapshot(input, previous, tenant, owner, options);
+  async function historyReport() {
+    const prior = await earlier.report(false), latest = await current.report();
+    const regressedCounters = prior.coverage && latest.coverage &&
+      counterRegressions(prior.coverage.counts, latest.coverage.counts);
+    return { ...latest, earlier: prior, regressedCounters,
+      requiresReview: prior.requiresReview || latest.requiresReview || Boolean(regressedCounters?.length) };
+  }
   try {
     if (earlier.identity === current.identity) invalid();
     if (!options.paired) {
@@ -149,12 +183,11 @@ async function compare(current: ReturnType<typeof openSnapshot>, inventory: Inve
       // list may grow; do not query the earlier copy for newly listed rows.
       for (const index of previous.entries.keys()) await earlier.read(index);
       for (const index of inventory.entries.keys()) await current.read(index);
-      const prior = await earlier.report(), latest = await current.report();
-      const requiresReview = prior.requiresReview || latest.requiresReview;
+      const report = await historyReport();
       const retained = previous.entries.length;
-      return { ...latest, earlier: prior, requiresReview, ...(requiresReview ? {
-        retainedMismatchLines: latest.mismatchLines.filter(line => matches[line - 1]),
-        addedMismatchLines: latest.mismatchLines.filter(line => !matches[line - 1])
+      return { ...report, ...(report.requiresReview ? {
+        retainedMismatchLines: report.mismatchLines.filter(line => matches[line - 1]),
+        addedMismatchLines: report.mismatchLines.filter(line => !matches[line - 1])
       } : { continuity: { retained, added: { count: matches.length - retained } } }) };
     }
     const history = new AuxiliaryCostHistory();
@@ -170,10 +203,9 @@ async function compare(current: ReturnType<typeof openSnapshot>, inventory: Inve
         if (match.pin.auxiliaryDigest !== inventory.entries[index].auxiliaryDigest) extendedIntents++;
       }
     }
-    const prior = await earlier.report(), latest = await current.report();
-    const requiresReview = prior.requiresReview || latest.requiresReview;
-    const changes = prior.mismatchLines.length || latest.mismatchLines.length ? undefined : history.report();
-    return { ...latest, earlier: prior, requiresReview, continuity: !requiresReview && changes ? {
+    const report = await historyReport();
+    const changes = report.earlier.mismatchLines.length || report.mismatchLines.length ? undefined : history.report();
+    return { ...report, continuity: !report.requiresReview && changes ? {
       history: changes.history, extendedIntents, lateSettlements: changes.lateSettlements.components,
       addedComponents: changes.addedComponents.recorded, addedSettled: changes.addedComponents.settled
     } : undefined };
@@ -186,22 +218,17 @@ async function main(args: string[]) {
   const inputs = paired || history ? args.slice(1) : args;
   const count = history ? 8 : 5;
   const fields = inputs.slice(0, count);
-  const [option, id, ...flags] = inputs.slice(count);
-  if (fields.length !== count || fields.some(arg => !arg.trim() || arg.startsWith("--")) ||
-      (option !== undefined && (!paired || option !== "--budget" || !id || id.startsWith("--") ||
-        !/^[A-Za-z0-9_-]{1,128}$/.test(id) || new Set(flags).size !== flags.length ||
-        flags.some(flag => flag !== "--require-settled" && flag !== "--reject-overrun")))) {
+  const options = parseOptions(paired, inputs.slice(count));
+  if (!options || fields.length !== count || fields.some(arg => !arg.trim() || arg.startsWith("--"))) {
     console.error("Usage: check-settled-snapshot [--paired-inventory] SNAPSHOT PIN INVENTORY TENANT OWNER\n" +
       "   or: check-settled-snapshot (--sql-history | --paired-history) SNAPSHOT PIN INVENTORY OLD_SNAPSHOT OLD_PIN OLD_INVENTORY TENANT OWNER\n" +
-      "Paired modes only: append --budget ID [--require-settled] [--reject-overrun]");
+      "Append --coverage [--require-attribution] or, in paired modes only, --budget ID [--require-settled] [--reject-overrun]");
     process.exitCode = 2;
     return;
   }
   const [input, pin, list] = fields;
   const [tenant, owner] = fields.slice(-2);
   const inventory = await readPinnedInventory(list, pin, paired);
-  const options: Options = { paired, budget: option === undefined ? undefined : {
-    id, requireSettled: flags.includes("--require-settled"), rejectOverrun: flags.includes("--reject-overrun") } };
   const current = openSnapshot(input, inventory, tenant, owner, options);
   let report;
   try {

@@ -386,6 +386,43 @@ For example, if line 1 is a new receipt and line 2 was retained, a missing
 line 2 is reported in `retainedMismatchLines` even if it was line 1 earlier.
 This mode does not require model or tool tables and accepts no budget flags.
 
+### Check tenant settlement coverage
+
+Two manifests can agree while both omit the same receipt. Append
+`--coverage` to any snapshot command to compare the verified list against
+**all budgets in the tenant**, using the same read transaction and
+[attribution rules as REST and MCP](EVIDENCE_COVERAGE.md#reading-the-counts).
+For example:
+
+```sh
+node dist/evidence/scripts/check-settled-snapshot.js restored.db inventory.sha256 pins.jsonl TENANT OWNER --coverage
+node dist/evidence/scripts/check-settled-snapshot.js --sql-history current.db current.sha256 current.jsonl \
+  earlier.db earlier.sha256 earlier.jsonl TENANT OWNER --coverage --require-attribution
+```
+
+`coverage.counts` contains the recorded attempt counts. The command
+subtracts `attributedSettlements` from the number of verified SQL receipts.
+For example, a `coverage.settlementDelta` of -1 means the list has one
+fewer receipt than the tenant's attributed total, even if the omitted bill
+was zero. Equal counts do not establish archive completeness. A list is
+still limited to 100 entries; a larger total cannot reconcile with one list.
+
+For an open period, inspect `coverage.attributionGaps` for pending outcomes
+or bills, missing evidence and unattributed settlements. These are not
+attributed receipts. Append `--require-attribution` after `--coverage`
+to require a nonempty, fully attributed **closing** set of admissions.
+An opening bill may settle later. Refusals are not admissions. This option
+does not check model or tool settlement status. Run a separate
+[budget check](BUDGET_RECONCILIATION.md#check-a-restored-budget) for that;
+`--coverage` and `--budget` cannot be combined.
+
+In history mode check `earlier.coverage` as well as `coverage`. A nonzero
+delta in either copy, a failed closing policy, or a decrease in admissions
+or missing-release refusals (`regressedCounters`) exits 1 and suppresses
+`continuity`. If any pin fails to reproduce, that copy has no coverage
+comparison and no counter regression check runs. Invalid inputs or an
+unavailable coverage table exit 2 without a report.
+
 ### Recover model and tool costs alongside SQL
 
 For schema 0033 or later, use the same offline precautions with a

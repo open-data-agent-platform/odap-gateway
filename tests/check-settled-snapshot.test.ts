@@ -8,6 +8,7 @@ import { prepareIntentJob } from "../lib/bigquery-job-storage";
 import { reconcileBigQueryBill } from "../lib/bigquery-billing";
 import { sha256Text } from "../lib/control-objects";
 import { exportSettledEvidence } from "../lib/settled-evidence-export";
+import { recordMissingReleaseDenial } from "../lib/preapproval-denial";
 import { bill, reservation } from "./fixtures/auxiliary-cost-cases";
 import { delegationFixture } from "./fixtures/delegation";
 import { buildDetachedVerifier } from "./fixtures/detached-verifier";
@@ -123,15 +124,19 @@ it("detects an omitted zero model bill by count alone", async () => {
     "model.recorded", "model.settled"]);
 });
 
-it("finds an unlisted zero SQL hold with every pinned pair still present", async () => {
-  await inventory(final);
-  const path = file("zero.db");
-  await copyFile(file("final.db"), path);
+async function addZeroHold(path: string, budgetId = "b") {
   await jobSqlite(path, "run", `INSERT INTO approval_contracts(tenant_id,id,release_id,payload,created_by)
     SELECT tenant_id,'c3',release_id,json_set(payload,'$.id','c3','$.reservationId','s3'),'owner'
     FROM approval_contracts WHERE id='c'`);
   await jobSqlite(path, "run", `INSERT INTO execution_intents(tenant_id,id,contract_id,budget_id,reservation_id,principal_id,action_digest,reserved_units)
-    SELECT tenant_id,'i3','c3',budget_id,'s3',principal_id,action_digest,0 FROM execution_intents WHERE id='i'`);
+    SELECT tenant_id,'i3','c3',?,'s3',principal_id,action_digest,0 FROM execution_intents WHERE id='i'`, [budgetId]);
+}
+
+it("finds an unlisted zero SQL hold with every pinned pair still present", async () => {
+  await inventory(final);
+  const path = file("zero.db");
+  await copyFile(file("final.db"), path);
+  await addZeroHold(path);
   expect(await review(budget(path))).toMatchObject({ matched: 2, mismatchLines: [],
     budget: { consistent: true, pendingComponents: 1, differences: ["sql.recorded", "sql.pending"] } });
 });
@@ -297,6 +302,145 @@ it("requires both independent pins, the same SQL bindings and real auxiliary tab
   await jobSqlite(path, "run", "CREATE VIEW auxiliary_cost_settlements AS SELECT * FROM saved_costs");
   await expect(paired(path)).rejects.toMatchObject(invalid);
 }, 15000);
+
+const coverage = (snapshot: string, ...flags: string[]) =>
+  check(snapshot, "pin", "inventory", "t", "owner", "--coverage", ...flags);
+const coverageHistory = (current: string, earlier: string, ...flags: string[]) =>
+  check("--sql-history", current, "pin", "inventory", earlier, "old-pin", "old-inventory", "t", "owner", "--coverage", ...flags);
+
+it("exposes a shared omission even when both SQL inventories reproduce every pin", async () => {
+  await inventory([rows[0]]);
+  await inventory([rows[0]], "old-");
+  expect(JSON.parse((await sqlHistory("late.db", "after.db")).stdout)).toHaveProperty("continuity");
+  const result = await review(coverageHistory("late.db", "after.db"));
+  const partial = { matched: 1, mismatchLines: [], requiresReview: true, coverage: {
+    counts: { attributedSettlements: 2 }, settlementDelta: -1, attributionGaps: [], requiresReview: true } };
+  expect(result).toMatchObject({ ...partial, earlier: partial, regressedCounters: [] });
+  expect(result).not.toHaveProperty("continuity");
+  expect(JSON.stringify(result)).not.toMatch(/\.db|fixture|intentId|tenantId|owner|budgetId|MicroUsd/);
+});
+
+it("detects an opening-only coverage gap with a complete closing inventory", async () => {
+  await inventory();
+  await inventory([rows[0]], "old-");
+  const report = await review(coverageHistory("late.db", "after.db"));
+  expect(report).toMatchObject({ matched: 2, coverage: { settlementDelta: 0, requiresReview: false },
+    earlier: { coverage: { settlementDelta: -1, requiresReview: true } } });
+  expect(report).not.toHaveProperty("continuity");
+});
+
+it("requires attribution at closing only and allows a pending opening bill to settle", async () => {
+  await inventory([rows[0]]);
+  const pendingReport = { counts: { admitted: 2, pendingBilling: 1, attributedSettlements: 1 },
+    settlementDelta: 0, attributionGaps: ["pendingBilling"] };
+  expect(JSON.parse((await coverage("before.db")).stdout).coverage).toMatchObject({
+    ...pendingReport, requireAttribution: false, requiresReview: false });
+  expect((await review(coverage("before.db", "--require-attribution"))).coverage).toMatchObject({
+    ...pendingReport, requireAttribution: true, requiresReview: true });
+  await inventory([rows[0]], "old-");
+  await inventory([rows[1], rows[0]]);
+  const report = JSON.parse((await coverageHistory("after.db", "before.db", "--require-attribution")).stdout);
+  expect(report).toMatchObject({ requiresReview: false, regressedCounters: [],
+    earlier: { coverage: { ...pendingReport, requireAttribution: false } },
+    coverage: { requireAttribution: true, settlementDelta: 0, attributionGaps: [] },
+    continuity: { retained: 1, added: { count: 1 } } });
+});
+
+it("separates refusals by tenant and flags lost refusals despite equal settlement counts", async () => {
+  await inventory();
+  await inventory(rows, "old-");
+  const path = file("denials.db");
+  await copyFile(file("after.db"), path);
+  await jobSqlite(path, "run", "INSERT INTO control_tenants VALUES('other','Other')");
+  await jobSqlite(path, "run", "INSERT INTO control_memberships VALUES('other','owner','owner',1)");
+  for (const tenantId of ["t", "other"]) {
+    await recordMissingReleaseDenial({ db: jobTransactionalDatabase(() => path), tenantId, principalId: "owner" },
+      "deny", "agent", "absent", { target: "orders", metricId: "revenue", parameters: {} });
+  }
+  const before = await readFile(path);
+  const result = JSON.parse((await coverage(path, "--require-attribution")).stdout);
+  expect(result.coverage).toMatchObject({ counts: { recordedAttempts: 3, admitted: 2, missingReleaseRefusals: 1 },
+    settlementDelta: 0, attributionGaps: [], requiresReview: false });
+  const regression = await review(coverageHistory("after.db", path));
+  expect(regression.regressedCounters).toEqual(["missingReleaseRefusals"]);
+  expect(regression).not.toHaveProperty("continuity");
+  expect((await readFile(path)).equals(before)).toBe(true);
+}, 15000);
+
+it("detects lost admissions separately from missing receipt evidence", async () => {
+  await inventory();
+  await inventory(rows, "old-");
+  const path = file("gap.db");
+  await copyFile(file("after.db"), path);
+  await addZeroHold(path);
+  expect((await review(coverage(path, "--require-attribution"))).coverage).toMatchObject({
+    settlementDelta: 0, attributionGaps: ["missingEvidence"] });
+  const report = await review(coverageHistory("after.db", path));
+  expect(report).toMatchObject({ regressedCounters: ["admitted"], earlier: { coverage: { settlementDelta: 0 } } });
+  expect(report).not.toHaveProperty("continuity");
+});
+
+it("counts an unlisted zero bill in another budget even when the selected budget balances", async () => {
+  const path = file("two-budgets.db");
+  await copyFile(file("after.db"), path);
+  await jobSqlite(path, "run", "INSERT INTO control_budgets(tenant_id,id,limit_units) VALUES('t','second',100)");
+  await addZeroHold(path, "second");
+  const owner = { db: jobTransactionalDatabase(() => path), tenantId: "t", principalId: "owner" };
+  await prepareIntentJob(owner, "i3", { BIGQUERY_PROJECT_ID: "demo-project", BIGQUERY_LOCATION: "US" });
+  await jobSqlite(path, "run", `INSERT INTO dispatch_claims(tenant_id,intent_id,claimed_by,maximum_bytes_billed)
+    VALUES('t','i3','owner',1024)`);
+  await jobSqlite(path, "run", `INSERT INTO bigquery_terminal_observations(tenant_id,intent_id,outcome,observed_by,has_bytes)
+    VALUES('t','i3','cancelled','owner',0)`);
+  await reconcileBigQueryBill(owner, "i3", async key => ({ ...key, reference: "fixture:i3",
+    status: "final", unit: "micro-USD", amount: 0 }));
+  await inventory(empty);
+  expect(JSON.parse((await budget(path)).stdout).requiresReview).toBe(false);
+  const report = await review(check("--paired-inventory", path, "pin", "inventory", "t", "owner", "--coverage"));
+  expect(report).toMatchObject({ matched: 2, coverage: { counts: { attributedSettlements: 3 }, settlementDelta: -1 } });
+}, 30000);
+
+it("checks paired snapshots across the tenant without treating model holds as pending SQL", async () => {
+  await inventory(late);
+  await inventory(pending, "old-");
+  const report = JSON.parse((await check("--paired-history", "late.db", "pin", "inventory",
+    "pending.db", "old-pin", "old-inventory", "t", "owner", "--coverage", "--require-attribution")).stdout);
+  expect(report).toMatchObject({ auxiliary: { pendingComponents: 1 },
+    coverage: { counts: { pendingBilling: 0, attributedSettlements: 2 }, settlementDelta: 0 },
+    earlier: { coverage: { settlementDelta: 0 } }, continuity: { lateSettlements: 1 } });
+  await inventory([late[0]]);
+  const partial = await review(check("--paired-inventory", "late.db", "pin", "inventory", "t", "owner", "--coverage"));
+  expect(partial.coverage.settlementDelta).toBe(-1);
+});
+
+it("withholds coverage comparisons for stale pins without masking the other copy", async () => {
+  await inventory();
+  await inventory(rows, "old-");
+  const report = await review(coverageHistory("after.db", "before.db"));
+  expect(report.coverage.settlementDelta).toBe(0);
+  expect(report.earlier.mismatchLines).toEqual([2]);
+  expect(report.earlier).not.toHaveProperty("coverage");
+  expect(report).not.toHaveProperty("regressedCounters");
+  expect(report).not.toHaveProperty("continuity");
+});
+
+it("refuses a replacement denial view in coverage mode", async () => {
+  await inventory();
+  const path = file("denial-view.db");
+  await copyFile(file("after.db"), path);
+  await jobSqlite(path, "run", "ALTER TABLE missing_release_denials RENAME TO saved_denials");
+  await jobSqlite(path, "run", "CREATE VIEW missing_release_denials AS SELECT * FROM saved_denials");
+  await expect(coverage(path)).rejects.toMatchObject(invalid);
+});
+
+it("keeps tenant coverage and single-budget policies mutually exclusive", async () => {
+  await inventory(late);
+  for (const flags of [["--require-attribution"], ["--coverage", "--coverage"], ["--coverage", "--unknown"],
+    ["--coverage", "--require-attribution", "--require-attribution"], ["--coverage", "--budget", "b"],
+    ["--budget", "b", "--coverage"], ["--coverage", "--require-settled"]]) {
+    await expect(check("--paired-inventory", "late.db", "pin", "inventory", "t", "owner", ...flags))
+      .rejects.toMatchObject({ code: 2, stdout: "", stderr: expect.stringContaining("Usage:") });
+  }
+});
 
 it("checks a growing SQL list against both backups without changing either copy", async () => {
   const inventoryDigest = await inventory([rows[1], rows[0]]);

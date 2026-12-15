@@ -108,6 +108,10 @@ authenticity or archive completeness.
 
 ### Check coverage at two boundaries
 
+For two standalone SQLite backups, the [snapshot coverage check](SETTLED_EVIDENCE.md#check-tenant-settlement-coverage)
+reads each tenant inventory from its own backup alongside the receipts.
+It does not require saved REST or MCP responses or detached bundles.
+
 Combine `--baseline` with [two pinned SQL inventories](SETTLED_EVIDENCE.md#check-a-growing-sql-inventory)
 to check both snapshots and the retention of every earlier settlement:
 

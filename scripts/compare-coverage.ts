@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { buckets, validReport } from "../lib/coverage-inspection";
+import { attributionGaps, counterRegressions } from "./coverage-policy";
 import { readEvidenceText } from "./evidence-input";
 import { loadInventory, verifyInventory } from "./settled-inventory";
 
@@ -22,11 +23,6 @@ async function inventory(path: string) {
 }
 
 type Inventory = Awaited<ReturnType<typeof inventory>>;
-
-function attributionGaps({ counts }: Inventory) {
-  if (!counts.admitted) return ["noAdmissions"];
-  return buckets.map(([key]) => key).filter(key => key !== "attributedSettlements" && counts[key] > 0);
-}
 
 const keys = ["recordedAttempts", "admitted", "missingReleaseRefusals", ...buckets.map(([key]) => key)] as const;
 
@@ -73,10 +69,8 @@ type Opening = [Inventory, Inventory];
 async function readOpening(left: string, right: string, rest: Inventory, mcp: Inventory): Promise<Opening> {
   const a = await inventory(left), b = await inventory(right);
   if (keys.some(key => a.counts[key] !== b.counts[key])) throw new Error("Baseline mismatch");
-  // Only attempt counters accumulate. Existing admissions can change outcome buckets.
   for (const { counts } of [rest, mcp]) {
-    if (counts.admitted < a.counts.admitted || counts.missingReleaseRefusals < a.counts.missingReleaseRefusals)
-      throw new Error("Counter regression");
+    if (counterRegressions(a.counts, counts).length) throw new Error("Counter regression");
   }
   return [a, b];
 }
@@ -196,7 +190,7 @@ async function main(args: string[]) {
   const traffic = mode ? await compareTraffic(args[offset + 1], rest, mcp, mode, opening) : undefined;
   const settlements = inputs && await compareSettlements(inputs, rest, mcp, traffic, history ? opening : undefined);
   const differences = keys.filter(key => rest.counts[key] !== mcp.counts[key]);
-  const gaps = strict ? { rest: attributionGaps(rest), mcp: attributionGaps(mcp) } : undefined;
+  const gaps = strict ? { rest: attributionGaps(rest.counts), mcp: attributionGaps(mcp.counts) } : undefined;
   const requiresReview = Boolean(differences.length || traffic?.requiresReview || settlements?.requiresReview ||
     gaps?.rest.length || gaps?.mcp.length);
   console.log(JSON.stringify({
