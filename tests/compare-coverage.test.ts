@@ -76,6 +76,56 @@ describe("detached REST and MCP coverage counts", () => {
     return invoke(left, right, ...flags);
   }
   const one = body({ recordedAttempts: 1, admitted: 1, attributedSettlements: 1 });
+  async function history(start: string, end: string, traffic?: string, previous = line) {
+    const [, pin, manifest, tenant, file] = await archive();
+    await writeFile(join(directory, "initial"), start);
+    await writeFile(join(directory, "prior"), previous);
+    await writeFile(join(directory, "prior-pin"), digest(previous));
+    if (traffic) await writeFile(join(directory, "observed"), traffic);
+    return compare(end, end, "--baseline", "initial", "initial", ...(traffic ? ["--traffic", "observed"] : []),
+      "--sql-history", pin, manifest, "prior-pin", "prior", tenant, file, "--require-attribution");
+  }
+  it("compares both SQL history boundaries without requiring traffic or disclosing charges", async () => {
+    const result = await history(one, one);
+    expect(result.stdout).not.toMatch(/private-|intentId|MicroUsd/);
+    expect(JSON.parse(result.stdout)).toMatchObject({ scope: "windowed-settlements", requiresReview: false,
+      bypassAttempts: null, inventory: { verified: 1, restDelta: 0, mcpDelta: 0, timedOutcomeDifferences: null,
+        continuity: { previousInventoryDigest: digest(line), retained: 1, openingDelta: 0,
+          opening: { restDigest: digest(one), mcpDigest: digest(one), attributedSettlements: 1 },
+          added: { count: 0, outcomes: { succeeded: 0, failed: 0, cancelled: 0 } } } } });
+  });
+  it("requires review for an opening settlement mismatch even if the closing inventory agrees", async () => {
+    const opening = body({ recordedAttempts: 2, admitted: 2, attributedSettlements: 2 });
+    const closing = body({ recordedAttempts: 2, admitted: 2, attributedSettlements: 1, pendingBilling: 1 });
+    const [, pin, manifest, tenant, file] = await archive();
+    await writeFile(join(directory, "initial"), opening);
+    const result = await compare(closing, closing, "--baseline", "initial", "initial",
+      "--sql-history", pin, manifest, pin, manifest, tenant, file).catch(e => e);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({ countsMatch: true, requiresReview: true, inventory: {
+      restDelta: 0, mcpDelta: 0, requiresReview: true, continuity: { openingDelta: -1 } } });
+  });
+  it("preserves observed window findings alongside verified SQL history", async () => {
+    const traffic = [JSON.stringify([one, one, settled, settled].map(digest)), row("missingReleaseRefusals")].join("\n");
+    expect(JSON.parse((await history(one, settled, traffic)).stdout)).toMatchObject({
+      scope: "windowed-traffic", inventory: { continuity: { openingDelta: 0 } }, traffic: { requiresReview: false } });
+    const result = await history(one, settled, traffic + "\n" + row("unclassified", "b")).catch(e => e);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({ requiresReview: true, inventory: { requiresReview: false } });
+  });
+  it("rejects missing or inconsistent SQL history baselines and substituted records", async () => {
+    const [, pin, manifest, tenant, file] = await archive();
+    const flags = ["--sql-history", pin, manifest, pin, manifest, tenant, file];
+    const invalid = { code: 2, stdout: "" };
+    await expect(compare(one, one, ...flags)).rejects.toMatchObject(invalid);
+    await expect(history(two, one)).rejects.toMatchObject(invalid);
+    await expect(history(settled, one)).rejects.toMatchObject(invalid);
+    await expect(history(one, one, undefined, JSON.stringify(["changed", digest(sql), null]))).rejects.toMatchObject(invalid);
+    await writeFile(join(directory, "different"), admitted);
+    await expect(compare(one, one, "--baseline", "initial", "different", ...flags)).rejects.toMatchObject(invalid);
+    await expect(compare(one, one, "--baseline", "initial", "initial", ...flags, ...flags)).rejects.toMatchObject(invalid);
+  });
+
   it("compares pinned settlements only to attributed counts, retaining exclusions and strict mode", async () => {
     const capture = body({ recordedAttempts: 6, admitted: 5, missingReleaseRefusals: 1,
       attributedSettlements: 1, pendingBilling: 1, pendingOutcome: 1, missingEvidence: 1, unattributedSettlements: 1 });

@@ -106,6 +106,32 @@ no partial output. The tenant argument checks the bundles only. Equal
 aggregates cannot establish record identity, capture provenance, issuer
 authenticity or archive completeness.
 
+### Check coverage at two boundaries
+
+Combine `--baseline` with [two pinned SQL inventories](SETTLED_EVIDENCE.md#check-a-growing-sql-inventory)
+to check both snapshots and the retention of every earlier settlement:
+
+```sh
+node dist/evidence/scripts/compare-coverage.js end-rest.json end-mcp.json --baseline start-rest.json start-mcp.json \
+  --sql-history current.sha256 current.jsonl earlier.sha256 earlier.jsonl TENANT first.json second.json
+```
+
+Use the complete tenant-wide inventory for each boundary and supply only
+the closing files, in closing order. The opening counts must agree and
+cumulative admissions and missing-release refusals cannot regress.
+`inventory.continuity.openingDelta` subtracts the opening attributed count
+from the number of retained files. A nonzero opening or closing delta
+requires review (exit 1), even if the other boundary agrees. Invalid
+inputs or a changed or omitted earlier row exit 2 without a report.
+
+`inventory.continuity.added` shows the count and outcomes of newly listed
+settlements, not charges or new admissions. Two pending jobs can settle
+without any new traffic. Omit traffic to leave bypass attempts unknown,
+or insert a windowed traffic option and its file before `--sql-history`.
+Window observations are checked separately, never compared with the
+settlement outcome mix. The optional final `--require-attribution`
+applies to the closing reports only.
+
 ### Reconcile independent observations
 
 Run the two-file comparison first. For the same tenant and **entire** recorded

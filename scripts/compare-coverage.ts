@@ -68,7 +68,20 @@ function timingCollector() {
   };
 }
 
-async function compareTraffic(path: string, rest: Inventory, mcp: Inventory, mode: string, opening?: [Inventory, Inventory]) {
+type Opening = [Inventory, Inventory];
+
+async function readOpening(left: string, right: string, rest: Inventory, mcp: Inventory): Promise<Opening> {
+  const a = await inventory(left), b = await inventory(right);
+  if (keys.some(key => a.counts[key] !== b.counts[key])) throw new Error("Baseline mismatch");
+  // Only attempt counters accumulate. Existing admissions can change outcome buckets.
+  for (const { counts } of [rest, mcp]) {
+    if (counts.admitted < a.counts.admitted || counts.missingReleaseRefusals < a.counts.missingReleaseRefusals)
+      throw new Error("Counter regression");
+  }
+  return [a, b];
+}
+
+async function compareTraffic(path: string, rest: Inventory, mcp: Inventory, mode: string, opening?: Opening) {
   const byClient = mode === "--client-traffic";
   const collector = mode === "--timed-traffic" ? timingCollector() : undefined;
   const text = await readEvidenceText(path, 1024 * 1024);
@@ -78,8 +91,6 @@ async function compareTraffic(path: string, rest: Inventory, mcp: Inventory, mod
   const captures = [...(opening ?? []), rest, mcp];
   if (!Array.isArray(pins) || pins.length !== captures.length || captures.some((item, i) => pins[i] !== item.inputDigest))
     throw new Error("Capture mismatch");
-  if (opening && keys.some(key => opening[0].counts[key] !== opening[1].counts[key]))
-    throw new Error("Baseline mismatch");
   const seen = new Set<string>();
   const counts = { admitted: 0, missingReleaseRefusals: 0, otherRefusals: 0, bypassAttempts: 0, unclassified: 0 };
   const cohorts = { clientA: { ...counts }, clientB: { ...counts }, unknown: { ...counts } };
@@ -101,12 +112,10 @@ async function compareTraffic(path: string, rest: Inventory, mcp: Inventory, mod
   }
   const clients = byClient ? { ...cohorts, independenceVerified: false,
     withoutAdmissions: (["clientA", "clientB"] as const).filter(key => cohorts[key].admitted === 0) } : undefined;
-  // Only attempt counters accumulate. Existing admissions can change outcome buckets.
   const start = opening?.[0].counts;
   const delta = ({ counts: recorded }: Inventory) => {
     const admitted = recorded.admitted - (start?.admitted ?? 0);
     const refusals = recorded.missingReleaseRefusals - (start?.missingReleaseRefusals ?? 0);
-    if (admitted < 0 || refusals < 0) throw new Error("Counter regression");
     return { admitted: counts.admitted - admitted, missingReleaseRefusals: counts.missingReleaseRefusals - refusals };
   };
   const restDelta = delta(rest), mcpDelta = delta(mcp);
@@ -124,10 +133,19 @@ async function compareTraffic(path: string, rest: Inventory, mcp: Inventory, mod
   };
 }
 
-async function compareSettlements([pin, list, tenant, ...files]: string[], rest: Inventory, mcp: Inventory,
-  traffic?: Awaited<ReturnType<typeof compareTraffic>>) {
-  const archive = await loadInventory(list, files, false, pin);
-  const { inventoryDigest, outcomes, verified } = await verifyInventory(archive, tenant);
+async function compareSettlements([pin, list, ...inputs]: string[], rest: Inventory, mcp: Inventory,
+  traffic?: Awaited<ReturnType<typeof compareTraffic>>, opening?: Opening) {
+  const earlier = opening && { pin: inputs[0], list: inputs[1] };
+  const [tenant, ...files] = opening ? inputs.slice(2) : inputs;
+  const archive = await loadInventory(list, files, false, pin, earlier);
+  const { inventoryDigest, outcomes, verified, continuity } = await verifyInventory(archive, tenant);
+  const baseline = opening && continuity && {
+    previousInventoryDigest: continuity.previousInventoryDigest, retained: continuity.retained,
+    added: { count: continuity.added.count, outcomes: continuity.added.outcomes },
+    opening: { restDigest: opening[0].inputDigest, mcpDigest: opening[1].inputDigest,
+      attributedSettlements: opening[0].counts.attributedSettlements },
+    openingDelta: continuity.retained - opening[0].counts.attributedSettlements
+  };
   const restDelta = verified - rest.counts.attributedSettlements;
   const mcpDelta = verified - mcp.counts.attributedSettlements;
 
@@ -142,7 +160,8 @@ async function compareSettlements([pin, list, tenant, ...files]: string[], rest:
     : null;
   return {
     scope: "closing-attributed-settlements", inventoryDigest, verified, outcomes, restDelta, mcpDelta,
-    timedOutcomeDifferences, requiresReview: restDelta !== 0 || mcpDelta !== 0 || Boolean(timedOutcomeDifferences?.length),
+    continuity: baseline, timedOutcomeDifferences,
+    requiresReview: Boolean(restDelta || mcpDelta || baseline?.openingDelta || timedOutcomeDifferences?.length),
     archiveCompletenessVerified: false, issuerAuthenticated: false
   };
 }
@@ -150,32 +169,38 @@ async function compareSettlements([pin, list, tenant, ...files]: string[], rest:
 async function main(args: string[]) {
   const usage = "Usage: compare-coverage <rest-body.json> <mcp-text.json> " +
     "[[--baseline <start-rest> <start-mcp>] (--traffic|--client-traffic|--timed-traffic) <observations.jsonl>] " +
-    "[--pinned-inventory <expected.sha256> <pins.jsonl> <tenant> <bundle.json> ...] [--require-attribution]";
+    "[--pinned-inventory <expected.sha256> <pins.jsonl> <tenant> <bundle.json> ...] [--require-attribution]\n" +
+    "   or: compare-coverage <rest> <mcp> --baseline <start-rest> <start-mcp> " +
+    "[(--traffic|--client-traffic|--timed-traffic) <observations.jsonl>] " +
+    "--sql-history <current.sha256> <current.jsonl> <previous.sha256> <previous.jsonl> <tenant> <bundle.json> ... [--require-attribution]";
   if (args.length === 1 && args[0] === "--help") { console.log(usage); return; }
   const strict = args.at(-1) === "--require-attribution";
   if (strict) args = args.slice(0, -1);
-  const index = args.indexOf("--pinned-inventory", 2);
+  const index = args.findIndex((v, i) => i >= 2 && (v === "--pinned-inventory" || v === "--sql-history"));
+  const history = args[index] === "--sql-history";
   const inputs = index < 0 ? undefined : args.slice(index + 1);
   if (inputs) args = args.slice(0, index);
-  const windowed = args.length === 7 && args[2] === "--baseline";
-  const mode = args[windowed ? 5 : 2];
-  const validTraffic = args.length === 2 || ((windowed || args.length === 4) &&
-    ["--traffic", "--client-traffic", "--timed-traffic"].includes(mode));
-  const validArchive = !inputs || (inputs.length >= 4 && inputs.length <= 103 &&
-    /^[A-Za-z0-9_-]{1,128}$/.test(inputs[2]) && inputs.every(value => value.trim() && !value.startsWith("--")));
-  if (!validTraffic || !validArchive) {
+  const windowed = args[2] === "--baseline";
+  const offset = windowed ? 5 : 2;
+  const mode = args[offset];
+  const validTraffic = (args.length === offset && (!windowed || history)) ||
+    (args.length === offset + 2 && ["--traffic", "--client-traffic", "--timed-traffic"].includes(mode));
+  const tenantIndex = history ? 4 : 2;
+  const validArchive = !inputs || (inputs.length >= tenantIndex + 2 && inputs.length <= tenantIndex + 101 &&
+    /^[A-Za-z0-9_-]{1,128}$/.test(inputs[tenantIndex]) && inputs.every(value => value.trim() && !value.startsWith("--")));
+  if (!validTraffic || !validArchive || (history && !windowed)) {
     console.error(usage); process.exitCode = 2; return;
   }
   const rest = await inventory(args[0]), mcp = await inventory(args[1]);
-  const traffic = windowed ? await compareTraffic(args[6], rest, mcp, mode, [await inventory(args[3]), await inventory(args[4])])
-    : args.length === 4 ? await compareTraffic(args[3], rest, mcp, mode) : undefined;
-  const settlements = inputs && await compareSettlements(inputs, rest, mcp, traffic);
+  const opening = windowed ? await readOpening(args[3], args[4], rest, mcp) : undefined;
+  const traffic = mode ? await compareTraffic(args[offset + 1], rest, mcp, mode, opening) : undefined;
+  const settlements = inputs && await compareSettlements(inputs, rest, mcp, traffic, history ? opening : undefined);
   const differences = keys.filter(key => rest.counts[key] !== mcp.counts[key]);
   const gaps = strict ? { rest: attributionGaps(rest), mcp: attributionGaps(mcp) } : undefined;
   const requiresReview = Boolean(differences.length || traffic?.requiresReview || settlements?.requiresReview ||
     gaps?.rest.length || gaps?.mcp.length);
   console.log(JSON.stringify({
-    scope: windowed ? "windowed-traffic" : traffic ? "recorded-counts-and-supplied-traffic" :
+    scope: windowed ? (traffic ? "windowed-traffic" : "windowed-settlements") : traffic ? "recorded-counts-and-supplied-traffic" :
       settlements ? "recorded-counts-and-settlements" : "recorded-attempt-counts-only",
     countsMatch: differences.length === 0, inventory: settlements, requiresReview: settlements && requiresReview,
     differences, rest, mcp, attributionGaps: gaps, tenantVerified: false, captureTimeVerified: false,

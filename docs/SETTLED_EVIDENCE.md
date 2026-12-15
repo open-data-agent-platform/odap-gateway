@@ -325,6 +325,36 @@ checking the bundles. A mismatch exits 1 without a report. Success adds
 complete, authenticates the issuer, establishes retention duration or
 reconciles a provider invoice.
 
+### Check a growing SQL inventory
+
+To check that previously pinned settlements are still present after a
+restore or a later export, retain a separate digest for **each** SQL
+inventory. Supply the current files once, in current manifest order:
+
+```sh
+npm run --silent evidence:verify -- --sql-history current.sha256 current.jsonl earlier.sha256 earlier.jsonl TENANT first.json second.json
+```
+
+Each inventory uses the [three-field format](#check-a-retained-set) above
+and must contain 1 to 100 distinct intents. Use the same tenant ledger.
+Earlier rows may move, but each intent must still have its original digest
+and audience. The verifier checks every current bundle and checks unique
+contracts, reservations and bill references across retained and new rows.
+A missing or changed row, even in a larger set with matching totals,
+fails with exit 1 and no report. Do not combine with `--diagnose-transfers`.
+
+The main totals cover the current inventory. `continuity` reports the
+previous inventory digest, the number of retained rows and the new subset
+under `added` (count, outcomes and exact `totalMicroUsd`). For instance,
+if one older row is retained and one zero bill is added, the new count is
+one even though the added amount is zero. Do not add these amounts again.
+
+This checks the earlier pins against current files, not the availability
+of a second physical copy. Use `--pinned-inventory` on that copy separately.
+Newly listed does not imply newly admitted, newly billed or billed within
+a particular time window. To reconcile both counts with captured reports,
+see [coverage at two boundaries](EVIDENCE_COVERAGE.md#check-coverage-at-two-boundaries).
+
 ### Check paired cost exports
 
 To check both profiles without a running Gateway, retain a separate inventory

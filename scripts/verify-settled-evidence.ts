@@ -5,6 +5,7 @@ import { readEvidenceText as readText } from "./evidence-input";
 const usage = "Usage: verify-settled-evidence <bundle.json> <tenant> <intent> <expected.sha256> [--audience <expected-audience>]\n" +
   "   or: verify-settled-evidence --inventory <pins.jsonl> <tenant> <bundle.json> ...\n" +
   "   or: verify-settled-evidence [--diagnose-transfers] --pinned-inventory <expected.sha256> <pins.jsonl> <tenant> <bundle.json> ...\n" +
+  "   or: verify-settled-evidence --sql-history <current.sha256> <current.jsonl> <previous.sha256> <previous.jsonl> <tenant> <bundle.json> ...\n" +
   "   or: verify-settled-evidence [--diagnose-transfers] --paired-inventory <expected.sha256> <pins.jsonl> <tenant> <sql.json> <aux.json> ...\n" +
   "   or: verify-settled-evidence --paired-history <current.sha256> <current.jsonl> <previous.sha256> <previous.jsonl> <tenant> <sql.json> <current-aux.json> <previous-aux.json> ...";
 
@@ -15,9 +16,9 @@ async function main(args: string[]) {
   }
   const diagnose = args[0] === "--diagnose-transfers";
   if (diagnose) args = args.slice(1);
-  const compare = args[0] === "--paired-history";
-  const paired = compare || args[0] === "--paired-inventory";
-  const pinned = paired || args[0] === "--pinned-inventory";
+  const paired = args[0] === "--paired-history" || args[0] === "--paired-inventory";
+  const compare = args[0] === "--paired-history" || args[0] === "--sql-history";
+  const pinned = paired || compare || args[0] === "--pinned-inventory";
   if (diagnose && (!pinned || compare)) {
     console.error(usage);
     process.exitCode = 2;
@@ -26,7 +27,7 @@ async function main(args: string[]) {
   if (args[0] === "--inventory" || pinned) {
     const list = args[pinned ? 2 : 1];
     const [tenant, ...files] = args.slice(compare ? 5 : pinned ? 3 : 2);
-    const stride = compare ? 3 : paired ? 2 : 1;
+    const stride = paired ? (compare ? 3 : 2) : 1;
     if (!files.length || files.length > 100 * stride || files.length % stride !== 0 ||
         args.some(v => !v.trim())) {
       console.error(usage);

@@ -24,7 +24,7 @@ type InventoryPin = {
 };
 type EvidenceFile = { digest: string; file: string };
 type InventoryEntry = InventoryPin & {
-  file: string; auxiliary?: EvidenceFile; previous?: EvidenceFile;
+  file: string; auxiliary?: EvidenceFile; previous?: EvidenceFile; retained: boolean;
 };
 
 async function readInventory(path: string, paired: boolean, inventoryDigest?: string): Promise<InventoryPin[]> {
@@ -48,29 +48,34 @@ async function readInventory(path: string, paired: boolean, inventoryDigest?: st
 
 // File paths always come from the caller in current inventory order. The same
 // SQL bytes must match both pins; only the auxiliary snapshot may advance.
-function bindFiles(pins: InventoryPin[], files: string[], stride: number, earlier?: InventoryPin[]): InventoryEntry[] {
+function bindFiles(pins: InventoryPin[], files: string[], paired: boolean, earlier?: InventoryPin[]): InventoryEntry[] {
+  const stride = paired ? (earlier ? 3 : 2) : 1;
   if (pins.length * stride !== files.length) throw new Error("Inventory count mismatch");
   const prior = earlier && new Map(earlier.map(pin => [pin.intentId, pin]));
-  if (prior && prior.size !== pins.length) throw new Error("Evidence history mismatch");
-  return pins.map((pin, index) => {
+  const entries = pins.map((pin, index) => {
     const offset = index * stride;
     const old = prior?.get(pin.intentId);
-    if (prior && (!old?.auxiliaryDigest || old.digest !== pin.digest || old.audience !== pin.audience)) {
+    // SQL history can grow. Paired history compares only the same intent set.
+    if ((paired && prior && !old) || (old && (old.digest !== pin.digest || old.audience !== pin.audience))) {
       throw new Error("Evidence history mismatch");
     }
-    return { ...pin, file: files[offset],
+    prior?.delete(pin.intentId);
+    return { ...pin, file: files[offset], retained: Boolean(old),
       auxiliary: pin.auxiliaryDigest ? { digest: pin.auxiliaryDigest, file: files[offset + 1] } : undefined,
       previous: old?.auxiliaryDigest ? { digest: old.auxiliaryDigest, file: files[offset + 2] } : undefined };
   });
+  if (prior?.size) throw new Error("Evidence history mismatch");
+  return entries;
 }
 
 export async function loadInventory(list: string, files: string[], paired: boolean, pinFile?: string,
   earlier?: { pin: string; list: string }) {
+  if (earlier && !pinFile) throw new Error("Invalid pin");
   const inventoryDigest = pinFile === undefined ? undefined : await readPin(pinFile);
   const pins = await readInventory(list, paired, inventoryDigest);
   const previousInventoryDigest = earlier && await readPin(earlier.pin);
-  const previous = earlier && await readInventory(earlier.list, true, previousInventoryDigest);
-  const entries = bindFiles(pins, files, earlier ? 3 : paired ? 2 : 1, previous);
+  const previous = earlier && await readInventory(earlier.list, paired, previousInventoryDigest);
+  const entries = bindFiles(pins, files, paired, previous);
   return { entries, paired, inventoryDigest, previousInventoryDigest };
 }
 
@@ -97,13 +102,14 @@ type VerifiedPair = { budgetId: string; sqlActualMicroUsd: number; components: C
 export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadInventory>>, tenantId: string,
   onPair?: (pair: VerifiedPair) => void) {
   const { entries, paired, inventoryDigest, previousInventoryDigest } = inventory;
-  const history = previousInventoryDigest ? new AuxiliaryCostHistory() : undefined;
+  const history = paired && previousInventoryDigest ? new AuxiliaryCostHistory() : undefined;
   let extendedIntents = 0;
   const contracts = new Set<string>(), reservations = new Set<string>(), bills = new Set<string>();
   const components = new Set<string>(), operations = new Set<string>(), auxiliaryBills = new Set<string>(), events = new Set<number>();
   const outcomes = { succeeded: 0, failed: 0, cancelled: 0 };
+  const added = !paired && previousInventoryDigest ? { count: 0, outcomes: { ...outcomes }, total: 0n } : undefined;
   let total = 0n, auxiliaryActual = 0n, pendingReserved = 0n, intentsWithPendingComponents = 0;
-  for (const { intentId, digest, audience, file, auxiliary: pair, previous } of entries) {
+  for (const { intentId, digest, audience, file, auxiliary: pair, previous, retained } of entries) {
     const json = await readText(file, settledEvidenceMaxBytes);
     const report = await verifySettledEvidence(json, { tenantId, intentId, audience: audience ?? undefined }, digest);
     if (audience === null && report.delegation) throw new Error("Evidence scope mismatch");
@@ -112,11 +118,15 @@ export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadI
     unique(contracts, sql.intent.contractId);
     unique(reservations, sql.intent.reservationId);
     unique(bills, sql.bill.reference);
-    if (report.outcome === "succeeded") outcomes.succeeded++;
-    else if (report.outcome === "failed") outcomes.failed++;
-    else if (report.outcome === "cancelled") outcomes.cancelled++;
-    else throw new Error("Invalid outcome");
+    const outcome: unknown = report.outcome;
+    if (outcome !== "succeeded" && outcome !== "failed" && outcome !== "cancelled") throw new Error("Invalid outcome");
+    outcomes[outcome]++;
     total += BigInt(report.actualMicroUsd);
+    if (added && !retained) {
+      added.count++;
+      added.outcomes[outcome]++;
+      added.total += BigInt(report.actualMicroUsd);
+    }
     if (!paired) continue;
     if (!pair) throw new Error("Missing auxiliary input");
     const auxiliaryJson = await readText(pair.file, auxiliaryCostMaxBytes);
@@ -153,6 +163,7 @@ export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadI
     completeWorkflowCost: false, issuerAuthenticated: false, archiveCompletenessVerified: false
   };
   return { scope: "listed-settlements-only", verified: entries.length, outcomes, totalMicroUsd: total.toString(),
-    inventoryDigest,
+    inventoryDigest, continuity: added && { previousInventoryDigest, retained: entries.length - added.count,
+      added: { count: added.count, outcomes: added.outcomes, totalMicroUsd: added.total.toString() } },
     issuerAuthenticated: false, archiveCompletenessVerified: false };
 }

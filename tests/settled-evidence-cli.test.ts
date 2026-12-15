@@ -72,6 +72,25 @@ const historyArgs = (before: Archive, after: Archive) => ["--paired-history", af
   before.pin, before.list, "t", ...after.paths.flatMap(p => [p.sql, p.aux, before.paths.find(old => old.id === p.id)?.aux ?? p.aux])];
 const mismatch = { code: 1, stdout: "", stderr: "Evidence history mismatch\n" };
 
+async function sqlArchive(name: string, ...rows: Awaited<ReturnType<typeof settlement>>[]) {
+  const list = join(dir, name + ".jsonl"), pin = list + ".sha256";
+  const files: string[] = [], lines: string[] = [];
+  for (const row of rows) {
+    const text = canonicalControlJson(row), path = list + "." + files.length;
+    await writeFile(path, text);
+    files.push(path);
+    lines.push(JSON.stringify([row.intent.intentId, await sha256Text(text), null]));
+  }
+  const manifest = lines.join("\r\n") + "\r\n", digest = await sha256Text(manifest);
+  await writeFile(list, manifest);
+  await writeFile(pin, digest + "\n");
+  return { list, pin, digest, files };
+}
+
+type SqlArchive = Awaited<ReturnType<typeof sqlArchive>>;
+const sqlHistory = (before: SqlArchive, after: SqlArchive) =>
+  invoke("--sql-history", after.pin, after.list, before.pin, before.list, "t", ...after.files);
+
 describe("detached file verifier", () => {
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), "odap-detached-"));
@@ -270,6 +289,80 @@ describe("detached file verifier", () => {
         stderr: expect.not.stringMatching(/fixture:|model-1|aux2/) });
     }
   }, 30_000);
+
+  it("retains reordered SQL records and counts additions with exact costs", async () => {
+    const a = await settlement("private-a"), b = await settlement("private-b");
+    const c = await settlement("private-c"), d = await settlement("private-d");
+    a.bill.actualMicroUsd = a.settlement.actualMicroUsd = 5;
+    c.bill.actualMicroUsd = c.settlement.actualMicroUsd = Number.MAX_SAFE_INTEGER;
+    c.final.outcome = c.observation.outcome = "failed";
+    d.bill.actualMicroUsd = d.settlement.actualMicroUsd = 2;
+    d.final.outcome = d.observation.outcome = "succeeded";
+    const before = await sqlArchive("original", a, b), reorder = await sqlArchive("swapped", b, a);
+    const after = await sqlArchive("larger", d, b, c, a);
+    const result = await sqlHistory(before, after);
+    expect(result.stdout).not.toMatch(/private-|bill:|contract:|reservation:|intentId/);
+    expect(JSON.parse(result.stdout)).toMatchObject({ inventoryDigest: after.digest, verified: 4,
+      totalMicroUsd: "9007199254740998", issuerAuthenticated: false, archiveCompletenessVerified: false,
+      outcomes: { succeeded: 1, failed: 1, cancelled: 2 }, continuity: { previousInventoryDigest: before.digest,
+        retained: 2, added: { count: 2, totalMicroUsd: "9007199254740993", outcomes: { succeeded: 1, failed: 1, cancelled: 0 } } } });
+    expect(JSON.parse((await sqlHistory(before, reorder)).stdout).continuity).toMatchObject({
+      retained: 2, added: { count: 0, totalMicroUsd: "0", outcomes: { succeeded: 0, failed: 0, cancelled: 0 } } });
+    await expect(sqlHistory(after, before)).rejects.toMatchObject(mismatch);
+  });
+
+  it.each(["replaced", "omitted", "repinned"])("rejects %s SQL records even in a growing history", async change => {
+    const a = await settlement("old-a"), b = await settlement("old-b");
+    const before = await sqlArchive("old", a, b);
+    if (change === "repinned") b.bill.reference = "changed-reference";
+    const rows = change === "omitted" ? [a] : [a, change === "replaced" ? await settlement("replacement") : b];
+    const after = await sqlArchive("new", ...rows, await settlement("new-c"), await settlement("new-d"));
+    for (const batch of [before, after]) {
+      const result = await invoke("--pinned-inventory", batch.pin, batch.list, "t", ...batch.files);
+      expect(JSON.parse(result.stdout).verified).toBe(batch.files.length);
+    }
+    await expect(sqlHistory(before, after)).rejects.toMatchObject(mismatch);
+  });
+
+  it("checks both SQL manifests, unchanged audiences and duplicate rows before accepting growth", async () => {
+    const a = await settlement("first"), before = await sqlArchive("begin", a);
+    const after = await sqlArchive("end", a, await settlement("last"));
+    const line = (await readFile(before.list, "utf8")).trimEnd();
+    for (const batch of [before, after]) {
+      await writeFile(batch.pin, await sha256Text("other"));
+      await expect(sqlHistory(before, after)).rejects.toMatchObject({ code: 1, stdout: "", stderr: "Inventory checksum mismatch\n" });
+      await writeFile(batch.pin, batch.digest);
+    }
+    const row = JSON.parse(line);
+    row[2] = "other-audience";
+    for (const text of [JSON.stringify(row), line + "\n" + line]) {
+      await writeFile(before.list, text);
+      await writeFile(before.pin, await sha256Text(text));
+      await expect(sqlHistory(before, after)).rejects.toMatchObject({ code: 1, stdout: "" });
+    }
+  });
+
+  it("verifies all current SQL files and rejects reuse across old and new rows", async () => {
+    const a = await settlement("first"), b = await settlement("last");
+    const before = await sqlArchive("start", a), after = await sqlArchive("finish", a, b);
+    const invalid = { code: 1, stdout: "" };
+    await expect(sqlHistory(before, { ...after, files: [...after.files].reverse() })).rejects.toMatchObject(invalid);
+    await expect(sqlHistory(before, { ...after, files: [after.files[0]] })).rejects.toMatchObject(invalid);
+    await expect(invoke("--sql-history", after.pin, after.list, before.pin, before.list, "peer", ...after.files))
+      .rejects.toMatchObject(invalid);
+    await writeFile(after.files[1], "private");
+    await expect(sqlHistory(before, after)).rejects.toMatchObject(invalid);
+    b.bill.reference = a.bill.reference;
+    await expect(sqlHistory(before, await sqlArchive("reuse", a, b))).rejects.toMatchObject(invalid);
+  });
+
+  it("bounds SQL history inputs separately from paired histories", async () => {
+    const start = ["--sql-history", "now-pin", "now", "old-pin", "old", "t"];
+    for (const files of [[], Array(101).fill("file"), [""]]) {
+      await expect(invoke(...start, ...files)).rejects.toMatchObject({ code: 2, stdout: "" });
+    }
+    await expect(invoke("--diagnose-transfers", ...start, "file")).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
 
   it("matches reordered paired histories by intent and separates late bills from new components", async () => {
     const a = await historyRow("alpha", 1, null), b = await historyRow("beta", 2, null);
