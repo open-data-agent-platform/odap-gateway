@@ -46,9 +46,9 @@ async function readInventory(path: string, paired: boolean, inventoryDigest?: st
   });
 }
 
-export async function readPinnedSqlInventory(list: string, pinFile: string) {
+export async function readPinnedInventory(list: string, pinFile: string, paired: boolean) {
   const inventoryDigest = await readPin(pinFile);
-  return { inventoryDigest, entries: await readInventory(list, false, inventoryDigest) };
+  return { inventoryDigest, entries: await readInventory(list, paired, inventoryDigest) };
 }
 
 // Pass only canonical SQL bytes already checked by the profile verifier.
@@ -66,26 +66,35 @@ export class SqlInventoryBindings {
   }
 }
 
-// File paths always come from the caller in current inventory order. The same
-// SQL bytes must match both pins; only the auxiliary snapshot may advance.
+// Preserve both manifest orders for diagnostics. Only the auxiliary pin may advance.
+export function alignInventory(pins: InventoryPin[], earlier: InventoryPin[], paired: boolean) {
+  const prior = new Map(earlier.map((pin, index) => [pin.intentId, { pin, index }]));
+  const matches = pins.map(pin => {
+    const match = prior.get(pin.intentId);
+    const old = match?.pin;
+    // SQL history can grow. Paired history compares only the same intent set.
+    if ((paired && !old) || (old && (old.digest !== pin.digest || old.audience !== pin.audience))) {
+      throw new Error("Evidence history mismatch");
+    }
+    prior.delete(pin.intentId);
+    return match;
+  });
+  if (prior.size) throw new Error("Evidence history mismatch");
+  return matches;
+}
+
+// File paths always come from the caller in current inventory order.
 function bindFiles(pins: InventoryPin[], files: string[], paired: boolean, earlier?: InventoryPin[]): InventoryEntry[] {
   const stride = paired ? (earlier ? 3 : 2) : 1;
   if (pins.length * stride !== files.length) throw new Error("Inventory count mismatch");
-  const prior = earlier && new Map(earlier.map(pin => [pin.intentId, pin]));
-  const entries = pins.map((pin, index) => {
+  const matches = earlier && alignInventory(pins, earlier, paired);
+  return pins.map((pin, index) => {
     const offset = index * stride;
-    const old = prior?.get(pin.intentId);
-    // SQL history can grow. Paired history compares only the same intent set.
-    if ((paired && prior && !old) || (old && (old.digest !== pin.digest || old.audience !== pin.audience))) {
-      throw new Error("Evidence history mismatch");
-    }
-    prior?.delete(pin.intentId);
+    const old = matches?.[index]?.pin;
     return { ...pin, file: files[offset], retained: Boolean(old),
       auxiliary: pin.auxiliaryDigest ? { digest: pin.auxiliaryDigest, file: files[offset + 1] } : undefined,
       previous: old?.auxiliaryDigest ? { digest: old.auxiliaryDigest, file: files[offset + 2] } : undefined };
   });
-  if (prior?.size) throw new Error("Evidence history mismatch");
-  return entries;
 }
 
 export async function loadInventory(list: string, files: string[], paired: boolean, pinFile?: string,
@@ -119,13 +128,42 @@ export async function diagnoseTransfers(entries: InventoryEntry[]) {
 type CostComponent = AuxiliaryComponent & { kind: "model" | "tool"; upperBoundMicroUsd: number };
 type VerifiedPair = { budgetId: string; sqlActualMicroUsd: number; components: CostComponent[] };
 
+// The profile verifier checks one export; these bindings span the entire tenant inventory.
+export class AuxiliaryInventoryBindings {
+  private components = new Set<string>();
+  private operations = new Set<string>();
+  private bills = new Set<string>();
+  private events = new Set<number>();
+
+  add(json: string, intent?: Intent) {
+    const auxiliary: { intent: Intent & { budgetId: string }; components: CostComponent[] } = JSON.parse(json);
+    if (intent) {
+      for (const key of ["contractId", "principalId", "reservationId", "actionDigest"] as const) {
+        if (intent[key] !== auxiliary.intent[key]) throw new Error("Evidence scope mismatch");
+      }
+    }
+    for (const component of auxiliary.components) {
+      unique(this.components, component.id);
+      unique(this.operations, component.operationRef);
+      if (component.settlement) unique(this.bills, component.settlement.billingRef);
+      for (const event of [...component.reservationEvents, ...component.settlementEvents]) unique(this.events, event.sequence);
+    }
+    return auxiliary;
+  }
+
+  counts() {
+    return { recordedComponents: this.components.size, settledComponents: this.bills.size,
+      pendingComponents: this.components.size - this.bills.size };
+  }
+}
+
 export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadInventory>>, tenantId: string,
   onPair?: (pair: VerifiedPair) => void) {
   const { entries, paired, inventoryDigest, previousInventoryDigest } = inventory;
   const history = paired && previousInventoryDigest ? new AuxiliaryCostHistory() : undefined;
   let extendedIntents = 0;
   const bindings = new SqlInventoryBindings();
-  const components = new Set<string>(), operations = new Set<string>(), auxiliaryBills = new Set<string>(), events = new Set<number>();
+  const costBindings = new AuxiliaryInventoryBindings();
   const outcomes = { succeeded: 0, failed: 0, cancelled: 0 };
   const added = !paired && previousInventoryDigest ? { count: 0, outcomes: { ...outcomes }, total: 0n } : undefined;
   let total = 0n, auxiliaryActual = 0n, pendingReserved = 0n, intentsWithPendingComponents = 0;
@@ -147,16 +185,7 @@ export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadI
     if (!pair) throw new Error("Missing auxiliary input");
     const auxiliaryJson = await readText(pair.file, auxiliaryCostMaxBytes);
     const costs = await verifyAuxiliaryCostEvidence(auxiliaryJson, { tenantId, intentId }, pair.digest);
-    const auxiliary: { intent: Intent & { budgetId: string }; components: CostComponent[] } = JSON.parse(auxiliaryJson);
-    for (const key of ["contractId", "principalId", "reservationId", "actionDigest"] as const) {
-      if (sql.intent[key] !== auxiliary.intent[key]) throw new Error("Evidence scope mismatch");
-    }
-    for (const component of auxiliary.components) {
-      unique(components, component.id);
-      unique(operations, component.operationRef);
-      if (component.settlement) unique(auxiliaryBills, component.settlement.billingRef);
-      for (const event of [...component.reservationEvents, ...component.settlementEvents]) unique(events, event.sequence);
-    }
+    const auxiliary = costBindings.add(auxiliaryJson, sql.intent);
     if (history) {
       if (!previous) throw new Error("Missing historical input");
       const earlier = await readText(previous.file, auxiliaryCostMaxBytes);
@@ -173,8 +202,7 @@ export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadI
     scope: "listed-settlements-and-recorded-components-only", verified: entries.length, outcomes, inventoryDigest,
     ...(history && { previousInventoryDigest, extendedIntents, ...history.report() }),
     sqlActualMicroUsd: total.toString(),
-    auxiliary: { recordedComponents: components.size, settledComponents: auxiliaryBills.size,
-      pendingComponents: components.size - auxiliaryBills.size, intentsWithPendingComponents,
+    auxiliary: { ...costBindings.counts(), intentsWithPendingComponents,
       settledActualMicroUsd: auxiliaryActual.toString(), pendingReservedMicroUsd: pendingReserved.toString() },
     completeWorkflowCost: false, issuerAuthenticated: false, archiveCompletenessVerified: false
   };

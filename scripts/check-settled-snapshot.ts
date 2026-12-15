@@ -3,7 +3,9 @@ import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { D1Database, D1PreparedStatement } from "../lib/d1";
 import { exportSettledEvidence } from "../lib/settled-evidence-export";
-import { readPinnedSqlInventory, SqlInventoryBindings } from "./settled-inventory";
+import { exportAuxiliaryCostEvidence } from "../lib/auxiliary-cost-evidence-export";
+import { AuxiliaryCostHistory } from "./auxiliary-cost-history";
+import { alignInventory, AuxiliaryInventoryBindings, readPinnedInventory, SqlInventoryBindings } from "./settled-inventory";
 
 function invalid(): never { throw new Error("Invalid snapshot"); }
 
@@ -24,7 +26,7 @@ function standalone(path: string) {
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
 }
 
-// Only the exporter supplies SQL. Its single SELECT is reused for every
+// Only the exporters supply SQL. Each SELECT is reused for every
 // listed intent in the same read transaction.
 function exportReader(db: DatabaseSync): D1Database {
   const statements = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
@@ -41,52 +43,128 @@ function exportReader(db: DatabaseSync): D1Database {
   return { prepare };
 }
 
-function checkScope(db: DatabaseSync, tenant: string, owner: string) {
+function checkScope(db: DatabaseSync, tenant: string, owner: string, paired: boolean) {
   const tables = new Set(db.prepare("PRAGMA main.table_list").all()
     .filter(row => row.schema === "main" && row.type === "table").map(row => row.name));
   for (const name of ["control_memberships", "execution_intents", "approval_contracts", "semantic_releases",
     "bigquery_job_bindings", "dispatch_claims", "evidence_receipts", "bigquery_terminal_observations",
     "bigquery_billing_evidence", "cost_settlements", "control_object_events", "delegated_admissions",
-    "delegated_contract_issuances"]) {
+    "delegated_contract_issuances", ...(paired ? ["auxiliary_cost_reservations", "auxiliary_cost_settlements"] : [])]) {
     if (!tables.has(name)) invalid();
   }
   if (!db.prepare("SELECT 1 FROM control_memberships WHERE tenant_id=? AND principal_id=? AND active=1 AND role='owner'")
     .get(tenant, owner)) invalid();
 }
 
-async function main(args: string[]) {
-  if (args.length !== 5 || args.some(arg => !arg.trim() || arg.startsWith("--"))) {
-    console.error("Usage: check-settled-snapshot SNAPSHOT PIN INVENTORY TENANT OWNER");
-    process.exitCode = 2;
-    return;
-  }
-  const [input, pin, list, tenantId, principalId] = args;
-  const { inventoryDigest, entries } = await readPinnedSqlInventory(list, pin);
+type Inventory = Awaited<ReturnType<typeof readPinnedInventory>>;
+
+function openSnapshot(input: string, inventory: Inventory, tenantId: string, principalId: string, paired: boolean) {
   const path = resolve(input);
   if (path.startsWith("\\\\") || path.startsWith("//") || lstatSync(path).isSymbolicLink()) invalid();
   const copy = realpathSync(path);
   const before = standalone(copy);
-  const mismatchLines: number[] = [];
   const db = new DatabaseSync(copy, { readOnly: true, allowExtension: false });
   try {
     db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN");
-    checkScope(db, tenantId, principalId);
-    const access = { db: exportReader(db), tenantId, principalId };
-    const bindings = new SqlInventoryBindings();
-    for (const [index, entry] of entries.entries()) {
+    checkScope(db, tenantId, principalId, paired);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  const access = { db: exportReader(db), tenantId, principalId };
+  const bindings = new SqlInventoryBindings(), costs = new AuxiliaryInventoryBindings();
+  const mismatchLines: number[] = [], sqlMismatchLines: number[] = [], auxiliaryMismatchLines: number[] = [];
+  const { inventoryDigest, entries } = inventory;
+  return {
+    identity: before,
+    async read(index: number) {
+      const entry = entries[index];
       const result = await exportSettledEvidence(access, entry.intentId, entry.audience ?? undefined);
       const sql = result && bindings.add(result.json);
-      if (!result || result.digest !== entry.digest || (sql?.delegation?.claimAudience ?? null) !== entry.audience) {
+      const sqlMatch = result && result.digest === entry.digest && (sql?.delegation?.claimAudience ?? null) === entry.audience;
+      if (!sqlMatch) sqlMismatchLines.push(index + 1);
+
+      const exported = paired ? await exportAuxiliaryCostEvidence(access, entry.intentId) : null;
+      const auxiliary = exported && costs.add(exported.json, sql?.intent);
+      const costMatch = !paired || (exported && exported.digest === entry.auxiliaryDigest);
+      if (!costMatch) auxiliaryMismatchLines.push(index + 1);
+      if (!sqlMatch || !costMatch) {
         mismatchLines.push(index + 1);
+        return;
+      }
+      if (exported && auxiliary) return { json: exported.json, auxiliary };
+    },
+    report() {
+      const ordered = (lines: number[]) => lines.sort((a, b) => a - b);
+      const requiresReview = mismatchLines.length > 0;
+      return { inventoryDigest, listed: entries.length, matched: entries.length - mismatchLines.length,
+        mismatchLines: ordered(mismatchLines), requiresReview,
+        ...(paired && { sqlMismatchLines: ordered(sqlMismatchLines), auxiliaryMismatchLines: ordered(auxiliaryMismatchLines),
+          auxiliary: requiresReview ? undefined : costs.counts() }) };
+    },
+    close() {
+      db.close();
+      if (standalone(copy) !== before) invalid();
+    }
+  };
+}
+
+async function compare(current: ReturnType<typeof openSnapshot>, inventory: Inventory, tenant: string, owner: string,
+  [input, pin, list]: string[]) {
+  const previous = await readPinnedInventory(list, pin, true);
+  const matches = alignInventory(inventory.entries, previous.entries, true);
+  const earlier = openSnapshot(input, previous, tenant, owner, true);
+  const history = new AuxiliaryCostHistory();
+  let extendedIntents = 0;
+  try {
+    if (earlier.identity === current.identity) invalid();
+    // Read one pair at a time. Additions must follow the entire earlier ledger,
+    // not merely the last recorded event of their own intent.
+    for (const [index, match] of matches.entries()) {
+      if (!match) invalid();
+      const old = await earlier.read(match.index);
+      const now = await current.read(index);
+      if (old && now) {
+        history.compare(old.json, now.auxiliary);
+        if (match.pin.auxiliaryDigest !== inventory.entries[index].auxiliaryDigest) extendedIntents++;
       }
     }
-  } finally { db.close(); }
-  if (standalone(copy) !== before) invalid();
-  const requiresReview = mismatchLines.length > 0;
-  console.log(JSON.stringify({ scope: "listed-snapshot-settlements-only", inventoryDigest,
-    listed: entries.length, matched: entries.length - mismatchLines.length, mismatchLines,
-    requiresReview, issuerAuthenticated: false, archiveCompletenessVerified: false, executionAuthorized: false }));
-  if (requiresReview) process.exitCode = 1;
+    const prior = earlier.report(), latest = current.report();
+    const requiresReview = prior.requiresReview || latest.requiresReview;
+    const changes = requiresReview ? undefined : history.report();
+    return { ...latest, earlier: prior, requiresReview, continuity: changes && {
+      history: changes.history, extendedIntents, lateSettlements: changes.lateSettlements.components,
+      addedComponents: changes.addedComponents.recorded, addedSettled: changes.addedComponents.settled
+    } };
+  } finally { earlier.close(); }
+}
+
+async function main(args: string[]) {
+  const history = args[0] === "--paired-history";
+  const paired = history || args[0] === "--paired-inventory";
+  const fields = paired ? args.slice(1) : args;
+  if (fields.length !== (history ? 8 : 5) || fields.some(arg => !arg.trim() || arg.startsWith("--"))) {
+    console.error("Usage: check-settled-snapshot [--paired-inventory] SNAPSHOT PIN INVENTORY TENANT OWNER\n" +
+      "   or: check-settled-snapshot --paired-history SNAPSHOT PIN INVENTORY OLD_SNAPSHOT OLD_PIN OLD_INVENTORY TENANT OWNER");
+    process.exitCode = 2;
+    return;
+  }
+  const [input, pin, list] = fields;
+  const [tenant, owner] = fields.slice(-2);
+  const inventory = await readPinnedInventory(list, pin, paired);
+  const current = openSnapshot(input, inventory, tenant, owner, paired);
+  let report;
+  try {
+    if (history) report = await compare(current, inventory, tenant, owner, fields.slice(3, 6));
+    else {
+      for (const index of inventory.entries.keys()) await current.read(index);
+      report = current.report();
+    }
+  } finally { current.close(); }
+  console.log(JSON.stringify({ scope: paired ? "listed-snapshot-settlements-and-recorded-components-only" : "listed-snapshot-settlements-only",
+    ...report, ...(paired && { completeWorkflowCost: false }),
+    issuerAuthenticated: false, archiveCompletenessVerified: false, executionAuthorized: false }));
+  if (report.requiresReview) process.exitCode = 1;
 }
 
 main(process.argv.slice(2)).catch(() => {

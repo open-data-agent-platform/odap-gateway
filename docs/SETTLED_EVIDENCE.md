@@ -360,6 +360,45 @@ provider. The report contains the inventory digest, counts and one-based
 This checks listed SQL evidence only, not backup completeness, issuer
 identity, retention duration, auxiliary costs or authorization to execute.
 
+### Recover model and tool costs alongside SQL
+
+For schema 0033 or later, use the same offline precautions with a
+[four-field inventory](#check-paired-cost-exports). Supply the pin and
+inventory kept outside the backup, not digests derived from the restore:
+
+```sh
+node dist/evidence/scripts/check-settled-snapshot.js --paired-inventory current.db current.sha256 current.jsonl TENANT OWNER
+node dist/evidence/scripts/check-settled-snapshot.js --paired-history current.db current.sha256 current.jsonl \
+  earlier.db earlier.sha256 earlier.jsonl TENANT OWNER
+```
+
+The first command reproduces **both** exports in one read-only transaction.
+The second checks two distinct copies from one tenant ledger, newest first,
+with an active owner in each. List the same intents with unchanged SQL
+digests and audiences, in either order. Neither command needs bundle files.
+
+On exit 0, `auxiliary` counts recorded, settled and pending components.
+Pending is not a zero bill. History mode also returns `earlier` and
+`continuity`. The latter reports `unchanged` or `extended`, the number of
+changed intents, and three counts: `lateSettlements` for prior holds now
+billed (even at zero), `addedComponents` for new reservations and
+`addedSettled` for the already billed subset of those new reservations.
+For example, a tool charge absent at the earlier capture and final at the
+current one increments both added counts but not `lateSettlements`.
+All counts cover only the listed evidence, not total workflow cost.
+
+On exit 1, inspect `sqlMismatchLines` and `auxiliaryMismatchLines` in each
+copy's own inventory order. `mismatchLines` counts each affected row once.
+The top-level `requiresReview` covers both copies. A mismatching copy has
+no component totals and either mismatch suppresses `continuity`. Even a
+legitimate later bill will differ from an old pin. Do not replace that
+pin; compare separately captured copies with their original inventories.
+
+Invalid inputs, mismatched SQL bindings between inventories and conflicts
+with the [append-only history rules](#reconcile-a-batch-after-late-bills)
+exit 2 without a report. In particular, reversing a recorded settlement or
+backfilling an event below another intent's earlier cutoff is not an extension.
+
 ### Check a growing SQL inventory
 
 To check that previously pinned settlements are still present after a
