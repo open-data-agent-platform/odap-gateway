@@ -325,6 +325,41 @@ checking the bundles. A mismatch exits 1 without a report. Success adds
 complete, authenticates the issuer, establishes retention duration or
 reconciles a provider invoice.
 
+### Recover listed receipts from a SQLite snapshot
+
+When the detached bundles are missing, compare a trusted, isolated Gateway
+control snapshot against an **independently retained** three-field inventory
+and its separate digest. Use Node.js 24.22.1 with built-in SQLite after
+`npm run evidence:build`:
+
+```sh
+node dist/evidence/scripts/check-settled-snapshot.js restored.db inventory.sha256 pins.jsonl TENANT OWNER
+```
+
+Use a quiescent local rollback-mode copy (schema 0026 or later), never the
+live store. WAL headers, journal/WAL/SHM sidecars and linked database files
+are rejected. Obtain a consistent backup; do not discard sidecars to make a
+copy pass. Keep the directory private and unchanged throughout the check.
+Supply an active owner principal **as recorded in that tenant's snapshot**.
+This is a scope check, not authentication or a check of current permissions.
+
+One read-only transaction covers all 1 to 100 listed intents. For each,
+the command runs the normal settled export and checks the canonical digest,
+exact audience (including null) and unique contract, reservation and bill
+bindings. It does not write bundles, migrate, repair, dispatch or contact a
+provider. The report contains the inventory digest, counts and one-based
+`mismatchLines`, not receipt data or identifiers.
+
+- Exit 0: every listed receipt was reproduced. Unlisted rows are not checked.
+- Exit 1: review the indicated lines. A missing eligible export (including a
+  pending bill or ambiguous creation event), a different audience or a changed
+  digest need not mean data loss. Check the snapshot time and scope first.
+- Exit 2: invalid input, unavailable owner scope, incompatible storage or
+  inconsistent evidence. No partial report is emitted.
+
+This checks listed SQL evidence only, not backup completeness, issuer
+identity, retention duration, auxiliary costs or authorization to execute.
+
 ### Check a growing SQL inventory
 
 To check that previously pinned settlements are still present after a

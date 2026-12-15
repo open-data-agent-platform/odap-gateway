@@ -46,6 +46,26 @@ async function readInventory(path: string, paired: boolean, inventoryDigest?: st
   });
 }
 
+export async function readPinnedSqlInventory(list: string, pinFile: string) {
+  const inventoryDigest = await readPin(pinFile);
+  return { inventoryDigest, entries: await readInventory(list, false, inventoryDigest) };
+}
+
+// Pass only canonical SQL bytes already checked by the profile verifier.
+export class SqlInventoryBindings {
+  private contracts = new Set<string>();
+  private reservations = new Set<string>();
+  private bills = new Set<string>();
+
+  add(json: string) {
+    const sql: { intent: Intent; bill: { reference: string }; delegation?: { claimAudience: string } } = JSON.parse(json);
+    unique(this.contracts, sql.intent.contractId);
+    unique(this.reservations, sql.intent.reservationId);
+    unique(this.bills, sql.bill.reference);
+    return sql;
+  }
+}
+
 // File paths always come from the caller in current inventory order. The same
 // SQL bytes must match both pins; only the auxiliary snapshot may advance.
 function bindFiles(pins: InventoryPin[], files: string[], paired: boolean, earlier?: InventoryPin[]): InventoryEntry[] {
@@ -104,7 +124,7 @@ export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadI
   const { entries, paired, inventoryDigest, previousInventoryDigest } = inventory;
   const history = paired && previousInventoryDigest ? new AuxiliaryCostHistory() : undefined;
   let extendedIntents = 0;
-  const contracts = new Set<string>(), reservations = new Set<string>(), bills = new Set<string>();
+  const bindings = new SqlInventoryBindings();
   const components = new Set<string>(), operations = new Set<string>(), auxiliaryBills = new Set<string>(), events = new Set<number>();
   const outcomes = { succeeded: 0, failed: 0, cancelled: 0 };
   const added = !paired && previousInventoryDigest ? { count: 0, outcomes: { ...outcomes }, total: 0n } : undefined;
@@ -113,11 +133,7 @@ export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadI
     const json = await readText(file, settledEvidenceMaxBytes);
     const report = await verifySettledEvidence(json, { tenantId, intentId, audience: audience ?? undefined }, digest);
     if (audience === null && report.delegation) throw new Error("Evidence scope mismatch");
-    // Use only the exact canonical bytes already checked by each profile verifier.
-    const sql: { intent: Intent; bill: { reference: string } } = JSON.parse(json);
-    unique(contracts, sql.intent.contractId);
-    unique(reservations, sql.intent.reservationId);
-    unique(bills, sql.bill.reference);
+    const sql = bindings.add(json);
     const outcome: unknown = report.outcome;
     if (outcome !== "succeeded" && outcome !== "failed" && outcome !== "cancelled") throw new Error("Invalid outcome");
     outcomes[outcome]++;
