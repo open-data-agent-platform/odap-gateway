@@ -115,13 +115,13 @@ function component(id: string, kind: "model" | "tool", sequence: number, amount:
   return c;
 }
 
-async function archive(components: ReturnType<typeof component>[], changes = {}) {
+async function archive(components: ReturnType<typeof component>[], changes = {}, prefix = "private-") {
   const aux = auxiliaryEvidence();
   const current = { ...aux, intent: { ...aux.intent, ...settled.intent, ...changes }, components };
   const sql = canonicalControlJson(settled), costs = canonicalControlJson(current);
   const list = JSON.stringify(["i", await sha256Text(sql), null, await sha256Text(costs)]) + "\r\n";
   const digest = await sha256Text(list);
-  const files = ["pin", "pairs", "sql", "cost"].map(name => join(dir, "private-" + name));
+  const files = ["pin", "pairs", "sql", "cost"].map(name => join(dir, prefix + name));
   for (const [index, text] of [digest + "\n", list, sql, costs].entries()) await writeFile(files[index], text);
   return { digest, files };
 }
@@ -133,6 +133,135 @@ async function checked(files: string[], rest: object, mcp = rest, ...options: st
   await writeFile(right, capture(mcp) + "\n");
   return invoke("t", "b", left, right, ...options, "--paired-inventory", ...files);
 }
+
+const held = { model: { ...part, recorded: 1, pending: 1, pendingReservedMicroUsd: "30" },
+  ledger: { ...empty.ledger, reservedMicroUsd: "30" }, totals: { ...empty.totals, pendingReservedMicroUsd: "30", pendingComponents: 1 } };
+const charged = { model: { ...final, recordedActualMicroUsd: "12" }, ledger: { ...empty.ledger, spentMicroUsd: "12" },
+  totals: { ...empty.totals, recordedActualMicroUsd: "12" } };
+
+async function historyInputs(opening: object, closing: object, startMcp = opening, endMcp = closing,
+  before = [component("model", "model", 1, null)], after = [component("model", "model", 1, 12)]) {
+  const start = await archive(before, {}, "private-start-"), end = await archive(after);
+  const paths = ["end-rest", "end-mcp", "start-rest", "start-mcp"];
+  for (const [i, fields] of [closing, endMcp, opening, startMcp].entries()) {
+    await writeFile(join(dir, paths[i]), body({ tenantId: "t", budgetId: "b", sql: final, ...fields }) + (i % 2 ? "\n" : ""));
+  }
+  const check = (...args: string[]) => invoke("t", "b", paths[0], paths[1], ...args);
+  const baseline = ["--baseline", paths[2], paths[3], "--paired-history"];
+  const inputs = [...end.files.slice(0, 2), ...start.files.slice(0, 2), ...end.files.slice(2), start.files[3]];
+  const run = (...flags: string[]) => check(...flags, ...baseline, ...inputs);
+  return { start, end, run, check, baseline, inputs };
+}
+
+it("reconciles an opening hold and a late model bill without charging either boundary twice", async () => {
+  const { run, start, end } = await historyInputs(held, charged);
+  const result = await run("--reject-overrun");
+  expect(result.stdout).not.toMatch(/private-|fixture:|intentId|tenantId|budgetId|operationRef/);
+  const report = JSON.parse(result.stdout);
+  expect(report).toMatchObject({ requiresReview: false, reportsMatch: true,
+    inventory: { inventoryDigest: end.digest, components: { model: charged.model, sql: final } },
+    earlier: { reportsMatch: true, requiresReview: false, inventory: { inventoryDigest: start.digest,
+      components: { model: held.model, sql: final }, restDifferences: [], mcpDifferences: [] } },
+    continuity: { history: "extended", extendedIntents: 1, lateSettlements: { components: 1, actualMicroUsd: "12" } } });
+  expect(report.earlier.rest.inputDigest).not.toBe(report.earlier.mcp.inputDigest);
+  const pending = await run("--require-settled").catch(e => e);
+  expect(pending.code).toBe(1);
+  expect(JSON.parse(pending.stdout)).toMatchObject({ requiresReview: true, closingRequiresReview: false,
+    earlier: { requiresReview: true, rest: { totals: { pendingComponents: 1 } } } });
+  expect(JSON.parse(pending.stdout)).not.toHaveProperty("continuity");
+});
+
+it("flags matching opening reports that omit a reserve even when the closing budget agrees", async () => {
+  const { run } = await historyInputs({}, charged);
+  const result = await run().catch(e => e);
+  expect(result.code).toBe(1);
+  const delta = ["model.recorded", "model.pending", "model.pendingReservedMicroUsd"];
+  expect(JSON.parse(result.stdout)).toMatchObject({ requiresReview: true, reportsMatch: true, closingRequiresReview: false,
+    inventory: { restDifferences: [], mcpDifferences: [] }, earlier: { reportsMatch: true, requiresReview: true,
+      inventory: { restDifferences: delta, mcpDifferences: delta } } });
+  expect(JSON.parse(result.stdout)).not.toHaveProperty("continuity");
+});
+
+it("keeps disagreements on each transport separate across the two budget boundaries", async () => {
+  const { run } = await historyInputs(held, { ...charged, tool: final }, { ...held, tool: final }, charged);
+  const result = await run().catch(e => e);
+  expect(result.code).toBe(1);
+  const missing = ["tool.recorded", "tool.settled"];
+  expect(JSON.parse(result.stdout)).toMatchObject({ requiresReview: true, reportsMatch: false, differences: ["tool"],
+    inventory: { restDifferences: missing, mcpDifferences: [] }, earlier: { reportsMatch: false, differences: ["tool"],
+      inventory: { restDifferences: [], mcpDifferences: missing } } });
+});
+
+it.each(["spent", "overrun"])("flags a falling %s counter with individually balanced snapshots", async which => {
+  const components = [component("model", "model", 1, 12)];
+  const split = { ...charged, ledger: { ...empty.ledger, spentMicroUsd: "11", overrunMicroUsd: "1" } };
+  const [before, after] = which === "spent" ? [charged, split] : [split, charged];
+  const { run } = await historyInputs(before, after, before, after, components, components);
+  const result = await run().catch(e => e);
+  expect(result.code).toBe(1);
+  expect(JSON.parse(result.stdout)).toMatchObject({ requiresReview: true, closingRequiresReview: false,
+    earlier: { requiresReview: false }, regressedBudgetCounters: { rest: [which], mcp: [which] } });
+  expect(JSON.parse(result.stdout)).not.toHaveProperty("continuity");
+});
+
+it("detects a one-unit overrun regression above the safe integer range on just one transport", async () => {
+  const components = [component("a", "model", 1, Number.MAX_SAFE_INTEGER), component("b", "model", 3, 2)];
+  const value = "9007199254740993";
+  const before = { model: { ...final, recorded: 2, settled: 2, recordedActualMicroUsd: value },
+    totals: { ...empty.totals, recordedActualMicroUsd: value }, ledger: { ...empty.ledger, overrunMicroUsd: value } };
+  const after = { ...before, ledger: { ...empty.ledger, spentMicroUsd: "1", overrunMicroUsd: "9007199254740992" } };
+  const { run } = await historyInputs(before, after, after, after, components, components);
+  const result = await run().catch(e => e);
+  expect(result.code).toBe(1);
+  expect(JSON.parse(result.stdout)).toMatchObject({ closingRequiresReview: false,
+    earlier: { differences: ["ledger"] }, regressedBudgetCounters: { rest: ["overrun"], mcp: [] } });
+  const same = await historyInputs(before, before, before, before, components, components);
+  expect(JSON.parse((await same.run()).stdout)).toMatchObject({ requiresReview: false, continuity: { history: "unchanged" } });
+  const strict = await same.run("--reject-overrun").catch(e => e);
+  expect(strict.code).toBe(1);
+  expect(JSON.parse(strict.stdout)).toMatchObject({ requiresReview: true, closingRequiresReview: true, earlier: { requiresReview: true } });
+});
+
+it("reconciles indexed budget history including a late zero bill and new tool cost", async () => {
+  const closing = { ...charged, model: final, tool: charged.model };
+  const { start, end, check, baseline } = await historyInputs(held, closing, held, closing, undefined,
+    [component("model", "model", 1, 0), component("tool", "tool", 3, 12)]);
+  for (const [name, data] of [["start", start.digest], ["end", end.digest]]) {
+    await writeFile(join(dir, name + ".index"), data);
+    await writeFile(join(dir, name + ".pin"), await sha256Text(data));
+  }
+  await copyFile(end.files[2], join(dir, "1.sql.json"));
+  await copyFile(end.files[3], join(dir, "1.aux.json"));
+  await copyFile(start.files[3], join(dir, "1.previous.json"));
+  const result = await check(...baseline, "end.pin", "end.index", "start.pin", "start.index",
+    "--batches", end.files[1], "--earlier-batches", start.files[1], "--bundles", ".");
+  const batches = [{ firstLine: 1, listed: 1 }];
+  expect(JSON.parse(result.stdout)).toMatchObject({ requiresReview: false,
+    inventory: { inventoryDigest: await sha256Text(end.digest), batches, components: { tool: charged.model } },
+    earlier: { inventory: { inventoryDigest: await sha256Text(start.digest), batches, components: { tool: part } } },
+    continuity: { lateSettlements: { components: 1, actualMicroUsd: "0" },
+      addedComponents: { recorded: 1, settled: 1, settledActualMicroUsd: "12" } } });
+});
+
+it("rejects incomplete budget history, substituted earlier captures and invalid earlier evidence without totals", async () => {
+  const { run, check, baseline, inputs, start } = await historyInputs(held, charged);
+  const invalid = { code: 2, stdout: "" };
+  for (const args of [baseline, baseline.slice(0, 3), ["--paired-history", ...inputs], [...baseline, ...inputs.slice(0, -1)],
+    [...baseline, ...inputs, "--require-settled"], [...baseline.slice(0, 3), "--paired-inventory", ...inputs]]) {
+    await expect(check(...args)).rejects.toMatchObject({ ...invalid, stderr: expect.stringContaining("Usage:") });
+  }
+  await writeFile(join(dir, "start-rest"), body({ tenantId: "t", budgetId: "other", sql: final, ...held }));
+  await expect(run()).rejects.toMatchObject(invalid);
+  await writeFile(join(dir, "start-rest"), body({ tenantId: "t", budgetId: "b", sql: final, ...held }));
+  await writeFile(start.files[3], "private-damaged");
+  await expect(run()).rejects.toMatchObject({ ...invalid, stderr: "Unreadable or invalid budget input\n" });
+});
+
+it("rejects replacement of a prior final bill even if each budget balances independently", async () => {
+  const old = { ...charged, model: final, ledger: empty.ledger, totals: empty.totals };
+  const { run } = await historyInputs(old, charged, old, charged, [component("model", "model", 1, 0)]);
+  await expect(run()).rejects.toMatchObject({ code: 2, stdout: "", stderr: "Unreadable or invalid budget input\n" });
+});
 
 it("applies budget policies to indexed pairs and withholds totals for unreadable bundles", async () => {
   const { digest, files: [, list, sql, costs] } = await archive([component("one", "model", 1, null)]);

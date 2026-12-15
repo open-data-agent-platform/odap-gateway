@@ -186,6 +186,22 @@ it("checks both historical budgets and distinguishes inconsistent counters from 
   expect(report).not.toHaveProperty("continuity");
 });
 
+it("detects redistributed overrun across two balanced budget copies without disclosing amounts", async () => {
+  await inventory(final);
+  await inventory(final, "old-");
+  const path = file("redistributed.db");
+  await copyFile(file("final.db"), path);
+  await jobSqlite(path, "run", "UPDATE control_budgets SET spent_units=spent_units-1,overrun_units=overrun_units+1 WHERE id='b'");
+  for (const [current, earlier, field] of [[path, "final.db", "spent"], ["final.db", path, "overrun"]]) {
+    const report = await review(check("--paired-history", current, "pin", "inventory",
+      earlier, "old-pin", "old-inventory", "t", "owner", "--budget", "b"));
+    expect(report).toMatchObject({ regressedBudgetCounters: [field], budget: { consistent: true, differences: [] },
+      earlier: { budget: { consistent: true, differences: [] } } });
+    expect(report).not.toHaveProperty("continuity");
+    expect(JSON.stringify(report)).not.toMatch(/MicroUsd|owner|fixture|\.db/);
+  }
+});
+
 it("reports unattributed audit entries even when every pinned amount and counter agrees", async () => {
   await inventory(final);
   const path = file("unassigned.db");

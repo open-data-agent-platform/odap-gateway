@@ -171,6 +171,46 @@ leave a gap. Investigate the capture interval and inventory scope before
 interpreting differences as accounting errors. Matching aggregates cannot
 prove row identity, simultaneous capture or archive completeness.
 
+### Reconcile a budget at two boundaries
+
+To check late model or tool charges, capture both clients at the start
+and end of a quiet interval for the **same budget and settled SQL intents**.
+Retain a separate pin for each [paired manifest](SETTLED_EVIDENCE.md#check-paired-cost-exports).
+Supply closing captures first, then policy flags, then the opening captures
+and both manifests:
+
+~~~sh
+node dist/evidence/scripts/compare-budget.js tenant-id budget-id end-rest.json end-mcp.json \
+  --baseline start-rest.json start-mcp.json \
+  --paired-history end.sha256 end.jsonl start.sha256 start.jsonl \
+  sql1.json end-aux1.json start-aux1.json sql2.json end-aux2.json start-aux2.json
+~~~
+
+Use triples in closing order even if the opening manifest was reordered.
+SQL pins and audiences must be unchanged. For [indexed batches](SETTLED_EVIDENCE.md#verify-detached-batches)
+replace the corresponding manifests with indexes and the triples with
+`--batches end1.jsonl end2.jsonl --earlier-batches start1.jsonl start2.jsonl --bundles exports`.
+Each side is reconciled separately. Do not add the two totals: a pending
+reserve can become a final bill, including a zero bill. If the SQL cohort
+grew, compare each budget separately and check SQL retention with
+`--sql-history` in the settled evidence verifier.
+
+The top-level `reportsMatch`, `differences`, `inventory`, `rest` and `mcp`
+describe closing. Inspect `earlier` for the same opening checks. The
+overall `requiresReview` combines `closingRequiresReview`, `earlier.requiresReview`
+and any `regressedBudgetCounters` on either transport. A decrease in
+cumulative `spent` or `overrun` merits review even when both totals
+balance; a decrease in reserves alone does not. Both optional policies
+apply at **each** boundary. To allow pending opening holds but require
+final closing bills, run history without `--require-settled` and apply it
+in a separate closing `--paired-inventory` check.
+
+Only exit 0 reports `continuity`, separating newly settled holds from
+newly recorded components. Exit 1 retains the comparison for review.
+Invalid captures, pin failures, altered final bills and non-append-only
+changes exit 2 without output. This cannot prove capture order, archive
+custody or the absence of intervening changes.
+
 ### Check a restored budget
 
 A correctly pinned subset can omit an entire intent. To compare every
@@ -200,6 +240,9 @@ snapshot report emits field names, counts and flags, not amounts or IDs.
   or an unlisted pending SQL intent. A copy with mismatching pins has no
   budget comparison. In history mode inspect `earlier.budget` as well as
   `budget`; either copy requiring review suppresses `continuity`.
+  When both budgets can be compared, `regressedBudgetCounters` lists
+  any falling `spent` or `overrun` counters without disclosing amounts.
+  A regression also requires review and suppresses `continuity`.
 - Exit 2 without a report covers invalid input, missing or mixed budgets,
   unavailable owner scope and unsupported snapshots. The ledger reader
   accepts at most 1,024 SQL and 1,024 auxiliary records per budget, and

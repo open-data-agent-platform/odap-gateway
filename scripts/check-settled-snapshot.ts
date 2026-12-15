@@ -2,13 +2,14 @@ import { closeSync, lstatSync, openSync, readSync, realpathSync } from "node:fs"
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { D1Database, D1PreparedStatement } from "../lib/d1";
+import type { BudgetReport } from "../lib/budget-inspection";
 import { readBudgetReconciliation } from "../lib/budget-reconciliation";
 import { validReport } from "../lib/coverage-inspection";
 import { readEvidenceCoverage } from "../lib/evidence-coverage";
 import { exportSettledEvidence } from "../lib/settled-evidence-export";
 import { exportAuxiliaryCostEvidence } from "../lib/auxiliary-cost-evidence-export";
 import { AuxiliaryCostHistory } from "./auxiliary-cost-history";
-import { budgetInventory } from "./budget-inventory";
+import { budgetInventory, budgetRegressions } from "./budget-inventory";
 import { attributionGaps, counterRegressions } from "./coverage-policy";
 import { alignInventory, AuxiliaryInventoryBindings, parseBatchLists, readPinnedInventory, SqlInventoryBindings } from "./settled-inventory";
 
@@ -104,6 +105,7 @@ function openSnapshot(input: string, inventory: Inventory, tenantId: string, pri
   const access = { db: exportReader(db), tenantId, principalId };
   const bindings = new SqlInventoryBindings(), costs = new AuxiliaryInventoryBindings();
   const totals = budget && budgetInventory(budget.id);
+  let budgetLedger: BudgetReport["ledger"] | undefined;
   const mismatchLines: number[] = [], sqlMismatchLines: number[] = [], auxiliaryMismatchLines: number[] = [];
   const { inventoryDigest, entries } = inventory;
   async function compareCoverage(closing: boolean) {
@@ -122,6 +124,7 @@ function openSnapshot(input: string, inventory: Inventory, tenantId: string, pri
     const ledger = await readBudgetReconciliation(access, budget.id);
     if (!ledger) invalid();
     if (mismatchLines.length) return;
+    budgetLedger = ledger.ledger;
     const differences = totals.differences(ledger);
     const { requireSettled, rejectOverrun } = budget;
     const hasRecordedOverrun = ledger.ledger.overrunMicroUsd !== "0";
@@ -133,6 +136,7 @@ function openSnapshot(input: string, inventory: Inventory, tenantId: string, pri
   }
   return {
     identity: before,
+    get budgetLedger() { return budgetLedger; },
     async read(index: number) {
       const entry = entries[index];
       const result = await exportSettledEvidence(access, entry.intentId, entry.audience ?? undefined);
@@ -185,8 +189,11 @@ async function compare(current: ReturnType<typeof openSnapshot>, inventory: Inve
     const prior = await earlier.report(false), latest = await current.report();
     const regressedCounters = prior.coverage && latest.coverage &&
       counterRegressions(prior.coverage.counts, latest.coverage.counts);
-    return { ...latest, earlier: prior, regressedCounters,
-      requiresReview: prior.requiresReview || latest.requiresReview || Boolean(regressedCounters?.length) };
+    const regressedBudgetCounters = earlier.budgetLedger && current.budgetLedger &&
+      budgetRegressions(earlier.budgetLedger, current.budgetLedger);
+    return { ...latest, earlier: prior, regressedCounters, regressedBudgetCounters,
+      requiresReview: prior.requiresReview || latest.requiresReview ||
+        Boolean(regressedCounters?.length || regressedBudgetCounters?.length) };
   }
   try {
     if (earlier.identity === current.identity) invalid();

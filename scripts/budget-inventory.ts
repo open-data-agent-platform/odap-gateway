@@ -1,6 +1,12 @@
 import type { BudgetReport } from "../lib/budget-inspection";
 import type { VerifiedPair } from "./settled-inventory";
 
+// Settlements can release holds, but cannot reallocate prior charges.
+export function budgetRegressions(before: BudgetReport["ledger"], after: BudgetReport["ledger"]) {
+  return (["spent", "overrun"] as const).filter(kind =>
+    BigInt(after[`${kind}MicroUsd`]) < BigInt(before[`${kind}MicroUsd`]));
+}
+
 function bucket() {
   let settled = 0, pending = 0, actual = 0n, reserved = 0n;
   return {

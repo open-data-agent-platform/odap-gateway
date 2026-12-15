@@ -3,6 +3,8 @@ import { canonicalControlJson } from "../lib/control-objects";
 type Audit = { sequence: number; recordedAt: string };
 export type AuxiliaryComponent = {
   id: string;
+  kind: "model" | "tool";
+  upperBoundMicroUsd: number;
   operationRef: string;
   settlement: { billingRef: string; actualMicroUsd: number } | null;
   reservationEvents: Audit[];
@@ -64,6 +66,7 @@ export class AuxiliaryCostHistory {
     if (canonicalControlJson({ ...current, components: retained }) !== previous) {
       throw new Error("Evidence history mismatch");
     }
+    return old.components;
   }
 
   report() {

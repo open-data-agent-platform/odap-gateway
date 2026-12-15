@@ -184,8 +184,7 @@ export async function diagnoseTransfers(entries: InventoryEntry[]) {
   if (sqlLines.length || auxiliaryLines.length) return { error: "transfer_mismatch", sqlLines, auxiliaryLines };
 }
 
-type CostComponent = AuxiliaryComponent & { kind: "model" | "tool"; upperBoundMicroUsd: number };
-export type VerifiedPair = { budgetId: string; sqlActualMicroUsd: number; components: CostComponent[] };
+export type VerifiedPair = { budgetId: string; sqlActualMicroUsd: number; components: AuxiliaryComponent[] };
 
 // The profile verifier checks one export; these bindings span the entire tenant inventory.
 export class AuxiliaryInventoryBindings {
@@ -195,7 +194,7 @@ export class AuxiliaryInventoryBindings {
   private events = new Set<number>();
 
   add(json: string, intent?: Intent) {
-    const auxiliary: { intent: Intent & { budgetId: string }; components: CostComponent[] } = JSON.parse(json);
+    const auxiliary: { intent: Intent & { budgetId: string }; components: AuxiliaryComponent[] } = JSON.parse(json);
     if (intent) {
       for (const key of ["contractId", "principalId", "reservationId", "actionDigest"] as const) {
         if (intent[key] !== auxiliary.intent[key]) throw new Error("Evidence scope mismatch");
@@ -217,7 +216,7 @@ export class AuxiliaryInventoryBindings {
 }
 
 export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadInventory>>, tenantId: string,
-  onPair?: (pair: VerifiedPair) => void) {
+  onPair?: (pair: VerifiedPair) => void, onEarlierPair?: (pair: VerifiedPair) => void) {
   const { entries, paired, inventoryDigest, previousInventoryDigest, batches, earlierBatches } = inventory;
   const history = paired && previousInventoryDigest ? new AuxiliaryCostHistory() : undefined;
   let extendedIntents = 0;
@@ -245,14 +244,17 @@ export async function verifyInventory(inventory: Awaited<ReturnType<typeof loadI
     const auxiliaryJson = await readText(pair.file, auxiliaryCostMaxBytes, numbered);
     const costs = await verifyAuxiliaryCostEvidence(auxiliaryJson, { tenantId, intentId }, pair.digest);
     const auxiliary = costBindings.add(auxiliaryJson, sql.intent);
+    const amounts = { budgetId: auxiliary.intent.budgetId, sqlActualMicroUsd: report.actualMicroUsd };
     if (history) {
       if (!previous) throw new Error("Missing historical input");
       const earlier = await readText(previous.file, auxiliaryCostMaxBytes, numbered);
       await verifyAuxiliaryCostEvidence(earlier, { tenantId, intentId }, previous.digest);
-      history.compare(earlier, auxiliary);
+      // The SQL pin is immutable; compare also checks the earlier budget binding.
+      const components = history.compare(earlier, auxiliary);
+      onEarlierPair?.({ ...amounts, components });
       if (previous.digest !== pair.digest) extendedIntents++;
     }
-    onPair?.({ budgetId: auxiliary.intent.budgetId, sqlActualMicroUsd: report.actualMicroUsd, components: auxiliary.components });
+    onPair?.({ ...amounts, components: auxiliary.components });
     if (costs.pendingComponents) intentsWithPendingComponents++;
     auxiliaryActual += BigInt(costs.settledActualMicroUsd);
     pendingReserved += BigInt(costs.pendingReservedMicroUsd);
