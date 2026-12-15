@@ -58,7 +58,7 @@ export class SqlInventoryBindings {
   private bills = new Set<string>();
 
   add(json: string) {
-    const sql: { intent: Intent; bill: { reference: string }; delegation?: { claimAudience: string } } = JSON.parse(json);
+    const sql: { intent: Intent; bill: { reference: string; actualMicroUsd: number }; delegation?: { claimAudience: string } } = JSON.parse(json);
     unique(this.contracts, sql.intent.contractId);
     unique(this.reservations, sql.intent.reservationId);
     unique(this.bills, sql.bill.reference);
@@ -126,7 +126,7 @@ export async function diagnoseTransfers(entries: InventoryEntry[]) {
 }
 
 type CostComponent = AuxiliaryComponent & { kind: "model" | "tool"; upperBoundMicroUsd: number };
-type VerifiedPair = { budgetId: string; sqlActualMicroUsd: number; components: CostComponent[] };
+export type VerifiedPair = { budgetId: string; sqlActualMicroUsd: number; components: CostComponent[] };
 
 // The profile verifier checks one export; these bindings span the entire tenant inventory.
 export class AuxiliaryInventoryBindings {

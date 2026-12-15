@@ -387,6 +387,12 @@ For example, a tool charge absent at the earlier capture and final at the
 current one increments both added counts but not `lateSettlements`.
 All counts cover only the listed evidence, not total workflow cost.
 
+To detect records omitted from the list, append `--budget BUDGET_ID` to
+either paired command. The [snapshot budget check](BUDGET_RECONCILIATION.md#check-a-restored-budget)
+compares each verified set against its own recorded budget. A matching
+list can still require review. The optional policies `--require-settled`
+and `--reject-overrun` follow the budget ID and apply to both copies.
+
 On exit 1, inspect `sqlMismatchLines` and `auxiliaryMismatchLines` in each
 copy's own inventory order. `mismatchLines` counts each affected row once.
 The top-level `requiresReview` covers both copies. A mismatching copy has

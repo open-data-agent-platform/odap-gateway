@@ -163,6 +163,46 @@ leave a gap. Investigate the capture interval and inventory scope before
 interpreting differences as accounting errors. Matching aggregates cannot
 prove row identity, simultaneous capture or archive completeness.
 
+### Check a restored budget
+
+A correctly pinned subset can omit an entire intent. To compare every
+listed pair to the recorded budget in the **same read transaction**, use
+the [standalone SQLite snapshot rules](SETTLED_EVIDENCE.md#recover-listed-receipts-from-a-sqlite-snapshot)
+with schema 0033 or later. Use independently retained four-field inventories
+and pins. No REST/MCP captures or detached bundles are needed.
+
+~~~sh
+node dist/evidence/scripts/check-settled-snapshot.js --paired-inventory restored.db pairs.sha256 pairs.jsonl TENANT OWNER --budget BUDGET_ID
+node dist/evidence/scripts/check-settled-snapshot.js --paired-history current.db current.sha256 current.jsonl \
+  earlier.db earlier.sha256 earlier.jsonl TENANT OWNER --budget BUDGET_ID --reject-overrun
+~~~
+
+`matched` counts reproduced pairs. `budget.differences` lists the SQL,
+model and tool fields that disagree with the budget, including counts,
+final charges and pending reserves. A missing zero-value SQL hold changes
+`sql.recorded` and `sql.pending` even if no monetary field changed.
+`budget.consistent` checks the ledger's own counters and attribution, not
+the manifest. See `budget.issues` for audit and linkage findings. The
+snapshot report emits field names, counts and flags, not amounts or IDs.
+
+- Exit 0 requires all pairs to match, no budget differences, consistent
+  accounting and satisfied policies. This does not establish external
+  charges, issuer identity or archive completeness.
+- Exit 1 requests review for any discrepancy, including a partial list
+  or an unlisted pending SQL intent. A copy with mismatching pins has no
+  budget comparison. In history mode inspect `earlier.budget` as well as
+  `budget`; either copy requiring review suppresses `continuity`.
+- Exit 2 without a report covers invalid input, missing or mixed budgets,
+  unavailable owner scope and unsupported snapshots. The ledger reader
+  accepts at most 1,024 SQL and 1,024 auxiliary records per budget, and
+  each inventory still has a separate limit of 100 settled pairs.
+
+Append `--require-settled` to flag pending components and/or
+`--reject-overrun` to flag recorded overruns. Both policies apply to
+**each** copy. To allow earlier pending bills but require a final closing
+balance, run history without the finality flag and separately check the
+current copy with `--paired-inventory` and `--budget BUDGET_ID --require-settled`.
+
 ## Local MCP Read
 
 The local [read-only MCP handler](../lib/coverage-mcp.ts) lists

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { validBudgetReport, type BudgetReport } from "../lib/budget-inspection";
+import { budgetInventory } from "./budget-inventory";
 import { readEvidenceText } from "./evidence-input";
 import { loadInventory, verifyInventory } from "./settled-inventory";
 
@@ -22,39 +23,13 @@ async function capture(path: string, tenant: string, budget: string) {
   } };
 }
 
-function bucket() {
-  let settled = 0, pending = 0, actual = 0n, reserved = 0n;
-  return {
-    bill(amount: number) { settled++; actual += BigInt(amount); },
-    hold(amount: number) { pending++; reserved += BigInt(amount); },
-    summary(): BudgetReport["sql"] {
-      return { recorded: settled + pending, settled, pending,
-        recordedActualMicroUsd: actual.toString(), pendingReservedMicroUsd: reserved.toString() };
-    }
-  };
-}
-
 async function compareInventory([pin, list, ...files]: string[], rest: BudgetReport, mcp: BudgetReport) {
   const inventory = await loadInventory(list, files, true, pin);
-  const buckets = { sql: bucket(), model: bucket(), tool: bucket() };
-  // The auxiliary profile supplies the budget for the matched SQL intent.
-  // Accumulate privately and emit nothing until the entire inventory verifies.
-  const report = await verifyInventory(inventory, rest.tenantId, pair => {
-    if (pair.budgetId !== rest.budgetId) throw new Error("Budget mismatch");
-    buckets.sql.bill(pair.sqlActualMicroUsd);
-    for (const c of pair.components) {
-      if (c.settlement) buckets[c.kind].bill(c.settlement.actualMicroUsd);
-      else buckets[c.kind].hold(c.upperBoundMicroUsd);
-    }
-  });
-  const components = { sql: buckets.sql.summary(), model: buckets.model.summary(), tool: buckets.tool.summary() };
-  function differences(capture: BudgetReport) {
-    const fields = ["recorded", "settled", "pending", "recordedActualMicroUsd", "pendingReservedMicroUsd"] as const;
-    return (["sql", "model", "tool"] as const).flatMap(kind =>
-      fields.filter(key => components[kind][key] !== capture[kind][key]).map(key => kind + "." + key));
-  }
-  return { scope: report.scope, inventoryDigest: report.inventoryDigest, verified: report.verified, components,
-    restDifferences: differences(rest), mcpDifferences: differences(mcp), archiveCompletenessVerified: false };
+  const totals = budgetInventory(rest.budgetId);
+  const report = await verifyInventory(inventory, rest.tenantId, totals.add);
+  return { scope: report.scope, inventoryDigest: report.inventoryDigest, verified: report.verified,
+    components: totals.components(), restDifferences: totals.differences(rest), mcpDifferences: totals.differences(mcp),
+    archiveCompletenessVerified: false };
 }
 
 async function main(args: string[]) {

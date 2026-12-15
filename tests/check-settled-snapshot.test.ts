@@ -18,6 +18,7 @@ type Row = [string, string, string | null];
 type Pair = [...Row, string];
 const rows: Row[] = [];
 const empty: Pair[] = [], pending: Pair[] = [], late: Pair[] = [], final: Pair[] = [];
+const overrun: Pair[] = [];
 let dir: string, check: Awaited<ReturnType<typeof buildDetachedVerifier>>;
 const file = (name: string) => join(dir, name);
 const invalid = { code: 2, stdout: "", stderr: expect.stringContaining("Unreadable or invalid snapshot input") };
@@ -71,6 +72,9 @@ beforeAll(async () => {
   await capture("late.db", late);
   await settleAuxiliaryCost(owner, "tool", { ...bill, operationRef: "fixture:tool", reference: "fixture:tool-bill" });
   await capture("final.db", final);
+  await reserveAuxiliaryCost(owner, { ...reservation, id: "extra", operationRef: "fixture:extra", upperBoundMicroUsd: 1 });
+  await settleAuxiliaryCost(owner, "extra", { ...bill, operationRef: "fixture:extra", reference: "fixture:extra-bill", actualMicroUsd: 150 });
+  await capture("overrun.db", overrun);
 }, 60000);
 
 afterAll(async () => { if (dir) await rm(dir, { recursive: true, force: true }); });
@@ -78,6 +82,126 @@ afterAll(async () => { if (dir) await rm(dir, { recursive: true, force: true });
 const paired = (snapshot: string) => check("--paired-inventory", snapshot, "pin", "inventory", "t", "owner");
 const history = (current = "late.db", earlier = "pending.db") =>
   check("--paired-history", current, "pin", "inventory", earlier, "old-pin", "old-inventory", "t", "owner");
+const budget = (snapshot: string, ...options: string[]) =>
+  check("--paired-inventory", snapshot, "pin", "inventory", "t", "owner", "--budget", "b", ...options);
+
+async function review(command: ReturnType<typeof check>) {
+  const result = await command.catch(error => error);
+  expect(result.code).toBe(1);
+  const report = JSON.parse(result.stdout);
+  expect(report.requiresReview).toBe(true);
+  return report;
+}
+
+it("compares the full budget in the same read-only copy without printing amounts or identifiers", async () => {
+  await inventory(final);
+  const before = await readFile(file("final.db"));
+  const result = await budget("final.db", "--require-settled", "--reject-overrun");
+  expect(JSON.parse(result.stdout)).toMatchObject({ matched: 2, requiresReview: false, archiveCompletenessVerified: false,
+    budget: { consistent: true, countersConsistent: true, attributionConsistent: true, differences: [],
+      pendingComponents: 0, hasRecordedOverrun: false, requireSettled: true, rejectOverrun: true } });
+  expect(result.stdout).not.toMatch(/fixture|owner|tenantId|intentId|budgetId|MicroUsd|bill-|\.db/);
+  expect((await readFile(file("final.db"))).equals(before)).toBe(true);
+});
+
+it("flags a valid subset missing a charged SQL receipt and pending tool hold", async () => {
+  await inventory([late[0]]);
+  expect(JSON.parse((await paired("late.db")).stdout).requiresReview).toBe(false);
+  const report = await review(budget("late.db"));
+  expect(report).toMatchObject({ matched: 1, mismatchLines: [], budget: { consistent: true, pendingComponents: 1,
+    differences: ["sql.recorded", "sql.settled", "sql.recordedActualMicroUsd",
+      "tool.recorded", "tool.pending", "tool.pendingReservedMicroUsd"] } });
+  expect(JSON.stringify(report)).not.toMatch(/"[^"]*MicroUsd":|fixture|owner|budgetId|\.db/);
+});
+
+it("detects an omitted zero model bill by count alone", async () => {
+  await inventory([final[1]]);
+  const report = await review(budget("final.db"));
+  expect(report.budget.differences).toEqual(["sql.recorded", "sql.settled", "sql.recordedActualMicroUsd",
+    "model.recorded", "model.settled"]);
+});
+
+it("finds an unlisted zero SQL hold with every pinned pair still present", async () => {
+  await inventory(final);
+  const path = file("zero.db");
+  await copyFile(file("final.db"), path);
+  await jobSqlite(path, "run", `INSERT INTO approval_contracts(tenant_id,id,release_id,payload,created_by)
+    SELECT tenant_id,'c3',release_id,json_set(payload,'$.id','c3','$.reservationId','s3'),'owner'
+    FROM approval_contracts WHERE id='c'`);
+  await jobSqlite(path, "run", `INSERT INTO execution_intents(tenant_id,id,contract_id,budget_id,reservation_id,principal_id,action_digest,reserved_units)
+    SELECT tenant_id,'i3','c3',budget_id,'s3',principal_id,action_digest,0 FROM execution_intents WHERE id='i'`);
+  expect(await review(budget(path))).toMatchObject({ matched: 2, mismatchLines: [],
+    budget: { consistent: true, pendingComponents: 1, differences: ["sql.recorded", "sql.pending"] } });
+});
+
+it("applies finality and overrun policies independently to matching pairs", async () => {
+  await inventory(late);
+  expect(JSON.parse((await budget("late.db", "--reject-overrun")).stdout).requiresReview).toBe(false);
+  expect((await review(budget("late.db", "--require-settled"))).budget).toMatchObject({
+    differences: [], pendingComponents: 1, hasRecordedOverrun: false, requireSettled: true });
+  await inventory(overrun);
+  expect(JSON.parse((await budget("overrun.db", "--require-settled")).stdout).requiresReview).toBe(false);
+  expect((await review(budget("overrun.db", "--reject-overrun"))).budget).toMatchObject({
+    differences: [], pendingComponents: 0, hasRecordedOverrun: true, rejectOverrun: true });
+});
+
+it("checks both historical budgets and distinguishes inconsistent counters from missing evidence", async () => {
+  await inventory(final);
+  await inventory(late, "old-");
+  const path = file("counters.db");
+  await copyFile(file("late.db"), path);
+  const verify = (...options: string[]) => check("--paired-history", "final.db", "pin", "inventory",
+    path, "old-pin", "old-inventory", "t", "owner", "--budget", "b", ...options);
+  expect(JSON.parse((await verify()).stdout)).toMatchObject({ requiresReview: false, continuity: { lateSettlements: 1 },
+    earlier: { budget: { pendingComponents: 1 } }, budget: { pendingComponents: 0 } });
+  expect((await review(verify("--require-settled"))).earlier.requiresReview).toBe(true);
+  await jobSqlite(path, "run", "UPDATE control_budgets SET spent_units=spent_units+1 WHERE id='b'");
+  const report = await review(verify());
+  expect(report).toMatchObject({ budget: { consistent: true }, earlier: { matched: 2, requiresReview: true,
+    budget: { consistent: false, countersConsistent: false, attributionConsistent: true, differences: [] } } });
+  expect(report).not.toHaveProperty("continuity");
+});
+
+it("reports unattributed audit entries even when every pinned amount and counter agrees", async () => {
+  await inventory(final);
+  const path = file("unassigned.db");
+  await copyFile(file("final.db"), path);
+  await jobSqlite(path, "run", `INSERT INTO control_object_events(tenant_id,object_kind,object_id,actor)
+    VALUES('t','auxiliary_cost_reserved','missing','owner')`);
+  expect(await review(budget(path))).toMatchObject({ matched: 2, mismatchLines: [], budget: {
+    differences: [], consistent: false, countersConsistent: true, attributionConsistent: false,
+    issues: { hasUnattributedRecords: true } } });
+});
+
+it("does not compare partial totals when a pinned digest differs", async () => {
+  await inventory(final);
+  const report = await review(budget("late.db"));
+  expect(report.auxiliaryMismatchLines).toEqual([2]);
+  expect(report).not.toHaveProperty("budget");
+});
+
+it("rejects a missing or unrelated budget and a substituted ledger view", async () => {
+  await inventory(final);
+  const path = file("other.db");
+  await copyFile(file("final.db"), path);
+  await jobSqlite(path, "run", "INSERT INTO control_budgets(tenant_id,id,limit_units) VALUES('t','other',100)");
+  for (const name of ["other", "missing"]) {
+    await expect(check("--paired-inventory", path, "pin", "inventory", "t", "owner", "--budget", name))
+      .rejects.toMatchObject(invalid);
+  }
+  await jobSqlite(path, "run", "ALTER TABLE control_budgets RENAME TO saved_budgets");
+  await jobSqlite(path, "run", "CREATE VIEW control_budgets AS SELECT * FROM saved_budgets");
+  await expect(budget(path)).rejects.toMatchObject(invalid);
+}, 15000);
+
+it("allows one budget and known non-repeated policies only on paired modes", async () => {
+  const base = ["final.db", "pin", "inventory", "t", "owner"];
+  for (const args of [[...base, "--budget", "b"], ...[["--budget"], ["--budget", "bad/id"], ["--require-settled"],
+    ["--budget", "b", "--unknown"], ["--budget", "b", "--budget", "b"],
+    ["--budget", "b", "--reject-overrun", "--reject-overrun"]].map(flags => ["--paired-inventory", ...base, ...flags])]) {
+    await expect(check(...args)).rejects.toMatchObject({ code: 2, stdout: "", stderr: expect.stringContaining("Usage:") });
+  }
+});
 
 it("recovers pinned empty and pending components without treating pending as a final bill", async () => {
   await inventory(empty);
