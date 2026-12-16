@@ -1,14 +1,14 @@
 import { execFile } from "node:child_process";
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { jobDatabase, jobSqlite } from "./fixtures/job-sqlite";
 import { stopBeforeDispatch } from "../lib/pre-dispatch-stop";
 import { persistControlObject } from "../lib/control-storage";
 import { approveSemanticRevision, promoteSemanticRevision, proposeSemanticRevision,
-  recordSemanticValidation, withdrawSemanticApproval } from "../lib/semantic-candidate-storage";
+  recordSemanticValidation, retireSemanticRelease, withdrawSemanticApproval } from "../lib/semantic-candidate-storage";
 import metric from "./fixtures/revenue-metric.json";
 import { recordMissingReleaseDenial } from "../lib/preapproval-denial";
 import { appendReceiptReasonCorrection } from "../lib/receipt-reason-correction";
@@ -24,6 +24,8 @@ async function compare(restored: string, reference: string, code: number, audit 
   expect(result.stderr).toBe("");
   expect(result.stdout).not.toMatch(/owner|sha256:|sqlite|"user"/);
   const report = JSON.parse(result.stdout);
+  if (audit) expect(report.semanticEventsChecked).toBe(report.checks.audit !== "unavailable");
+  else expect(report).not.toHaveProperty("semanticEventsChecked");
   expect(report.delegationAdmissionsCompared).toBe(report.checks.delegations!=="unavailable");
   expect(report).toMatchObject({ complete: code !== 2, servingAuthorized: false,
     executionAuthorized: false, retryAuthorized: false, settlementAuthorized: false });
@@ -74,6 +76,126 @@ it("detects audit rollback with unchanged objects and rejects a dangling checkpo
     expect((await compare(a, b, 2, true)).audit).toBe("unavailable");
   } finally { await rm(dir, { recursive: true, force: true }); }
 }, 60000);
+
+describe("semantic audit recovery", () => {
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+  let dir: string;
+  const path = (name: string) => join(dir, name + ".sqlite");
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), "gateway-semantic-audit-"));
+    const live = path("live");
+    await jobSqlite(live, "setup-v34");
+    await jobSqlite(live, "run", "INSERT INTO control_tenants VALUES ('peer','Peer')");
+    const owner = { db: jobDatabase(() => live), tenantId: "t", principalId: "owner" };
+    // Deliberately reuse the release ID as an approval ID in a different namespace.
+    const ids = { revisionId: "rev", approvalId: "r" };
+    const { definitionDigest } = await proposeSemanticRevision(owner, { revisionId: "rev", ownerId: "owner",
+      provenanceRef: "fixture:private", definitionJson: JSON.stringify(metric) });
+    await recordSemanticValidation(owner, "rev", definitionDigest, "fixture:review");
+    await approveSemanticRevision(owner, { ...ids, reviewedDigest: definitionDigest, evidenceRef: "fixture:review" });
+    await jobSqlite(live, "run", "VACUUM INTO ?", [path("before")]);
+    await withdrawSemanticApproval(owner, { ...ids, reason: "private-withdrawal" });
+    await retireSemanticRelease(owner, "r", "private-retirement");
+    await jobSqlite(live, "run", "VACUUM INTO ?", [path("both")]);
+    await copyFile(path("both"), path("copy"));
+  }, 30000);
+  afterAll(async () => { if (dir) await rm(dir, { recursive: true, force: true }); });
+
+  async function audit(left: string, right: string, code: number, tenant = "t") {
+    const result = await exec(python, ["-B", "scripts/check-restore-audit.py", "--tenant", tenant,
+      "--restored", path(left), "--reference", path(right)]).then(r => ({ ...r, code: 0 }),
+      (e: { code: number; stdout: string; stderr: string }) => e);
+    expect(result.code, result.stderr).toBe(code);
+    if (code === 2) {
+      expect(result.stdout).toBe("");
+      expect(result.stderr.trim()).toBe("No comparison: unusable snapshots, tenant or audit history.");
+      return;
+    }
+    expect(result.stderr).toBe("");
+    expect(result.stdout).not.toMatch(/owner|fixture:|private-|sqlite|sha256:|recorded_at/);
+    return JSON.parse(result.stdout);
+  }
+  async function pair(name: string, sql: string) {
+    await copyFile(path("both"), path(name));
+    const db = new DatabaseSync(path(name));
+    try {
+      db.exec("PRAGMA foreign_keys=OFF");
+      db.exec(sql);
+    } finally { db.close(); }
+    await copyFile(path(name), path(name + "-copy"));
+  }
+  it("links same-ID semantic events separately and reports actual growth", async () => {
+    const before = await readFile(path("both"));
+    const full = { withdrawals: 1, attributedRetirements: 1, legacyRetirements: 0 };
+    expect(await audit("both", "copy", 0)).toMatchObject({
+      auditComparison: "equal", semanticEvents: { restored: full, reference: full }, sinkVerified: false });
+    expect(await audit("before", "both", 1)).toMatchObject({ events: { referenceOnly: 2 },
+      semanticEvents: { restored: { withdrawals: 0, attributedRetirements: 0 }, reference: full } });
+    expect((await compare(path("both"), path("copy"), 0, true)).audit).toBe("equal");
+    expect((await readFile(path("both"))).equals(before)).toBe(true);
+  }, 60000);
+  it("counts legacy retirements only when both attribution fields and the event are absent", async () => {
+    await pair("legacy", `DROP TRIGGER retirement_no_update; DROP TRIGGER control_event_no_delete;
+      UPDATE dispatch_retired_releases SET retired_by=NULL,retired_at=NULL;
+      DELETE FROM control_object_events WHERE object_kind='semantic_release_retirement'`);
+    expect(await audit("legacy", "legacy-copy", 0)).toMatchObject({
+      semanticEvents: { restored: { withdrawals: 1, attributedRetirements: 0, legacyRetirements: 1 } }
+    });
+  });
+  it("keeps the aggregate incomplete on shared orphan events without hiding other results", async () => {
+    await pair("orphan", "DROP TRIGGER withdrawal_no_delete; DELETE FROM semantic_approval_withdrawals");
+    const left = path("orphan"), right = path("orphan-copy");
+    expect((await compare(left, right, 0)).withdrawals).toBe("equal");
+    expect(await compare(left, right, 2, true)).toMatchObject({ withdrawals: "equal", retirements: "equal", audit: "unavailable" });
+  }, 60000);
+  it("checks semantic inventories at the row limit without truncating legacy history", async () => {
+    await pair("limit", `DROP TRIGGER guard_semantic_retirement; DROP TRIGGER audit_semantic_retirement;
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<9999)
+      INSERT INTO dispatch_retired_releases(tenant_id,release_id,reason) SELECT 't','old-'||i,'legacy' FROM n`);
+    expect(await audit("limit", "limit-copy", 0)).toMatchObject({
+      semanticEvents: { restored: { legacyRetirements: 9999, attributedRetirements: 1 } }
+    });
+    const db = new DatabaseSync(path("limit-copy"));
+    try {
+      db.exec("PRAGMA foreign_keys=OFF");
+      db.exec("INSERT INTO dispatch_retired_releases(tenant_id,release_id,reason) VALUES ('t','over','legacy')");
+    } finally { db.close(); }
+    await audit("limit", "limit-copy", 2);
+    await audit("limit", "limit-copy", 0, "peer");
+  });
+  it.each([
+    ["lost withdrawal", "DROP TRIGGER withdrawal_no_delete; DELETE FROM semantic_approval_withdrawals"],
+    ["lost retirement", "DROP TRIGGER retirement_no_delete; DELETE FROM dispatch_retired_releases"],
+    ["no withdrawal event", "DROP TRIGGER control_event_no_delete; DELETE FROM control_object_events WHERE object_kind='semantic_approval_withdrawal'"],
+    ["no retirement event", "DROP TRIGGER control_event_no_delete; DELETE FROM control_object_events WHERE object_kind='semantic_release_retirement'"],
+    ["peer event", "DROP TRIGGER control_event_no_update; UPDATE control_object_events SET tenant_id='peer' WHERE object_kind='semantic_approval_withdrawal'"],
+    ["wrong actor", "DROP TRIGGER control_event_no_update; UPDATE control_object_events SET actor='private-actor' WHERE object_kind='semantic_release_retirement'"],
+    ["wrong clock", "DROP TRIGGER control_event_no_update; UPDATE control_object_events SET recorded_at='2090-01-01T00:00:00.000Z' WHERE object_kind='semantic_approval_withdrawal'"],
+    ["invalid shared clock", `DROP TRIGGER withdrawal_no_update; DROP TRIGGER control_event_no_update;
+      UPDATE semantic_approval_withdrawals SET withdrawn_at='2025-02-29T00:00:00.000Z';
+      UPDATE control_object_events SET recorded_at='2025-02-29T00:00:00.000Z' WHERE object_kind='semantic_approval_withdrawal'`],
+    ["nonpositive sequence", `DROP TRIGGER control_event_no_update;
+      UPDATE control_object_events SET sequence=0 WHERE object_kind='semantic_release_retirement'`],
+    ["wrong event ID", `DROP TRIGGER control_event_no_update;
+      UPDATE control_object_events SET object_id='R' WHERE object_kind='semantic_approval_withdrawal'`],
+    ["partial attribution", "DROP TRIGGER retirement_no_update; UPDATE dispatch_retired_releases SET retired_at=NULL"],
+    ["false legacy", "DROP TRIGGER retirement_no_update; UPDATE dispatch_retired_releases SET retired_by=NULL,retired_at=NULL"],
+    ["duplicate event", `INSERT INTO control_object_events(tenant_id,object_kind,object_id,actor,recorded_at)
+      SELECT tenant_id,object_kind,object_id,actor,recorded_at FROM control_object_events WHERE object_kind='semantic_release_retirement'`],
+    ["duplicate row", `ALTER TABLE semantic_approval_withdrawals RENAME TO original;
+      CREATE TABLE semantic_approval_withdrawals AS SELECT * FROM original UNION ALL SELECT * FROM original`],
+    ["mixed legacy duplicate", `ALTER TABLE dispatch_retired_releases RENAME TO original;
+      CREATE TABLE dispatch_retired_releases AS SELECT * FROM original UNION ALL
+      SELECT tenant_id,release_id,reason,NULL,NULL FROM original`],
+    ["marker view", `ALTER TABLE dispatch_retired_releases RENAME TO original;
+      CREATE VIEW dispatch_retired_releases AS SELECT * FROM original`],
+  ])("rejects shared semantic audit damage: %s", async (label, sql) => {
+    await pair(label, sql);
+    await audit(label, label + "-copy", 2);
+    if (label === "peer event") await audit(label, label + "-copy", 2, "peer");
+    if (label === "no withdrawal event") await audit(label, label + "-copy", 0, "peer");
+  });
+});
 
 it("keeps differences visible even when another comparison is unavailable", async () => {
   const dir = await mkdtemp(join(tmpdir(), "gateway-restore-"));

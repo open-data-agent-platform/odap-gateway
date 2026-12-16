@@ -55,6 +55,8 @@ def compare(name, paths, tenant, result_key, pin_args):
             return unavailable
         if name == "delegations" and report.get("scope") != "recorded-tenant-delegation-and-admission-history":
             return unavailable
+        if name == "audit" and report.get("semanticEventsChecked") is not True:
+            return unavailable
         if name == "postgresql" and report.get("scope") != (
                 "postgresql-attempt-accounting-and-controls-and-catalog-and-requests-and-receipts"):
             return unavailable
@@ -89,7 +91,7 @@ def main():
     parser.add_argument("--include-postgresql", action="store_true",
                         help="include tenant PostgreSQL accounting, controls, catalog, requests and receipts (0039+)")
     parser.add_argument("--include-audit", action="store_true",
-                        help="include tenant outbox events and consumer checkpoints, not delivery sinks")
+                        help="include tenant outbox events, semantic transition links and consumer checkpoints, not delivery sinks")
     args = parser.parse_args()
     try:
         paths = distinct_snapshots(args.restored, args.reference)
@@ -122,6 +124,8 @@ def main():
                   executionAuthorized=False, retryAuthorized=False, settlementAuthorized=False)
     if retained:
         report["retainedPins"] = retained
+    if args.include_audit:
+        report["semanticEventsChecked"] = checks["audit"] != "unavailable"
     print(json.dumps(report))
     if not complete:
         return 2

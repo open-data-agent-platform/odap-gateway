@@ -1095,6 +1095,23 @@ tenant events are normal; a checkpoint without a corresponding tenant event
 makes the comparison unavailable. This does not verify delivery or authorize
 replay. Use `scripts/check-restore-audit-prefix.py` for a separate sink.
 
+With `--include-audit`, `semanticEventsChecked: true` means each snapshot
+also passed a two-way check inside the selected tenant. Each approval
+withdrawal and attributed release retirement needs exactly one matching
+event with the same object kind, ID, actor and time. A missing, duplicate
+or orphan event makes `checks.audit` unavailable (exit 2), even if the
+copies agree. Other comparison results remain visible. Without this flag,
+the default marker comparisons alone do not establish audit coverage.
+
+The standalone audit report shows `semanticEvents.restored` and
+`semanticEvents.reference` counts for withdrawals, attributed retirements
+and legacy retirements. Only retirement markers lacking both actor and
+time qualify as legacy, and they must have no retirement event. Each
+marker inventory is limited to 10,000 rows per tenant. This check does
+not replace the full withdrawal and retirement comparisons. A marker
+and event missing together from both copies leave nothing to match;
+use separately retained evidence to detect such losses.
+
 The default twelve checks omit both audit checkpoint and PostgreSQL-specific
 history. For snapshots with migration 0039 or later, add `--include-postgresql`
 independently or alongside `--include-audit` to require an additional

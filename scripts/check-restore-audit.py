@@ -1,5 +1,6 @@
 """Compare tenant outboxes and acknowledgments in two detached Gateway snapshots."""
 import argparse
+from datetime import datetime
 import json
 from pathlib import Path
 import re
@@ -9,10 +10,42 @@ import sys
 from restore_snapshot import distinct_snapshots, open_snapshot
 
 
-TABLES = ("control_tenants", "control_object_events", "control_audit_checkpoints")
+TABLES = ("control_tenants", "control_object_events", "control_audit_checkpoints",
+          "semantic_approval_withdrawals", "dispatch_retired_releases")
+WITHDRAWAL = "semantic_approval_withdrawal"
+RETIREMENT = "semantic_release_retirement"
 
 
-def events(db, tenant):
+def semantic_history(db, tenant):
+    # Load the two bounded marker inventories independently of the event log.
+    # Approval and release identifiers occupy different namespaces.
+    expected, legacy = {}, set()
+    counts = dict(withdrawals=0, attributedRetirements=0, legacyRetirements=0)
+    for kind, query in (
+        (WITHDRAWAL, """SELECT approval_id,withdrawn_by,withdrawn_at FROM main.semantic_approval_withdrawals
+                        WHERE tenant_id=? COLLATE BINARY LIMIT 10001"""),
+        (RETIREMENT, """SELECT release_id,retired_by,retired_at FROM main.dispatch_retired_releases
+                        WHERE tenant_id=? COLLATE BINARY LIMIT 10001"""),
+    ):
+        for index, (key, actor, at) in enumerate(db.execute(query, (tenant,))):
+            if (index >= 10000 or not isinstance(key, str) or not key.strip()
+                    or (kind, key) in expected or (kind, key) in legacy):
+                raise ValueError("invalid semantic inventory")
+            if kind == RETIREMENT and actor is None and at is None:
+                # Pre-0017 markers did not produce an audit event.
+                legacy.add((kind, key))
+                counts["legacyRetirements"] += 1
+                continue
+            if (not isinstance(actor, str) or not actor.strip() or not isinstance(at, str)
+                    or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", at, re.ASCII)):
+                raise ValueError("invalid semantic attribution")
+            datetime.fromisoformat(at[:-1])
+            expected[kind, key] = (actor, at)
+            counts["withdrawals" if kind == WITHDRAWAL else "attributedRetirements"] += 1
+    return expected, counts
+
+
+def events(db, tenant, expected):
     if db.execute("SELECT id FROM control_tenants WHERE id=? COLLATE BINARY",
                   (tenant,)).fetchmany(2) != [(tenant,)]:
         raise ValueError("unknown tenant")
@@ -25,7 +58,12 @@ def events(db, tenant):
                 or not all(isinstance(v, str) and v for v in row[1:])):
             raise ValueError("invalid event")
         previous = row[0]
+        if row[1] in (WITHDRAWAL, RETIREMENT):
+            if previous <= 0 or expected.pop((row[1], row[2]), None) != row[3:]:
+                raise ValueError("unmatched semantic event")
         yield row
+    if expected:
+        raise ValueError("missing semantic event")
 
 
 def checkpoints(db, tenant):
@@ -80,13 +118,16 @@ def main():
             raise ValueError("missing tenant")
         a, b = distinct_snapshots(args.restored, args.reference)
         with open_snapshot(a, *TABLES) as left, open_snapshot(b, *TABLES) as right:
-            log = differences(events(left, args.tenant), events(right, args.tenant))
+            old, old_counts = semantic_history(left, args.tenant)
+            other, other_counts = semantic_history(right, args.tenant)
+            log = differences(events(left, args.tenant, old), events(right, args.tenant, other))
             positions = differences(checkpoints(left, args.tenant), checkpoints(right, args.tenant), cursors=True)
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
         print("No comparison: unusable snapshots, tenant or audit history.", file=sys.stderr)
         return 2
     differs = any(n for group in (log, positions) for key, n in group.items() if key != "matching")
     print(json.dumps(dict(auditComparison="different" if differs else "equal", events=log,
+                          semanticEventsChecked=True, semanticEvents=dict(restored=old_counts, reference=other_counts),
                           checkpoints=positions, sinkVerified=False, replayAuthorized=False)))
     return int(differs)
 
