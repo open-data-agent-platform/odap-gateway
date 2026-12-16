@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { openPostgresSqliteControl } from "../integrations/postgresql/sqlite-control";
+import { revokeContract } from "../lib/contract-lifecycle";
 import { approvePostgresRead, approvePostgresRevision, cancelPostgresRead, claimPostgresRead, observePostgresRead,
   preparePostgresDispatch, promotePostgresRevision, proposePostgresRevision, requestPostgresRead, stopPostgresRead,
   validatePostgresRevision } from "../lib/postgresql-control";
@@ -116,6 +117,106 @@ describe("offline PostgreSQL accounting restore", () => {
   const noWait = { count: 0, stale: 0, oldestMs: null };
   const emptyPressure = { attemptLimit: 0, missingConcurrencyLimit: 0, concurrencyLimit: 0, withinBothLimits: 0 };
   const captured = (name: string) => clock(name, "SELECT max(created_at) AS at FROM approval_contracts");
+  it("closes a revoked contract without treating it as a claim or a pending approval", async () => {
+    await copyFile(file("before"), file("withdraw"));
+    const store = openPostgresSqliteControl(file("withdraw"));
+    try {
+      const db = new DatabaseSync(file("withdraw"));
+      try {
+        const contract = db.prepare("SELECT contract_id FROM postgresql_read_approvals").get()?.contract_id as string;
+        expect(await revokeContract(pgAccess(store.db, "other-owner"), contract, "private-reason")).toBe(true);
+        db.prepare("VACUUM INTO ?").run(file("withdrawn"));
+        await stopPostgresRead(pgAccess(store.db), "request");
+        db.prepare("VACUUM INTO ?").run(file("withdrawn-stopped"));
+      } finally { db.close(); }
+    } finally { store.close(); }
+    const at = clock("withdrawn", "SELECT recorded_at AS at FROM contract_lifecycle_events WHERE state='revoked'");
+    const report = await usage("withdrawn", "tenant-a", ...asOf(at));
+    expect(report).toMatchObject({ unclaimed: 1, unresolved: 0, contractStates: { authorized: 0, revoked: 1, consumed: 0 },
+      unclaimedByApproval: { approved: { revokedOnly: 1, noStopOrRevocation: 0 } },
+      backlog: { awaitingClaim: { ...noWait, byCapacity: emptyPressure }, closedUnclaimed: { revoked: 1, expired: 0 } } });
+    expect(await backlog("withdrawn-stopped", at + 3600000)).toMatchObject({
+      closedUnclaimed: { stopped: 1, revoked: 0, expired: 0 } });
+    await expect(backlog("withdrawn", at - 1)).rejects.toMatchObject({ code: 2, stdout: "" });
+    await compare("before", "withdrawn", 0, "tenant-a", false, false, true);
+    expect(await compare("before", "withdrawn", 1, "tenant-a", false, false, false, true)).toMatchObject({
+      differences: { lifecycles: { changed: 1 }, approvals: { changed: 0 }, claims: { changed: 0 } }
+    });
+  });
+  it("counts joint contract and delegation revocation once and checks the later clock", async () => {
+    await copyFile(file("published"), file("dual"));
+    const store = openPostgresSqliteControl(file("dual"));
+    try {
+      const { delegationId } = await approvePostgresAgentFixture(store.db);
+      await revokePostgresDelegation(pgAccess(store.db), pgAgentOrigin, delegationId);
+      const db = new DatabaseSync(file("dual"));
+      try {
+        const contract = db.prepare("SELECT contract_id FROM postgresql_read_approvals").get()?.contract_id as string;
+        expect(await revokeContract(pgAccess(store.db, "owner"), contract, "private-withdrawal")).toBe(true);
+        // Separate the clocks deterministically even on fast CI workers.
+        db.exec(`UPDATE contract_lifecycle_events SET recorded_at='2090-01-01T00:00:00.000Z' WHERE state='revoked'`);
+        db.prepare("VACUUM INTO ?").run(file("dual-copy"));
+      } finally { db.close(); }
+    } finally { store.close(); }
+    const at = Date.parse("2090-01-01T00:00:00.000Z");
+    await expect(backlog("dual-copy", at - 1)).rejects.toMatchObject({ code: 2, stdout: "" });
+    expect(await usage("dual-copy", "tenant-a", ...asOf(at))).toMatchObject({
+      unclaimed: 1, unclaimedByApproval: { approved: { revokedOnly: 1 } },
+      backlog: { closedUnclaimed: { revoked: 1, expired: 0, stopped: 0 }, awaitingClaim: noWait }
+    });
+  });
+  it("detects a consumed contract even after the claim, receipt and audit event disappear", async () => {
+    await copyFile(file("event-only"), file("lifecycle-only"));
+    const db = new DatabaseSync(file("lifecycle-only"));
+    try {
+      db.exec(`DROP TRIGGER control_event_no_delete;
+        DELETE FROM control_object_events WHERE object_kind='receipt' AND object_id='pg-pending-private-intent'`);
+      expect(db.prepare("SELECT changes() AS n").get()?.n).toBe(1);
+    } finally { db.close(); }
+    await copyFile(file("lifecycle-only"), file("lifecycle-only-copy"));
+    await compare("lifecycle-only", "lifecycle-only-copy", 2, "tenant-a", false, false, false, true);
+    await expect(usage("lifecycle-only")).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
+  it("compares linked contract event sequences and ignores unrelated lifecycle rows", async () => {
+    await copyFile(file("claimed"), file("shift"));
+    const db = new DatabaseSync(file("shift"));
+    try {
+      db.exec(`INSERT INTO contract_lifecycle_events(tenant_id,contract_id,state,actor,reason)
+        VALUES('tenant-a','private-unrelated','consumed','other','unrelated')`);
+      db.prepare("VACUUM INTO ?").run(file("unlinked"));
+      db.exec("UPDATE contract_lifecycle_events SET sequence=sequence+100 WHERE state='consumed' AND actor='google:reader'");
+      db.prepare("VACUUM INTO ?").run(file("shifted"));
+    } finally { db.close(); }
+    await compare("claimed", "unlinked", 0, "tenant-a", false, false, false, true);
+    const result = await compare("claimed", "shifted", 1, "tenant-a", false, false, false, true);
+    expect(result.differences.lifecycles).toEqual({ changed: 1, restoredOnly: 0, referenceOnly: 0 });
+    expect((await usage("third-approved")).contractStates).toEqual({ authorized: 1, consumed: 2, revoked: 0 });
+  });
+  it.each([
+    ["lost initial", "DELETE FROM contract_lifecycle_events WHERE state='authorized'"],
+    ["lost consumption", "DELETE FROM contract_lifecycle_events WHERE state='consumed'"],
+    ["reordered", "UPDATE contract_lifecycle_events SET sequence=sequence+100 WHERE state='authorized'"],
+    ["extra", `INSERT INTO contract_lifecycle_events(tenant_id,contract_id,state,actor,reason)
+      SELECT tenant_id,contract_id,'revoked','google:owner','private-extra' FROM contract_lifecycle`],
+    ["issuer", "UPDATE contract_lifecycle_events SET actor='google:reader' WHERE state='authorized'"],
+    ["claim clock", "UPDATE contract_lifecycle_events SET recorded_at='2099-01-01T00:00:00.000Z' WHERE state='consumed'"],
+    ["current state", "DROP TRIGGER lifecycle_transition_guard; DROP TRIGGER lifecycle_changed; UPDATE contract_lifecycle SET state='authorized'"],
+    ["shared actor", `DROP TRIGGER lifecycle_transition_guard; DROP TRIGGER lifecycle_changed;
+      UPDATE contract_lifecycle SET changed_by='google:owner';
+      UPDATE contract_lifecycle_events SET actor='google:owner' WHERE state='consumed'`],
+    ["shared reason", `DROP TRIGGER lifecycle_transition_guard; DROP TRIGGER lifecycle_changed;
+      UPDATE contract_lifecycle SET reason='private-different';
+      UPDATE contract_lifecycle_events SET reason='private-different' WHERE state='consumed'`]
+  ])("rejects inconsistent PostgreSQL contract history: %s", async (label, sql) => {
+    const name = "contract-" + label;
+    await copyFile(file("claimed"), file(name));
+    const db = new DatabaseSync(file(name));
+    try { db.exec(sql); } finally { db.close(); }
+    await copyFile(file(name), file(name + "-copy"));
+    await compare(name, name + "-copy", 2, "tenant-a", false, false, false, true);
+    await expect(usage(name)).rejects.toMatchObject({ code: 2, stdout: "" });
+    expect(await usage(name, "tenant-b")).toMatchObject({ requests: 0 });
+  });
   it("replays overlapping claims even when both slots were released before capture", async () => {
     await copyFile(file("uncertain"), file("overlap"));
     const store = openPostgresSqliteControl(file("overlap"));
@@ -428,6 +529,7 @@ describe("offline PostgreSQL accounting restore", () => {
         DROP TRIGGER receipt_immutable_update; DROP TRIGGER control_event_no_update`);
       db.prepare("UPDATE postgresql_read_requests SET requested_at=?").run(issued);
       db.prepare("UPDATE postgresql_read_claims SET claimed_at=?").run(issued);
+      db.prepare("UPDATE contract_lifecycle_events SET recorded_at=? WHERE state='consumed'").run(issued);
       db.prepare("UPDATE evidence_receipts SET created_at=?,payload=json_set(payload,'$.recordedAt',?)").run(issued, issued);
       db.prepare("UPDATE control_object_events SET recorded_at=? WHERE object_kind='receipt'").run(issued);
     } finally { db.close(); }
@@ -466,6 +568,8 @@ describe("offline PostgreSQL accounting restore", () => {
         if (i === 20) continue;
         const claim = new Date(issued + (19 - i) * 7).toISOString(), id = "pg-pending-private-" + i;
         db.prepare("UPDATE postgresql_read_claims SET claimed_at=? WHERE request_id=?").run(claim, row.request_id);
+        db.prepare(`UPDATE contract_lifecycle_events SET recorded_at=? WHERE state='consumed' AND
+          contract_id=(SELECT contract_id FROM postgresql_read_approvals WHERE request_id=?)`).run(claim, row.request_id);
         db.prepare("UPDATE evidence_receipts SET created_at=?,payload=json_set(payload,'$.recordedAt',?) WHERE id=?").run(claim, claim, id);
         db.prepare("UPDATE control_object_events SET recorded_at=? WHERE object_kind='receipt' AND object_id=?").run(claim, id);
       }

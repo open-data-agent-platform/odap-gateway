@@ -219,6 +219,50 @@ def request_history(db, tenant, budgets, claims):
     return dict(requests=requests, approvals=approvals, delegations=delegations)
 
 
+def lifecycle_history(db, tenant, approvals, claims):
+    # Only PostgreSQL-linked contracts participate. The lifecycle log has
+    # its own sequence, independent of the object creation log.
+    current = {}
+    for contract, state, actor, reason in db.execute("""
+        SELECT contract_id,state,changed_by,reason FROM main.contract_lifecycle
+        WHERE tenant_id=? COLLATE BINARY AND contract_id COLLATE BINARY IN (
+          SELECT contract_id FROM main.postgresql_read_approvals WHERE tenant_id=? COLLATE BINARY LIMIT 10001
+        ) LIMIT 10001
+    """, (tenant, tenant)):
+        require(len(current) < 10000 and contract not in current)
+        current[contract] = (state, actor, reason)
+
+    histories = {}
+    previous = 0
+    for contract, state, actor, reason, at, sequence in db.execute("""
+        SELECT contract_id,state,actor,reason,recorded_at,sequence FROM main.contract_lifecycle_events
+        WHERE tenant_id=? COLLATE BINARY AND contract_id COLLATE BINARY IN (
+          SELECT contract_id FROM main.postgresql_read_approvals WHERE tenant_id=? COLLATE BINARY LIMIT 10001
+        ) ORDER BY sequence LIMIT 20001
+    """, (tenant, tenant)):
+        require(contract in current and type(sequence) is int and sequence > previous)
+        previous = sequence
+        events = histories.setdefault(contract, [])
+        require(len(events) < 2 and isinstance(reason, str) and reason.strip())
+        identifier(actor)
+        timestamp(at)
+        events.append((state, actor, reason, at, sequence))
+
+    result = {}
+    for request, (contract, owner, _, _, issued, _) in approvals.items():
+        events = histories.get(contract)
+        require(events and events[0][:4] == ("authorized", owner, "initial snapshot", issued))
+        state, actor, reason, at, _ = events[-1]
+        require(current[contract] == (state, actor, reason) and at >= issued)
+        if request in claims:
+            _, _, reader, _, claimed = claims[request]
+            require(events[-1][:4] == ("consumed", reader, "PostgreSQL read attempt claimed", claimed))
+        else:
+            require(len(events) == 1 or state == "revoked")
+        result[request] = events
+    return result
+
+
 def receipt_history(db, tenant, claims, observations, failures, controls):
     expected = {}
     for request, (intent, _, actor, _, claimed_at) in claims.items():
@@ -359,7 +403,7 @@ def budget_capacity(budgets, history):
 def inventory(path, tenant, include_controls, include_catalog, include_requests, include_receipts):
     required = CONTROL_TABLES if include_controls else ()
     if include_receipts:
-        required += ("evidence_receipts",)
+        required += ("evidence_receipts", "contract_lifecycle", "contract_lifecycle_events")
     if include_requests:
         required += REQUEST_TABLES
     if include_catalog:
@@ -412,6 +456,7 @@ def inventory(path, tenant, include_controls, include_catalog, include_requests,
             controls.update(request_history(db, tenant, budgets, claims))
         if include_receipts:
             controls["receipts"] = receipt_history(db, tenant, claims, observations, failures, controls)
+            controls["lifecycles"] = lifecycle_history(db, tenant, controls["approvals"], claims)
         if include_catalog:
             controls.update(catalog_history(db, tenant, budgets))
 
@@ -425,6 +470,13 @@ def inventory(path, tenant, include_controls, include_catalog, include_requests,
     return dict(budgets=budgets, claims=history, **controls), counts, pressure
 
 
+def revoked(history, key):
+    delegation = history["delegations"].get(key)
+    lifecycle = history["lifecycles"].get(key)
+    return ((delegation is not None and delegation[-1] is not None)
+            or (lifecycle is not None and lifecycle[-1][0] == "revoked"))
+
+
 def unclaimed_by_approval(history):
     groups = {stage: dict(noStopOrRevocation=0, requesterStopped=0, ownerStopped=0, revokedOnly=0)
               for stage in ("approved", "notApproved")}
@@ -433,11 +485,10 @@ def unclaimed_by_approval(history):
             continue
         group = groups["approved" if key in history["approvals"] else "notApproved"]
         stop = history["stops"].get(key)
-        delegation = history["delegations"].get(key)
-        # An explicit stop takes precedence over a revoked delegation for the same request.
+        # A stop takes precedence even when both the contract and delegation were revoked.
         if stop:
             group["requesterStopped" if stop[1] == request[0] else "ownerStopped"] += 1
-        elif delegation and delegation[-1] is not None:
+        elif revoked(history, key):
             group["revokedOnly"] += 1
         else:
             group["noStopOrRevocation"] += 1
@@ -463,6 +514,7 @@ def request_backlog(history, pressure, as_of, minutes):
         cancellation = history["cancellations"].get(key)
         # This measures one capture, not an earlier reconstruction of it.
         require(request[5] <= as_of and (not approval or approval[4] <= as_of))
+        require(not approval or history["lifecycles"][key][-1][3] <= as_of)
         require((not stop or stop[2] <= as_of) and (not cancellation or cancellation[2] <= as_of))
         if consent:
             # Migration 0036 fixes expiry at ten minutes after delegation.
@@ -482,7 +534,7 @@ def request_backlog(history, pressure, as_of, minutes):
                 waiting["awaitingOutcome"].append(claim[4])
         elif stop:
             closed["stopped"] += 1
-        elif consent and consent[6] is not None:
+        elif revoked(history, key):
             closed["revoked"] += 1
         elif (approval and approval[2] <= as_of) or (consent and consent[5] <= as_of):
             closed["expired"] += 1
@@ -506,6 +558,9 @@ def usage_metrics(path, tenant, as_of=None, minutes=None):
                                          include_requests=True, include_receipts=True)
     requests = history["requests"]
     issued = {key: approval[4] for key, approval in history["approvals"].items()}
+    states = dict(authorized=0, consumed=0, revoked=0)
+    for events in history["lifecycles"].values():
+        states[events[-1][0]] += 1
     by_cancellation = {source: dict(awaitingObservation=0, observationRequired=0, succeeded=0,
                                     failed57014=0, failed42501=0)
                        for source in ("notRequested", "byRequester", "byOwner")}
@@ -535,7 +590,7 @@ def usage_metrics(path, tenant, as_of=None, minutes=None):
                       (requests[key][5], at) for key, at in issued.items())),
                   approvalToClaimMs=stage_delays_ms(len(issued), (
                       (issued[key], claim[4]) for key, (claim, _, _) in history["claims"].items())),
-                  unclaimedByApproval=unclaimed_by_approval(history),
+                  contractStates=states, unclaimedByApproval=unclaimed_by_approval(history),
                   claimedByCancellation=by_cancellation,
                   capacity=counts["capacity"], concurrencyHistory=counts["concurrencyHistory"],
                   successes=len(successes), failures=failures, unresolved=counts["unresolved"],

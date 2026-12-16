@@ -228,6 +228,15 @@ other objects and tenants share the log. Receipt counts
 exclude denials and later reason corrections. Add `--include-catalog`
 separately for source head comparison.
 
+This mode also checks `lifecycles` for the contracts linked to PostgreSQL
+approvals. Each must start with the recorded issuer and creation time.
+Consumption must match a dispatch claim in both directions, including the
+reader, reason and time. Without a claim, the contract may remain authorized
+or have a recorded revocation. The current row must match its last event.
+The comparison includes lifecycle event sequences, which are independent
+of receipt creation sequences. An unrelated contract is outside this scope.
+`--include-requests` alone compares issuance, not subsequent transitions.
+
 Receipt comparisons and single-snapshot metrics also report
 `concurrencyHistory`. The verifier replays creation sequences, including
 events sharing a millisecond. Each approval must precede its claim. A
@@ -292,6 +301,9 @@ This read-only mode requires the catalog, request, approval, control and
 execution receipt checks. It reports no identifiers. Each retained request
 counts once as unclaimed, unresolved, failed or successful. An uncertain
 observation followed by a terminal failure counts only as a failure.
+`contractStates` counts linked approvals by their final recorded state
+(`authorized`, `consumed` or `revoked`). An authorized row does not establish
+that the approval is unexpired or that its delegation is still active.
 
 Two timing summaries use recorded UTC timestamps:
 
@@ -309,8 +321,9 @@ definition review time, provider latency or Gateway processing benchmarks.
 `unclaimedByApproval` splits requests without a dispatch claim into `approved`
 and `notApproved` by the presence of a retained approval. Within each group,
 `requesterStopped` and `ownerStopped` count explicit stops by actor. A stop
-takes precedence over delegation revocation, regardless of event order.
-`revokedOnly` counts revoked delegations without a stop. All others count as
+takes precedence over revocation, regardless of event order.
+`revokedOnly` counts each request with a revoked contract or delegation
+once, provided there was no explicit stop. All others count as
 `noStopOrRevocation`. The eight counts sum to `unclaimed`; stops on claimed
 requests are excluded. These are historical records, not a check of expiry,
 current eligibility, cancellation or abandonment.
@@ -368,7 +381,7 @@ These counts describe the snapshot, not the cause of the wait. Several
 requests can see the same free slot; none reserves it until claimed.
 
 The first two counts plus `closedUnclaimed` sum to `unclaimed`. Explicit
-stops take precedence over delegation revocation, then expiry at the
+stops take precedence over contract or delegation revocation, then expiry at the
 earlier applicable approval or delegation deadline. The last two counts
 sum to `unresolved`: stops, expiry and revocation do not finish an attempt.
 The report measures retained evidence only, not live eligibility,
