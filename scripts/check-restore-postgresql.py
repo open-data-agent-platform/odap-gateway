@@ -274,6 +274,51 @@ def receipt_history(db, tenant, claims, observations, failures, controls):
     return found
 
 
+def concurrency_bands(budgets, occupancy):
+    bands = dict(belowLimit=0, atLimit=0, overLimit=0, missingLimit=0)
+    for key, (_, limit) in budgets.items():
+        if limit is None:
+            bands["missingLimit"] += 1
+        elif occupancy[key] < limit:
+            bands["belowLimit"] += 1
+        else:
+            bands["atLimit" if occupancy[key] == limit else "overLimit"] += 1
+    return bands
+
+
+def concurrency_history(budgets, claims, controls, unresolved):
+    # receipt_history has already checked each payload against its original row.
+    # Replay the shared append order, not the wall clock or the receipt ID.
+    approvals = controls["approvals"]
+    seen = {approval[5] for approval in approvals.values()}
+    require(len(seen) == len(approvals))
+    bindings = {claim[0]: (claim[1], approvals[key][5]) for key, claim in claims.items()}
+    active = set()
+    occupied, peaks = Counter(), Counter()
+    tenant_peak = 0
+    for key, (receipt, sequence) in sorted(controls["receipts"].items(), key=lambda item: item[1][1]):
+        require(sequence not in seen)
+        seen.add(sequence)
+        payload = receipt[4]
+        intent = payload["intentId"]
+        budget, approved = bindings[intent]
+        if key == "pg-pending-" + intent:
+            require(approved < sequence)
+            active.add(intent)
+            occupied[budget] += 1
+            peaks[budget] = max(peaks[budget], occupied[budget])
+            tenant_peak = max(tenant_peak, len(active))
+        else:
+            require(intent in active)
+            if payload["outcome"] in ("succeeded", "failed"):
+                active.remove(intent)
+                occupied[budget] -= 1
+    require(len(active) == unresolved)
+    return dict(tenantPeak=tenant_peak, largestBudgetPeak=max(peaks.values(), default=0),
+                budgetsWithOverlap=sum(peak > 1 for peak in peaks.values()),
+                budgetPeaks=concurrency_bands(budgets, peaks))
+
+
 def budget_capacity(budgets, history):
     spent, occupied = Counter(), Counter()
     for claim, observation, failure in history.values():
@@ -284,7 +329,7 @@ def budget_capacity(budgets, history):
             occupied[budget] += 1
 
     attempts = dict(belowLimit=0, atLimit=0)
-    concurrency = dict(belowLimit=0, atLimit=0, overLimit=0, missingLimit=0)
+    concurrency = concurrency_bands(budgets, occupied)
     without_limit = 0
     pressure = {}
     for key, (quota, limit) in budgets.items():
@@ -293,17 +338,15 @@ def budget_capacity(budgets, history):
         exhausted = spent[key] == quota
         attempts["atLimit" if exhausted else "belowLimit"] += 1
         if limit is None:
-            concurrency["missingLimit"] += 1
             without_limit += occupied[key]
-            pressure[key] = "missingConcurrencyLimit"
-        elif occupied[key] >= limit:
-            concurrency["atLimit" if occupied[key] == limit else "overLimit"] += 1
-            pressure[key] = "concurrencyLimit"
-        else:
-            concurrency["belowLimit"] += 1
-            pressure[key] = "withinBothLimits"
         if exhausted:
             pressure[key] = "attemptLimit"
+        elif limit is None:
+            pressure[key] = "missingConcurrencyLimit"
+        elif occupied[key] >= limit:
+            pressure[key] = "concurrencyLimit"
+        else:
+            pressure[key] = "withinBothLimits"
 
     capacity = dict(budgets=len(budgets), attempts=attempts, concurrency=concurrency,
                     unresolvedWithoutLimit=without_limit, withinBothLimits=sum(
@@ -374,6 +417,8 @@ def inventory(path, tenant, include_controls, include_catalog, include_requests,
 
     history = {key: (row, observations.get(key), failures.get(key)) for key, row in claims.items()}
     counts, pressure = budget_capacity(budgets, history)
+    if include_receipts:
+        counts["concurrencyHistory"] = concurrency_history(budgets, claims, controls, counts["unresolved"])
     counts.update({name: len(rows) for name, rows in controls.items()})
     if include_catalog:
         counts["activeHeads"] = sum(active for _, active in controls["heads"].values())
@@ -492,7 +537,7 @@ def usage_metrics(path, tenant, as_of=None, minutes=None):
                       (issued[key], claim[4]) for key, (claim, _, _) in history["claims"].items())),
                   unclaimedByApproval=unclaimed_by_approval(history),
                   claimedByCancellation=by_cancellation,
-                  capacity=counts["capacity"],
+                  capacity=counts["capacity"], concurrencyHistory=counts["concurrencyHistory"],
                   successes=len(successes), failures=failures, unresolved=counts["unresolved"],
                   firstSuccessMs=elapsed, **weekly_usage(successes),
                   providerVerified=False, pilotAcceptance=False, retryAuthorized=False, servingAuthorized=False)

@@ -222,11 +222,28 @@ checked within the selected tenant. The verifier reads the event log
 independently of the receipts. An orphan event, a missing or duplicate
 event, a nonpositive event sequence, or a receipt inconsistent with its
 history prevents comparison and usage reporting, even if both copies
-share the defect. If only the positive creation sequence changed between
-copies, the comparison counts the receipt as changed. Sequence gaps are
-normal because other objects and tenants share the log. Receipt counts
+share the defect. If a sequence changes but the order remains valid, the
+comparison counts the receipt as changed. Sequence gaps are normal because
+other objects and tenants share the log. Receipt counts
 exclude denials and later reason corrections. Add `--include-catalog`
 separately for source head comparison.
+
+Receipt comparisons and single-snapshot metrics also report
+`concurrencyHistory`. The verifier replays creation sequences, including
+events sharing a millisecond. Each approval must precede its claim. A
+cancellation or an uncertain observation can appear in either order while
+the claim is open. Only a success or acknowledged failure closes it.
+Reversed dependencies or reused sequences among the selected approvals
+and receipts prevent the report.
+
+- `tenantPeak` is the largest number of simultaneously open claims across
+  the tenant, not the sum of the individual budget peaks.
+- `largestBudgetPeak` is the highest peak on any one budget, zero without
+  claims. `budgetsWithOverlap` counts budgets that reached two or more.
+- `budgetPeaks` compares each budget's peak with its limit **at capture**,
+  using the same categories as `capacity.concurrency`. These are retained
+  reservations, not concurrent server queries. A high peak does not prove
+  the limit was in force at the time.
 
 No mode authenticates backups or establishes provider
 state. Reconcile discrepancies against retained evidence;

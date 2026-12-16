@@ -5,13 +5,15 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { openPostgresSqliteControl } from "../integrations/postgresql/sqlite-control";
-import { approvePostgresRead, cancelPostgresRead, claimPostgresRead, observePostgresRead, preparePostgresDispatch,
-  requestPostgresRead, stopPostgresRead } from "../lib/postgresql-control";
+import { approvePostgresRead, approvePostgresRevision, cancelPostgresRead, claimPostgresRead, observePostgresRead,
+  preparePostgresDispatch, promotePostgresRevision, proposePostgresRevision, requestPostgresRead, stopPostgresRead,
+  validatePostgresRevision } from "../lib/postgresql-control";
 import { recordPostgresFailure } from "../lib/postgresql-terminal";
 import { approvePostgresAgentFixture, pgAgentOrigin } from "./fixtures/postgresql-agent";
 import { revokePostgresDelegation } from "../lib/postgresql-agent";
 import { initializePostgresLocalFixture } from "./fixtures/postgresql-local-store";
-import { approvePostgresFixture, pgAccess, pgAction, publishPostgresFixture, seedPostgresControl } from "./fixtures/postgresql-control";
+import { postgresDefinition } from "./fixtures/postgresql";
+import { approvePostgresFixture, pgAccess, pgAction, pgRun, publishPostgresFixture, seedPostgresControl } from "./fixtures/postgresql-control";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
 const exec = promisify(execFile);
@@ -114,6 +116,119 @@ describe("offline PostgreSQL accounting restore", () => {
   const noWait = { count: 0, stale: 0, oldestMs: null };
   const emptyPressure = { attemptLimit: 0, missingConcurrencyLimit: 0, concurrencyLimit: 0, withinBothLimits: 0 };
   const captured = (name: string) => clock(name, "SELECT max(created_at) AS at FROM approval_contracts");
+  it("replays overlapping claims even when both slots were released before capture", async () => {
+    await copyFile(file("uncertain"), file("overlap"));
+    const store = openPostgresSqliteControl(file("overlap"));
+    try {
+      const access = pgAccess(store.db);
+      await approvePostgresFixture(store.db, "second");
+      const { row } = await preparePostgresDispatch(access, "second");
+      expect(await claimPostgresRead(access, row, "private-second")).toBe(true);
+      expect(await observePostgresRead(access, "second", "private-second", "succeeded")).toBe(true);
+      const db = new DatabaseSync(file("overlap"));
+      try {
+        const digest = db.prepare("SELECT statement_digest FROM postgresql_read_claims WHERE request_id='request'")
+          .get()?.statement_digest as string;
+        expect(await recordPostgresFailure(access, "request", "private-intent", digest, "57014")).toBe(true);
+        db.prepare("VACUUM INTO ?").run(file("overlap-copy"));
+        db.exec("DROP TRIGGER postgresql_concurrency_no_update; UPDATE postgresql_concurrency_limits SET limit_in_flight=1");
+        db.prepare("VACUUM INTO ?").run(file("lower-limit"));
+        db.exec("DROP TRIGGER postgresql_concurrency_no_delete; DELETE FROM postgresql_concurrency_limits");
+        db.prepare("VACUUM INTO ?").run(file("no-limit"));
+      } finally { db.close(); }
+    } finally { store.close(); }
+    const before = await readFile(file("overlap-copy"));
+    const peak = { tenantPeak: 2, largestBudgetPeak: 2, budgetsWithOverlap: 1,
+      budgetPeaks: { belowLimit: 0, atLimit: 1, overLimit: 0, missingLimit: 0 } };
+    expect(await usage("overlap-copy")).toMatchObject({ unresolved: 0, concurrencyHistory: peak });
+    expect(await usage("lower-limit")).toMatchObject({ capacity: { concurrency: { belowLimit: 1 } },
+      concurrencyHistory: { budgetPeaks: { atLimit: 0, overLimit: 1 } } });
+    expect(await usage("no-limit")).toMatchObject({ concurrencyHistory: { tenantPeak: 2, budgetPeaks: { missingLimit: 1 } } });
+    const report = await compare("overlap-copy", "done", 1, "tenant-a", false, false, false, true);
+    expect(report.restored.concurrencyHistory).toEqual(peak);
+    expect(report.reference.concurrencyHistory).toMatchObject({ tenantPeak: 1, largestBudgetPeak: 1, budgetsWithOverlap: 0 });
+    expect((await compare("overlap-copy", "done", 1)).restored).not.toHaveProperty("concurrencyHistory");
+    expect((await readFile(file("overlap-copy"))).equals(before)).toBe(true);
+  });
+  it("uses append order for a claim and success recorded in the same millisecond", async () => {
+    await copyFile(file("done"), file("tie"));
+    const db = new DatabaseSync(file("tie"));
+    try {
+      const tick = db.prepare("SELECT claimed_at FROM postgresql_read_claims WHERE request_id='second'").get()?.claimed_at as string;
+      db.exec("DROP TRIGGER postgresql_observation_no_update; DROP TRIGGER receipt_immutable_update; DROP TRIGGER control_event_no_update");
+      db.prepare("UPDATE postgresql_read_observations SET observed_at=? WHERE request_id='second'").run(tick);
+      db.prepare(`UPDATE evidence_receipts SET created_at=?,payload=json_set(payload,'$.recordedAt',?)
+        WHERE id='pg-observed-private-second'`).run(tick, tick);
+      db.prepare("UPDATE control_object_events SET recorded_at=? WHERE object_id='pg-observed-private-second'").run(tick);
+      db.prepare("VACUUM INTO ?").run(file("tie-good"));
+      db.exec("UPDATE control_object_events SET sequence=sequence+100 WHERE object_id='pg-pending-private-second'");
+      db.prepare("VACUUM INTO ?").run(file("tie-reversed"));
+    } finally { db.close(); }
+    expect(await usage("tie-good")).toMatchObject({ unresolved: 0, concurrencyHistory: { tenantPeak: 1 } });
+    await expect(usage("tie-reversed")).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
+  it("rejects sequence reuse across unrelated approvals and receipts in a detached copy", async () => {
+    await copyFile(file("done"), file("reused-sequence"));
+    const db = new DatabaseSync(file("reused-sequence"));
+    try {
+      db.exec(`ALTER TABLE control_object_events RENAME TO original_events;
+        CREATE TABLE control_object_events AS SELECT * FROM original_events;
+        UPDATE control_object_events SET sequence=(SELECT sequence FROM original_events WHERE object_id='pg-failed-private-intent')
+        WHERE object_kind='contract' AND object_id=(SELECT contract_id FROM postgresql_read_approvals WHERE request_id='second')`);
+      expect(db.prepare("SELECT changes() AS n").get()?.n).toBe(1);
+    } finally { db.close(); }
+    await expect(usage("reused-sequence")).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
+  it("separates the tenant peak from simultaneous claims on different source budgets", async () => {
+    await copyFile(file("claimed"), file("rotate"));
+    const store = openPostgresSqliteControl(file("rotate"));
+    try {
+      const db = store.db, owner = pgAccess(db, "owner"), reader = pgAccess(db);
+      await pgRun(db, "INSERT INTO postgresql_read_budgets VALUES('tenant-a','private-other',1)");
+      await pgRun(db, "INSERT INTO postgresql_concurrency_limits VALUES('tenant-a','private-other',1)");
+      await pgRun(db, `INSERT INTO postgresql_source_versions
+        SELECT tenant_id,'revision-2',target,owner_id,connection_ref,connection_digest,source_json,role_name,
+          'private-other',valid_until FROM postgresql_source_versions WHERE id='revision-1'`);
+      await pgRun(db, "UPDATE postgresql_source_heads SET source_id='revision-2' WHERE target='orders'");
+      const revisionId = "revision-other", approvalId = "approval-other", releaseId = "release-other";
+      const revision = await proposePostgresRevision(pgAccess(db, "reviewer"), { revisionId,
+        provenanceRef: "synthetic:rotation", definition: { ...postgresDefinition, sourceRevision: "revision-2" } });
+      const review = { revisionId, reviewedDigest: revision.definitionDigest, evidenceRef: "synthetic:rotation" };
+      await validatePostgresRevision(owner, review);
+      await approvePostgresRevision(owner, { ...review, approvalId });
+      await promotePostgresRevision(owner, { revisionId, approvalId, releaseId });
+      await requestPostgresRead(reader, { requestId: "other", releaseId, action: pgAction });
+      await approvePostgresRead(owner, { requestId: "other", releaseId, sourceId: "revision-2",
+        requesterId: "google:reader", reviewedAction: pgAction });
+      const { row } = await preparePostgresDispatch(reader, "other");
+      expect(await claimPostgresRead(reader, row, "private-other-intent")).toBe(true);
+      const snapshot = new DatabaseSync(file("rotate"));
+      try { snapshot.prepare("VACUUM INTO ?").run(file("rotated-copy")); } finally { snapshot.close(); }
+    } finally { store.close(); }
+    expect(await usage("rotated-copy")).toMatchObject({ unresolved: 2, concurrencyHistory: { tenantPeak: 2,
+      largestBudgetPeak: 1, budgetsWithOverlap: 0, budgetPeaks: { belowLimit: 1, atLimit: 1 } } });
+    expect(await usage("rotated-copy", "tenant-b")).toMatchObject({ concurrencyHistory: {
+      tenantPeak: 0, largestBudgetPeak: 0, budgetsWithOverlap: 0, budgetPeaks: { belowLimit: 0, atLimit: 0 } } });
+  });
+  it.each([
+    ["approval after claim", "object_kind='contract' AND object_id=(SELECT contract_id FROM postgresql_read_approvals WHERE request_id='request')"],
+    ["claim after success", "object_id='pg-pending-private-second'"],
+    ["uncertainty after failure", "object_id='pg-observed-private-intent'"],
+    ["cancellation after failure", "object_id='pg-cancel-private-intent'"]
+  ])("rejects contradictory receipt ordering in matching copies: %s", async (label, predicate) => {
+    const name = "replay-" + label;
+    await copyFile(file("done"), file(name));
+    const db = new DatabaseSync(file(name));
+    try {
+      db.exec(`DROP TRIGGER control_event_no_update;
+        UPDATE control_object_events SET sequence=sequence+100 WHERE ${predicate}`);
+      expect(db.prepare("SELECT changes() AS n").get()?.n).toBe(1);
+    } finally { db.close(); }
+    await copyFile(file(name), file(name + "-copy"));
+    await compare(name, name + "-copy", 2, "tenant-a", false, false, false, true);
+    await expect(usage(name)).rejects.toMatchObject({ code: 2, stdout: "" });
+    expect(await usage(name, "tenant-b")).toMatchObject({ requests: 0 });
+  });
   it("does not pool exhausted attempts with a spare budget after terminal outcomes", async () => {
     await copyFile(file("third-approved"), file("spare"));
     const db = new DatabaseSync(file("spare"));
