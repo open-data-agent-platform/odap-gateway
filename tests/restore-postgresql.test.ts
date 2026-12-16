@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { openPostgresSqliteControl } from "../integrations/postgresql/sqlite-control";
 import { revokeContract } from "../lib/contract-lifecycle";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
-import { retireSemanticRelease } from "../lib/semantic-candidate-storage";
+import { retireSemanticRelease, withdrawSemanticApproval } from "../lib/semantic-candidate-storage";
 import { approvePostgresRead, approvePostgresRevision, cancelPostgresRead, claimPostgresRead, observePostgresRead,
   preparePostgresDispatch, promotePostgresRevision, proposePostgresRevision, requestPostgresRead, stopPostgresRead,
   validatePostgresRevision } from "../lib/postgresql-control";
@@ -16,7 +16,8 @@ import { approvePostgresAgentFixture, pgAgentOrigin } from "./fixtures/postgresq
 import { revokePostgresDelegation } from "../lib/postgresql-agent";
 import { initializePostgresLocalFixture } from "./fixtures/postgresql-local-store";
 import { postgresDefinition } from "./fixtures/postgresql";
-import { approvePostgresFixture, pgAccess, pgAction, pgRun, publishPostgresFixture, seedPostgresControl } from "./fixtures/postgresql-control";
+import { approvePostgresFixture, approvePostgresRevisionFixture, pgAccess, pgAction, pgRun,
+  publishPostgresFixture, seedPostgresControl } from "./fixtures/postgresql-control";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
 const exec = promisify(execFile);
@@ -124,6 +125,73 @@ describe("offline PostgreSQL accounting restore", () => {
     await copyFile(file("event-only"), file("event-only-copy"));
   }, 30000);
   afterAll(async () => { if (dir) await rm(dir, { recursive: true, force: true }); });
+
+  describe("withdrawn PostgreSQL approvals", () => {
+    beforeAll(async () => {
+      const path = file("withdrawal-live");
+      initializePostgresLocalFixture(path);
+      const store = openPostgresSqliteControl(path);
+      const native = new DatabaseSync(path);
+      try {
+        await seedPostgresControl(store.db);
+        const ids = await approvePostgresRevisionFixture(store.db, "unpublished", "private-approval");
+        native.exec("UPDATE postgresql_source_heads SET active=0");
+        native.prepare("VACUUM INTO ?").run(file("approved-only"));
+        await withdrawSemanticApproval(pgAccess(store.db, "owner"), { ...ids, reason: "private-reason" });
+        native.prepare("VACUUM INTO ?").run(file("revision-withdrawn"));
+        native.exec("UPDATE control_memberships SET active=0");
+        native.prepare("VACUUM INTO ?").run(file("withdrawn-inactive"));
+      } finally { native.close(); store.close(); }
+    });
+
+    async function comparison(left: string, right: string, expected: number, aggregate = false) {
+      const args = aggregate ? ["scripts/check-restore-gateway.py", "--include-audit", "--include-postgresql"]
+        : ["scripts/check-restore-withdrawals.py"];
+      const result = await exec(python, ["-B", ...args, "--tenant", "tenant-a", "--restored", file(left),
+        "--reference", file(right)]).then(r => ({ ...r, code: 0 }), (e: { code: number; stdout: string; stderr: string }) => e);
+      expect(result.code, result.stderr + result.stdout).toBe(expected);
+      expect(result.stdout + result.stderr).not.toMatch(/google:|private-|unpublished|revision-1|orders|\btenant-a\b|\.sqlite/);
+      if (expected === 2) {
+        expect(result.stdout).toBe("");
+        expect(result.stderr).toMatch(/^No comparison:/);
+        return;
+      }
+      expect(result.stderr).toBe("");
+      return JSON.parse(result.stdout);
+    }
+    it("detects a lost PostgreSQL withdrawal in both the ledger and semantic audit", async () => {
+      expect(await comparison("approved-only", "revision-withdrawn", 1, true)).toMatchObject({
+        complete: true, semanticEventsChecked: true, servingAuthorized: false,
+        checks: { withdrawals: "different", audit: "different", postgresql: "equal" } });
+      await copyFile(file("revision-withdrawn"), file("revision-withdrawn-copy"));
+      expect(await comparison("revision-withdrawn", "revision-withdrawn-copy", 0, true)).toMatchObject({
+        complete: true, checks: { withdrawals: "equal", audit: "equal" }, executionAuthorized: false });
+    }, 30000);
+    it("compares the original source after PostgreSQL owner and head deactivation", async () => {
+      expect(await comparison("revision-withdrawn", "withdrawn-inactive", 0)).toMatchObject({
+        withdrawalComparison: "equal", restored: { withdrawals: 1 }, publicationAuthorized: false });
+      expect(await comparison("approved-only", "withdrawn-inactive", 1)).toMatchObject({
+        referenceOnly: 1, changed: 0, restoredOnly: 0 });
+    });
+    it.each([
+      ["owner", "UPDATE postgresql_source_versions SET owner_id='google:other-owner'"],
+      ["target", "UPDATE postgresql_source_versions SET target='other'"],
+      ["table", "UPDATE postgresql_source_versions SET source_json=json_set(source_json,'$.table','other')"],
+      ["missing", "DELETE FROM postgresql_source_versions"],
+      ["view", `ALTER TABLE postgresql_source_versions RENAME TO previous;
+        CREATE VIEW postgresql_source_versions AS SELECT * FROM previous`],
+    ])("rejects shared PostgreSQL withdrawal source damage: %s", async (kind, mutation) => {
+      const name = "withdrawal-" + kind;
+      await copyFile(file("revision-withdrawn"), file(name));
+      const db = new DatabaseSync(file(name));
+      try {
+        db.exec("PRAGMA foreign_keys=OFF; DROP TRIGGER postgresql_source_no_update; DROP TRIGGER postgresql_source_no_delete;" + mutation);
+      } finally { db.close(); }
+      await copyFile(file(name), file(name + "-copy"));
+      await comparison(name, name + "-copy", 2);
+    });
+  });
+
   async function usage(name: string, tenant = "tenant-a", ...args: string[]) {
     const result = await exec(python, ["-B", "scripts/check-restore-postgresql.py",
       "--metrics-snapshot", file(name), "--tenant", tenant, ...args]);

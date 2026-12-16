@@ -985,8 +985,11 @@ python -B scripts/check-restore-withdrawals.py --restored restored.sqlite --refe
 The tool binds each withdrawal to its original approval, revision and validation,
 including the owner, reviewer, proposer, evidence references and chronology. It
 checks the digest of the stored definition bytes and refuses conflicting recorded
-promotions for the approval or revision. Current membership and catalog changes
-do not hide history. Definition whitespace changes without a matching digest are
+promotions for the approval or revision. For a [PostgreSQL withdrawal](POSTGRESQL_CONNECTOR.md#governed-lifecycle)
+it also requires the original source version (0035+) in that tenant, matching
+the owner, target and physical table including its tenant column. BigQuery-only
+snapshots do not require PostgreSQL tables. Current membership and source head
+changes do not hide history. Definition whitespace changes without a matching digest are
 unusable; this is not structural JSON equivalence. Reasons can retain line breaks.
 
 Only counts are emitted. Exit 0 means equal recorded sets, possibly equally stale;

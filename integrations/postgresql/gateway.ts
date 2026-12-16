@@ -12,6 +12,7 @@ const commandFields: Record<string, string[]> = {
   propose: ["revisionId", "provenanceRef", "definition"], review: ["revisionId"],
   validate: ["revisionId", "reviewedDigest", "evidenceRef"],
   "approve-revision": ["approvalId", "revisionId", "reviewedDigest", "evidenceRef"],
+  "withdraw-revision": ["approvalId", "revisionId", "reason"],
   publish: ["releaseId", "approvalId", "revisionId"], retire: ["releaseId", "reason"],
   request: ["requestId", "releaseId", "action"],
   "approve-read": ["requestId", "releaseId", "sourceId", "requesterId", "reviewedAction"],

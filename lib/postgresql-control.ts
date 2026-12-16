@@ -2,7 +2,7 @@ import { canonicalControlJson, isSemanticRelease, sha256Text } from "./control-o
 import type { ControlAccess } from "./control-storage";
 import { compilePostgresMetric, type PostgresSource } from "./postgresql-metric-compiler";
 import { exactFields, routeId } from "./control-command-request";
-import { promoteSemanticRevision, retireSemanticRelease } from "./semantic-candidate-storage";
+import { promoteSemanticRevision, retireSemanticRelease, withdrawSemanticApproval } from "./semantic-candidate-storage";
 import { postgresAgentAudience, postgresAgentBinding, type PostgresAgentProof } from "./postgresql-agent";
 import { exportPostgresEvidence } from "./postgresql-evidence-export";
 import { exportPostgresDenialEvidence } from "./postgresql-denial-evidence-export";
@@ -103,6 +103,21 @@ export async function approvePostgresRevision(access: ControlAccess, input: {
     .bind(input.approvalId, JSON.parse(r.definition_json).sourceRevision, access.tenantId, input.revisionId,
       input.reviewedDigest, input.evidenceRef, access.principalId).first());
   return { approvalId: input.approvalId };
+}
+
+export async function withdrawPostgresRevision(access: ControlAccess, input: {
+  approvalId: string; revisionId: string; reason: string;
+}) {
+  postgresControlId(input.approvalId);
+  postgresControlId(input.revisionId);
+  if (!label(input.reason)) throw new PostgresControlDenied();
+  // Scope the immutable revision, not the current source head. The shared write
+  // checks the exact approval, active owner and competing promotion atomically.
+  required(await access.db.prepare(`SELECT id FROM semantic_candidate_revisions
+    WHERE tenant_id=? AND id=? AND owner_id=?
+      AND json_extract(definition_json,'$.profile')='odap.postgresql-metric.v1'`)
+    .bind(access.tenantId, input.revisionId, access.principalId).first());
+  return withdrawSemanticApproval(access, input);
 }
 
 export async function promotePostgresRevision(access: ControlAccess, input: {
@@ -299,6 +314,10 @@ export async function postgresControlCommand(access: ControlAccess, command: str
     case "review": return reviewPostgresRevision(access, fields(["revisionId"]).revisionId as string);
     case "validate": { const d = fields(["revisionId", "reviewedDigest", "evidenceRef"]); return validatePostgresRevision(access, d as Parameters<typeof validatePostgresRevision>[1]); }
     case "approve-revision": { const d = fields(["approvalId", "revisionId", "reviewedDigest", "evidenceRef"]); return approvePostgresRevision(access, d as Parameters<typeof approvePostgresRevision>[1]); }
+    case "withdraw-revision": {
+      const d = fields(["approvalId", "revisionId", "reason"]);
+      return withdrawPostgresRevision(access, d as Parameters<typeof withdrawPostgresRevision>[1]);
+    }
     case "publish": { const d = fields(["releaseId", "approvalId", "revisionId"]); return promotePostgresRevision(access, d as Parameters<typeof promotePostgresRevision>[1]); }
     case "retire": { const d = fields(["releaseId", "reason"]); return retireSemanticRelease(access, d.releaseId as string, d.reason as string); }
     case "request": { const d = fields(["requestId", "releaseId", "action"]); return requestPostgresRead(access, d as Parameters<typeof requestPostgresRead>[1]); }

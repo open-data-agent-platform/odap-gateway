@@ -27,13 +27,19 @@ export async function seedPostgresControl(db: D1Database, digest = "sha256:" + "
   await pgRun(db, "INSERT INTO postgresql_source_heads VALUES('tenant-a','orders','revision-1',1)");
 }
 
-export async function publishPostgresFixture(db: D1Database, definition: unknown = postgresDefinition) {
+export async function approvePostgresRevisionFixture(db: D1Database, revisionId: string, approvalId: string,
+  definition: unknown = postgresDefinition) {
   const owner = pgAccess(db, "owner");
-  const r = await proposePostgresRevision(pgAccess(db, "reviewer"), { revisionId: "revision", provenanceRef: "synthetic:test", definition });
-  const review = { revisionId: "revision", reviewedDigest: r.definitionDigest, evidenceRef: "synthetic:author-check-only" };
+  const r = await proposePostgresRevision(pgAccess(db, "reviewer"), { revisionId, provenanceRef: "synthetic:test", definition });
+  const review = { revisionId, reviewedDigest: r.definitionDigest, evidenceRef: "synthetic:author-check-only" };
   await validatePostgresRevision(owner, review);
-  await approvePostgresRevision(owner, { ...review, approvalId: "approval" });
-  await promotePostgresRevision(owner, { revisionId: "revision", approvalId: "approval", releaseId: "release" });
+  await approvePostgresRevision(owner, { ...review, approvalId });
+  return { revisionId, approvalId };
+}
+
+export async function publishPostgresFixture(db: D1Database, definition: unknown = postgresDefinition) {
+  const approved = await approvePostgresRevisionFixture(db, "revision", "approval", definition);
+  await promotePostgresRevision(pgAccess(db, "owner"), { ...approved, releaseId: "release" });
 }
 
 export async function approvePostgresFixture(db: D1Database, requestId = "request", action: unknown = pgAction) {

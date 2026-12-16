@@ -5,7 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SESSION_COOKIE, signAuthPayload } from "../lib/auth";
 import { createPostgresGateway } from "../integrations/postgresql/gateway";
 import { jobSqlite, jobTransactionalDatabase } from "./fixtures/job-sqlite";
-import { approvePostgresFixture, pgAccess, pgAction, pgRun, publishPostgresFixture, seedPostgresControl } from "./fixtures/postgresql-control";
+import { approvePostgresFixture, approvePostgresRevisionFixture, pgAccess, pgAction, pgRun,
+  publishPostgresFixture, seedPostgresControl } from "./fixtures/postgresql-control";
+import { approveSemanticRevision, proposeSemanticRevision, recordSemanticValidation } from "../lib/semantic-candidate-storage";
+import metric from "./fixtures/revenue-metric.json";
 import { claimPostgresRead, preparePostgresDispatch } from "../lib/postgresql-control";
 import { approvePostgresAgentFixture } from "./fixtures/postgresql-agent";
 import { postgresBarrier } from "./fixtures/postgresql";
@@ -32,6 +35,75 @@ describe("authenticated PostgreSQL REST/MCP host hook", { timeout: 30000 }, () =
     await seedPostgresControl(db()); await publishPostgresFixture(db());
   });
   afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  it.each([false, true])("withdraws only the approved PostgreSQL revision and preserves the first decision (MCP=%s)", async mcp => {
+    const database = db(), ids = await approvePostgresRevisionFixture(database, "next", "reviewed");
+    const input = { ...ids, reason: "private-incorrect-source" };
+    const withdraw = async (args: unknown, principal = "owner", tenant = "tenant-a") =>
+      (await call("withdraw-revision", args, principal, tenant, mcp)).json();
+    const refused = (body: { ok?: boolean; result?: { isError: boolean } }) => {
+      expect(mcp ? body.result?.isError : body.ok).toBe(mcp);
+      expect(JSON.stringify(body)).not.toMatch(/private-|withdrawnAt|releaseId/);
+    };
+    for (const principal of ["other-owner", "reader", "reviewer"]) refused(await withdraw(input, principal));
+    refused(await withdraw(input, "owner", "tenant-b"));
+    for (const extra of [{ approvalId: "approval" }, { revisionId: "revision" }, { principalId: "google:owner" },
+      { reason: null }, { reason: " " }, { reason: "x\0y" }, { reason: "a".repeat(1025) }, { approvalId: 42 }]) {
+      refused(await withdraw({ ...input, ...extra }));
+    }
+    await pgRun(database, "UPDATE postgresql_source_heads SET active=0");
+    const first = await withdraw(input);
+    const result = mcp ? JSON.parse(first.result.content[0].text) : first.result;
+    expect(result).toEqual({ status: "withdrawn", withdrawnAt: expect.any(String) });
+    await pgRun(database, "UPDATE postgresql_source_heads SET active=1");
+    const repeated = await withdraw({ ...input, reason: "private-replacement" });
+    expect(mcp ? JSON.parse(repeated.result.content[0].text) : repeated.result)
+      .toEqual({ ...result, status: "already_withdrawn" });
+    expect((await call("publish", { ...ids, releaseId: "blocked" }, "owner")).status).toBe(409);
+    expect(await database.prepare("SELECT reason,withdrawn_by FROM semantic_approval_withdrawals").bind().first())
+      .toEqual({ reason: input.reason, withdrawn_by: "google:owner" });
+    expect(await database.prepare("SELECT count(*) n FROM control_object_events WHERE object_kind='semantic_approval_withdrawal'")
+      .bind().first()).toEqual({ n: 1 });
+    await pgRun(database, "UPDATE control_memberships SET role='reviewer' WHERE principal_id='google:owner'");
+    refused(await withdraw(input));
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it("commits one PostgreSQL decision when publication races withdrawal across transports", async () => {
+    const database = db(), ids = await approvePostgresRevisionFixture(database, "next", "reviewed");
+    const [publication, withdrawal] = await Promise.all([
+      call("publish", { ...ids, releaseId: "competing" }, "owner"),
+      call("withdraw-revision", { ...ids, reason: "correction" }, "owner", "tenant-a", true),
+    ]);
+    const reply = (await withdrawal.json()).result;
+    expect(reply.isError).toBe(false);
+    const published = publication.status === 200;
+    expect([200, 409]).toContain(publication.status);
+    expect(JSON.parse(reply.content[0].text)).toEqual(published
+      ? { status: "already_promoted", releaseId: "competing" }
+      : { status: "withdrawn", withdrawnAt: expect.any(String) });
+    expect(await database.prepare(`SELECT
+      (SELECT COUNT(*) FROM semantic_releases WHERE id='competing') AS releases,
+      (SELECT COUNT(*) FROM semantic_approval_withdrawals WHERE approval_id='reviewed') AS withdrawals`)
+      .bind().first()).toEqual(published ? { releases: 1, withdrawals: 0 } : { releases: 0, withdrawals: 1 });
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it("reports prior publication without retiring the release or accepting a BigQuery approval", async () => {
+    const database = db(), owner = pgAccess(database, "owner");
+    const published = await call("withdraw-revision", { revisionId: "revision", approvalId: "approval", reason: "late" }, "owner");
+    expect(await published.json()).toEqual({ ok: true, result: { status: "already_promoted", releaseId: "release" } });
+    const other = await proposeSemanticRevision(owner, { revisionId: "bq", ownerId: owner.principalId, provenanceRef: "fixture",
+      definitionJson: JSON.stringify({ ...metric, tenantId: owner.tenantId, sourceRevision: "revision-1" }) });
+    await recordSemanticValidation(owner, "bq", other.definitionDigest, "review");
+    await approveSemanticRevision(owner, { revisionId: "bq", approvalId: "bq-ok", reviewedDigest: other.definitionDigest,
+      evidenceRef: "review" });
+    expect((await call("withdraw-revision", { revisionId: "bq", approvalId: "bq-ok", reason: "wrong engine" }, "owner")).status)
+      .toBe(409);
+    expect(await database.prepare("SELECT count(*) n FROM semantic_approval_withdrawals").bind().first()).toEqual({ n: 0 });
+    await approvePostgresFixture(database);
+    expect(resolver).not.toHaveBeenCalled();
+  });
 
   it.each([false, true])("exports missing-release denial only to a current tenant owner (MCP=%s)", async mcp => {
     await call("request", { requestId: "missing-request", releaseId: "missing", action: pgAction });
@@ -152,7 +224,10 @@ describe("authenticated PostgreSQL REST/MCP host hook", { timeout: 30000 }, () =
       headers: { Origin: "https://gateway.test", "Content-Type": "application/json", Cookie: await cookie("reader") },
       body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }) }));
     const body = await response.json();
-    expect(body.result.tools).toHaveLength(18);
+    expect(body.result.tools).toHaveLength(19);
+    expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_withdraw_revision").inputSchema)
+      .toEqual({ type: "object", properties: { approvalId: { type: "string" }, revisionId: { type: "string" }, reason: { type: "string" } },
+        required: ["approvalId", "revisionId", "reason"], additionalProperties: false });
     expect(body.result.tools.map((t: { name: string }) => t.name)).not.toContain("postgresql_observe");
     expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_execute").inputSchema)
       .toEqual({ type: "object", properties: { requestId: { type: "string" } }, required: ["requestId"], additionalProperties: false });

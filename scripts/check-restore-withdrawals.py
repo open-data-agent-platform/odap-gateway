@@ -38,6 +38,24 @@ def invalid_constant(_):
     raise ValueError("invalid JSON constant")
 
 
+def check_postgresql_source(db, tenant, owner, definition):
+    # Heads can expire or be replaced after approval. Only the version is immutable.
+    sources = db.execute("""
+        SELECT owner_id,target,source_json FROM main.postgresql_source_versions
+        WHERE tenant_id=? COLLATE BINARY AND id=? COLLATE BINARY
+    """, (tenant, definition["sourceRevision"])).fetchmany(2)
+    if (len(sources) != 1 or sources[0][:2] != (owner, definition["target"])
+            or not isinstance(sources[0][2], str)):
+        raise ValueError("invalid PostgreSQL source")
+    physical = json.loads(sources[0][2], object_pairs_hook=pairs, parse_constant=invalid_constant)
+    if (not isinstance(physical, dict) or set(physical) != {"database", "schema", "table", "tenantColumn"}
+            or not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,62}", v)
+                       for v in physical.values())
+            or definition.get("table") != dict(database=physical["database"], schema=physical["schema"],
+                                               name=physical["table"], tenantColumn=physical["tenantColumn"])):
+        raise ValueError("invalid PostgreSQL table binding")
+
+
 def withdrawals(path, tenant):
     # Historical bindings must survive current membership and catalog changes.
     query = """
@@ -61,8 +79,15 @@ def withdrawals(path, tenant):
         if db.execute("SELECT id FROM main.control_tenants WHERE id=? COLLATE BINARY", (tenant,)).fetchmany(2) != [(tenant,)]:
             raise ValueError("missing tenant")
         rows = db.execute(query, (tenant,)).fetchmany(MAX_ROWS + 1)
+        return checked_withdrawals(db, tenant, rows)
+
+
+def checked_withdrawals(db, tenant, rows):
     if len(rows) > MAX_ROWS:
         raise ValueError("inventory limit")
+    # Older BigQuery-only snapshots predate the PostgreSQL catalog.
+    has_sources = any(schema == "main" and name == "postgresql_source_versions" and kind == "table"
+                      for schema, name, kind, *_ in db.execute("PRAGMA main.table_list"))
     result, revisions = {}, set()
     for row in rows:
         (approval, revision, actor, reason, at, approved_revision, approver, approved_at,
@@ -76,12 +101,17 @@ def withdrawals(path, tenant):
                 or digest != validated_digest):
             raise ValueError("invalid withdrawal binding")
         definition = json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid_constant)
-        if (not isinstance(definition, dict) or definition.get("profile") != "odap.bigquery-metric.v1"
+        if (not isinstance(definition, dict)
+                or definition.get("profile") not in ("odap.bigquery-metric.v1", "odap.postgresql-metric.v1")
                 or definition.get("tenantId") != tenant
                 or not all(text(definition.get(k)) for k in ("sourceRevision", "target", "metricId"))
                 or "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest() != digest
                 or not timestamp(proposed_at) <= timestamp(validated_at) <= timestamp(approved_at) <= timestamp(at)):
             raise ValueError("invalid review history")
+        if definition["profile"] == "odap.postgresql-metric.v1":
+            if not has_sources:
+                raise ValueError("missing PostgreSQL source table")
+            check_postgresql_source(db, tenant, owner, definition)
         revisions.add(revision)
         result[approval] = row[1:-1]
     return result

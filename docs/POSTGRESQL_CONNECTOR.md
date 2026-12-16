@@ -694,6 +694,16 @@ inside a configuration resolver.
 1. `propose`, `review`, `validate`, `approve-revision`, `publish` use the existing
    immutable candidate/release records. The source's designated current owner must
    validate and approve the exact definition digest and evidence reference.
+   Before publication, the original approver with an active tenant owner role
+   can call `withdraw-revision` (session MCP: `postgresql_withdraw_revision`)
+   with exactly `approvalId`, `revisionId` and a trimmed, nonempty `reason`
+   (up to 1,024 characters, no NUL). Source expiry or head replacement does
+   not prevent withdrawal. This is not an Agent command.
+   A successful withdrawal returns `withdrawn` and `withdrawnAt`; repeats
+   return `already_withdrawn` with that same time and keep the original reason.
+   That revision can no longer be published. Submit a new revision for review.
+   If publication wins, the response is `already_promoted` with `releaseId`;
+   use `retire` separately to prevent future claims on that release.
 2. `request` compiles the exact released action and persists its action/statement
    digests. `approve-read` requires the designated owner, a different requester,
    and the exact reviewed action, requester, release and source version. It creates
