@@ -925,14 +925,46 @@ Multiline reasons are preserved. Legacy records without both actor and time rema
 explicitly unattributed, including after a prior claim; current membership changes
 do not hide them. It neither assigns missing history nor infers cancellation.
 
-Only counts are emitted, never reasons, identities, release content or timestamps.
-Exit 0 means equal recorded sets, possibly equally stale; exit 1 reports missing,
-extra or changed records; exit 2 refuses malformed, unbound, duplicate, unsupported
+Comparison emits only counts and status, never reasons, identities, release content
+or timestamps. Without separate pins, exit 0 means equal recorded sets, possibly
+equally stale; exit 1 reports missing, extra or changed records; exit 2 refuses
+malformed, unbound, duplicate, unsupported
 or journal-dependent inputs. The inventory is bounded to 10,000 retirement rows.
 Comparison does not authenticate provenance, validate every definition or review,
 establish freshness, cancel running jobs, release budget, or authorize serving,
 execution or replay. Unretired releases and approval-withdrawal history are outside
 this check. Do not remove retirement markers to repair a discrepancy.
+
+#### Detect retirement loss shared by both copies
+
+Before recovery, export digests from a trusted, detached snapshot with
+retirements. Keep the resulting list separately from both backups. Use a
+new destination each time: shell redirection can truncate an existing file
+even when the command fails. Check exit status before retaining the list.
+For example, in a POSIX shell:
+
+```sh
+python -B scripts/check-restore-retirements.py --tenant tenant-id --pin-snapshot trusted.sqlite > retirements.sha256
+```
+
+Only this export mode emits digests. An empty inventory or invalid snapshot
+exits 2 without a list. Each sorted line is `sha256:` plus 64 lowercase hex
+digits. The digest covers the parsed release (including tenant and ID),
+creation actor and time, exact reason, retirement actor and time, including
+legacy nulls. These fingerprints are sensitive, not signatures. Generating
+them from the two copies under investigation cannot establish prior history.
+
+```sh
+python -B scripts/check-restore-retirements.py --restored restored.sqlite --reference later-ledger.sqlite \
+  --tenant tenant-id --retirement-pins retirements.sha256
+```
+
+Supply one ASCII file with 1 to 10,000 unique lines. A subset checks only
+the listed records. `retainedPins` reports the expected count, losses in each
+copy, losses in both and `allPresent`. Missing pins return 1 even when
+`retirementComparison` is `equal`; an invalid list returns 2. The comparison
+does not print the digests. Pins cannot establish freshness or rule out
+loss of unlisted records.
 
 ### Retain approval withdrawals before publication
 
@@ -1025,8 +1057,9 @@ receipt corrections and missing-release denials use the selected tenant. Older r
 Reports without `checks.denials` do not cover pre-approval refusals.
 Reports without `checks.objects` do not compare the full release, contract
 and receipt inventory. Reports without `checks.reviews` do not cover unpublished
-reviews or BigQuery catalog heads. Exit 0 means all selected comparisons matched and budget
-counters were consistent. Exit 1 means a difference or inconsistent counters.
+reviews or BigQuery catalog heads. Exit 0 means all selected comparisons matched,
+budget counters were consistent and all supplied pins were present. Exit 1
+means a difference, inconsistent counters or a missing pin.
 Exit 2 means incomplete verification, including a missing table, timeout,
 unusable input or changing file. Check the individual tools for details.
 The summary omits identifiers and does not check the separate audit sink,
@@ -1034,15 +1067,17 @@ provider state or the freshness of the reference.
 Matching snapshots do not authorize serving, retries, execution or settlement.
 
 **Independently retained records.** Two copies can agree and still omit
-the same refusal or cancellation. Supply one or both of these optional
+the same refusal, cancellation or retirement. Supply any of these optional
 lists from separate custody when running the Gateway comparison:
 
 ```sh
 python -B scripts/check-restore-gateway.py --restored restored.sqlite --reference later-ledger.sqlite \
-  --tenant tenant-id --postgresql-denial-pins denials.sha256 --request-pins requests.sha256
+  --tenant tenant-id --postgresql-denial-pins denials.sha256 --request-pins requests.sha256 \
+  --retirement-pins retirements.sha256
 ```
 
-`retainedPins.denials` and `retainedPins.cancellations` appear only for
+`retainedPins.denials`, `retainedPins.cancellations` and
+`retainedPins.retirements` appear only for
 requested checks. Each is `present` (all listed digests in both copies),
 `missing` (exit 1 even if both inventories are equal) or `unavailable`
 (incomplete, exit 2). `complete: true` means the checks ran, not that they

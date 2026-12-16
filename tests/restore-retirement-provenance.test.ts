@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFile, link, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,15 +17,21 @@ const access=(name: string)=>({db:jobDatabase(()=>file(name)),tenantId:"t",princ
 const claim="INSERT INTO dispatch_claims(tenant_id,intent_id,claimed_by,maximum_bytes_billed) VALUES('t','i','owner',64)";
 const target={BIGQUERY_PROJECT_ID:"demo-project",BIGQUERY_LOCATION:"US"};
 const releaseUpdate="DROP TRIGGER release_immutable_update",retirementUpdate="DROP TRIGGER retirement_no_update";
-async function compare(restored: string,reference: string,code=0,tenant="t") {
+async function compare(restored: string,reference: string,code=0,tenant="t",pins: string[]=[]) {
   const r=await exec(python,["-B","scripts/check-restore-retirements.py","--restored",file(restored),
-    "--reference",file(reference),"--tenant",tenant]).then(r=>({...r,code:0}),
+    "--reference",file(reference),"--tenant",tenant,...pins.map(path=>"--retirement-pins="+path)]).then(r=>({...r,code:0}),
     (e:{code:number;stdout:string;stderr:string})=>e);
   expect(r.code).toBe(code);
   if(code===2){expect(r.stdout).toBe("");expect(r.stderr.replace(/\r\n/g,"\n"))
     .toBe("No comparison: unusable standalone snapshots, tenant or retirement bindings.\n");return null;}
   expect(r.stderr).toBe("");expect(r.stdout).not.toMatch(/"owner"|"r"|"t"|sourceRevision|sha256:|superseded|SELECT |\.sqlite/);
   return JSON.parse(r.stdout);
+}
+async function exportPins(name: string, ...extra: string[]) {
+  const out=await exec(python,["-B","scripts/check-restore-retirements.py","--tenant","t","--pin-snapshot",file(name),...extra]);
+  expect(out.stderr).toBe("");
+  expect(out.stdout).toMatch(/^(?:sha256:[0-9a-f]{64}\r?\n)+$/);
+  return out.stdout.trim().split(/\r?\n/);
 }
 async function corrupt(name: string,queries: string[],source="retired") {
   await copyFile(file(source),file(name));
@@ -92,6 +99,121 @@ describe("offline release retirement restore comparison",{timeout:25000},()=>{
     await copyFile(file("unretired"),file("old-copy"));
     expect(await compare("unretired","old-copy")).toMatchObject({restored:{retirements:0},executionAuthorized:false,retryAuthorized:false,servingAuthorized:false});
   });
+  it("exports only reproducible retirement digests over the original release and attribution",async()=>{
+    await corrupt("pinned-unicode",[retirementUpdate,"UPDATE dispatch_retired_releases SET reason='line'||char(10,27979,35797,127760)"]);
+    const before=await readFile(file("pinned-unicode"));
+    const { DatabaseSync }=process.getBuiltinModule("node:sqlite");
+    const db=new DatabaseSync(file("pinned-unicode"),{readOnly:true});
+    try {
+      const row=db.prepare(`SELECT d.reason,d.retired_by,d.retired_at,r.payload,r.created_by,r.created_at
+        FROM dispatch_retired_releases d JOIN semantic_releases r ON d.tenant_id=r.tenant_id AND d.release_id=r.id`).get()!;
+      const release=JSON.parse(row.payload as string);
+      const record={profile:"odap.gateway.retirement.v1",reason:row.reason,
+        release:Object.fromEntries(Object.keys(release).sort().map(k=>[k,release[k]])),
+        releaseCreatedAt:row.created_at,releaseCreatedBy:row.created_by,retiredAt:row.retired_at,retiredBy:row.retired_by};
+      const expected="sha256:"+createHash("sha256").update(JSON.stringify(record)).digest("hex");
+      expect(await exportPins("pinned-unicode")).toEqual([expected]);
+    } finally { db.close(); }
+    expect((await readFile(file("pinned-unicode"))).equals(before)).toBe(true);
+    expect(await exportPins("retired")).toEqual(await exportPins("withdrawn"));
+    expect(await exportPins("legacy")).toEqual(await exportPins("legacy-claimed"));
+  });
+  it("separates shared retirement loss from one-sided loss and tenant scope",async()=>{
+    const path=join(dir,"retained.sha256");
+    await writeFile(path,(await exportPins("retired"))[0]+"\r\n");
+    await copyFile(file("unretired"),file("stale-retirement"));
+    const checked=(left:string,right:string,code:number,tenant="t")=>compare(left,right,code,tenant,[path]);
+    expect((await checked("retired","withdrawn",0)).retainedPins).toEqual({
+      expected:1,missingFromRestored:0,missingFromReference:0,missingFromBoth:0,allPresent:true});
+    expect(await checked("unretired","stale-retirement",1)).toMatchObject({retirementComparison:"equal",
+      retainedPins:{missingFromRestored:1,missingFromReference:1,missingFromBoth:1,allPresent:false},retryAuthorized:false});
+    expect((await checked("retired","withdrawn",1,"peer")).retainedPins.missingFromBoth).toBe(1);
+    expect((await checked("unretired","retired",1)).retainedPins).toMatchObject({
+      missingFromRestored:1,missingFromReference:0,missingFromBoth:0});
+    expect((await checked("retired","unretired",1)).retainedPins.missingFromReference).toBe(1);
+  });
+  it("sorts multiple retirement pins, verifies subsets and refuses partial exports",async()=>{
+    await copyFile(file("retired"),file("two-markers"));
+    await sql("two-markers",`INSERT INTO semantic_releases(tenant_id,id,payload,created_by)
+      SELECT tenant_id,'second',json_set(payload,'$.id','second'),created_by FROM semantic_releases WHERE id='r'`);
+    await retireSemanticRelease(access("two-markers"),"second","private-later");
+    const both=await exportPins("two-markers"),[first]=await exportPins("retired");
+    expect(both).toHaveLength(2);
+    expect(both).toEqual([...new Set(both)].sort());
+    expect(both).toContain(first);
+    const path=join(dir,"subset.sha256");
+    await writeFile(path,first);
+    expect(await compare("retired","two-markers",1,"t",[path])).toMatchObject({
+      retirementComparison:"different",referenceOnly:1,retainedPins:{expected:1,allPresent:true}});
+    await writeFile(path,both.reverse().join("\n"));
+    expect((await compare("retired","two-markers",1,"t",[path])).retainedPins).toMatchObject({
+      expected:2,missingFromRestored:1,missingFromReference:0,missingFromBoth:0});
+    await corrupt("partially-invalid",[retirementUpdate,"UPDATE dispatch_retired_releases SET retired_at=NULL WHERE release_id='second'"],"two-markers");
+    await expect(exportPins("partially-invalid")).rejects.toMatchObject({code:2,stdout:""});
+  });
+  it("detects shared retirement replacement and keeps legacy gaps explicit",async()=>{
+    const path=join(dir,"replacement.sha256");
+    const [original]=await exportPins("retired");
+    await writeFile(path,original);
+    for(const [name,queries] of [
+      ["reason",[retirementUpdate,"UPDATE dispatch_retired_releases SET reason='private-other'"]],
+      ["release",[releaseUpdate,"UPDATE semantic_releases SET payload=json_set(payload,'$.sourceRevision','private-other')"]],
+      ["creator",[releaseUpdate,"UPDATE semantic_releases SET created_by='private-other'"]],
+      ["actor",[retirementUpdate,"UPDATE dispatch_retired_releases SET retired_at=NULL,retired_by=NULL"]]
+    ] as const){
+      const left="replaced-"+name,right=left+"-copy";
+      await corrupt(left,[...queries]);await copyFile(file(left),file(right));
+      expect(await compare(left,right,1,"t",[path])).toMatchObject({retirementComparison:"equal",
+        retainedPins:{missingFromBoth:1},executionAuthorized:false});
+    }
+    const [legacy]=await exportPins("legacy");
+    await writeFile(path,legacy+"\n"+original);
+    expect(await compare("retired","legacy",1,"t",[path])).toMatchObject({retirementComparison:"different",
+      reference:{legacyRetirements:1},retainedPins:{expected:2,missingFromRestored:1,missingFromReference:1,missingFromBoth:0}});
+  });
+  it("rejects unusable retirement pin lists without exposing partial results",async()=>{
+    const path=join(dir,"invalid.sha256"),digest="sha256:"+"b".repeat(64);
+    for(const content of ["",digest+"\n"+digest," "+digest,digest.toUpperCase(),"bad",digest+"\n\n",digest.repeat(11000)]){
+      await writeFile(path,content);
+      await compare("retired","withdrawn",2,"t",[path]);
+    }
+    await writeFile(path,digest);
+    await compare("retired","withdrawn",2,"t",[path,path]);
+    await compare("retired","withdrawn",2,"t",[path+".missing"]);
+  });
+  it("refuses empty or mixed retirement exports and invalid snapshots before output",async()=>{
+    for(const name of ["unretired","pre17","absent-input"]){
+      await expect(exportPins(name)).rejects.toMatchObject({code:2,stdout:""});
+    }
+    for(const flags of [["--restored",file("withdrawn")],["--reference",file("retired")],
+      ["--retirement-pins",file("unused")],["--pin-snapshot",file("withdrawn")]]){
+      await expect(exportPins("retired",...flags)).rejects.toMatchObject({code:2,stdout:""});
+    }
+  });
+  it("propagates retained retirement status through the aggregate Gateway comparison",async()=>{
+    const path=join(dir,"gateway.sha256");
+    await jobSqlite(file("aggregate"),"setup-v34");
+    await copyFile(file("aggregate"),file("aggregate-old"));
+    await copyFile(file("aggregate-old"),file("aggregate-old-copy"));
+    await retireSemanticRelease(access("aggregate"),"r","private-retired");
+    await copyFile(file("aggregate"),file("aggregate-copy"));
+    await writeFile(path,(await exportPins("aggregate"))[0]);
+    const summary=async(name:string,code:number,...extra:string[])=>{
+      const res=await exec(python,["-B","scripts/check-restore-gateway.py","--restored",file(name),
+        "--reference",file(name+"-copy"),"--tenant","t","--retirement-pins",path,...extra])
+        .then(r=>({...r,code:0}),(e:{code:number;stdout:string;stderr:string})=>e);
+      expect(res.code,res.stderr).toBe(code);
+      expect(res.stderr).toBe("");expect(res.stdout).not.toMatch(/sha256:|owner|private-|sqlite/);
+      return JSON.parse(res.stdout);
+    };
+    expect(await summary("aggregate",0)).toMatchObject({complete:true,checks:{retirements:"equal"},
+      retainedPins:{retirements:"present"},servingAuthorized:false});
+    expect(await summary("aggregate-old",1,"--request-pins",path)).toMatchObject({complete:true,
+      checks:{retirements:"equal"},retainedPins:{retirements:"missing",cancellations:"missing"}});
+    await writeFile(path,"private-bad");
+    expect(await summary("aggregate",2)).toMatchObject({complete:false,checks:{retirements:"unavailable",stops:"equal"},
+      retainedPins:{retirements:"unavailable"}});
+  },60000);
   it("retains history without a prepared job or current membership",async()=>{
     await copyFile(file("unprepared"),file("unprepared-copy"));
     expect(await compare("unprepared","unprepared-copy")).toMatchObject({retirementComparison:"equal",restored:{retirements:1}});

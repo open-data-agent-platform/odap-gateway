@@ -7,7 +7,7 @@ import re
 import sqlite3
 import sys
 
-from restore_snapshot import distinct_snapshots, open_snapshot
+from restore_snapshot import distinct_snapshots, open_snapshot, pin_coverage, profile_digest, read_digest_pins
 
 
 MAX_ROWS = 10000
@@ -79,29 +79,63 @@ def retirements(path, tenant):
     return result, counts
 
 
+def retirement_digests(rows):
+    # The validated release carries both tenant and release ID. Preserve null
+    # legacy attribution instead of substituting today's principal or clock.
+    return {profile_digest(dict(profile="odap.gateway.retirement.v1", release=release,
+                                releaseCreatedBy=creator, releaseCreatedAt=created,
+                                reason=reason, retiredBy=actor, retiredAt=at))
+            for reason, actor, at, release, creator, created in rows.values()}
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--restored", required=True, type=Path)
-    parser.add_argument("--reference", required=True, type=Path)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--restored", type=Path)
+    mode.add_argument("--pin-snapshot", type=Path, action="append",
+                      help="emit only retirement digests from one trusted, nonempty snapshot")
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--retirement-pins", type=Path, action="append", metavar="FILE",
+                        help="also check separately retained retirement digests in both inputs")
     parser.add_argument("--tenant", required=True)
     args = parser.parse_args()
+    if args.pin_snapshot:
+        if len(args.pin_snapshot) != 1 or args.reference or args.retirement_pins:
+            parser.error("pin export requires a single snapshot and no comparison options")
+    elif not args.reference:
+        parser.error("--restored requires --reference")
     try:
         if not text(args.tenant, 256):
             raise ValueError("invalid tenant")
+        if args.pin_snapshot:
+            records, _ = retirements(args.pin_snapshot[0].resolve(strict=True), args.tenant)
+            if not records:
+                raise ValueError("empty retirement history")
+            print("\n".join(sorted(retirement_digests(records))))
+            return 0
+        pins = read_digest_pins(args.retirement_pins, MAX_ROWS)
         restored, reference = distinct_snapshots(args.restored, args.reference)
         old, old_counts = retirements(restored, args.tenant)
         other, other_counts = retirements(reference, args.tenant)
+        old_missing = pins - retirement_digests(old) if pins else set()
+        other_missing = pins - retirement_digests(other) if pins else set()
     except (OSError, RuntimeError, ValueError, RecursionError, sqlite3.Error):
+        if args.pin_snapshot:
+            print("No pins: require a usable snapshot with recorded tenant retirements.", file=sys.stderr)
+            return 2
         print("No comparison: unusable standalone snapshots, tenant or retirement bindings.", file=sys.stderr)
         return 2
     differences = dict(referenceOnly=len(other.keys() - old.keys()), restoredOnly=len(old.keys() - other.keys()),
                        changed=sum(old[k] != other[k] for k in old.keys() & other.keys()))
     different = any(differences.values())
-    print(json.dumps(dict(retirementComparison="different" if different else "equal", **differences,
-                          restored=old_counts, reference=other_counts, scope="recorded-tenant-release-retirements-only",
-                          issuerAuthenticated=False, cancellationConfirmed=False, executionAuthorized=False,
-                          retryAuthorized=False, settlementAuthorized=False, servingAuthorized=False)))
-    return int(different)
+    report = dict(retirementComparison="different" if different else "equal", **differences,
+                  restored=old_counts, reference=other_counts, scope="recorded-tenant-release-retirements-only",
+                  issuerAuthenticated=False, cancellationConfirmed=False, executionAuthorized=False,
+                  retryAuthorized=False, settlementAuthorized=False, servingAuthorized=False)
+    if pins:
+        report["retainedPins"] = pin_coverage(pins, old_missing, other_missing)
+    print(json.dumps(report))
+    return int(different or bool(old_missing or other_missing))
 
 
 if __name__ == "__main__":
