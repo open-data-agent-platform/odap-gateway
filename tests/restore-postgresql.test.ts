@@ -6,6 +6,8 @@ import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { openPostgresSqliteControl } from "../integrations/postgresql/sqlite-control";
 import { revokeContract } from "../lib/contract-lifecycle";
+import { canonicalControlJson, sha256Text } from "../lib/control-objects";
+import { retireSemanticRelease } from "../lib/semantic-candidate-storage";
 import { approvePostgresRead, approvePostgresRevision, cancelPostgresRead, claimPostgresRead, observePostgresRead,
   preparePostgresDispatch, promotePostgresRevision, proposePostgresRevision, requestPostgresRead, stopPostgresRead,
   validatePostgresRevision } from "../lib/postgresql-control";
@@ -306,7 +308,7 @@ describe("offline PostgreSQL accounting restore", () => {
       const snapshot = new DatabaseSync(file("rotate"));
       try { snapshot.prepare("VACUUM INTO ?").run(file("rotated-copy")); } finally { snapshot.close(); }
     } finally { store.close(); }
-    expect(await usage("rotated-copy")).toMatchObject({ unresolved: 2, concurrencyHistory: { tenantPeak: 2,
+    expect(await usage("rotated-copy")).toMatchObject({ unresolved: 2, referencedReleases: 2, concurrencyHistory: { tenantPeak: 2,
       largestBudgetPeak: 1, budgetsWithOverlap: 0, budgetPeaks: { belowLimit: 1, atLimit: 1 } } });
     expect(await usage("rotated-copy", "tenant-b")).toMatchObject({ concurrencyHistory: {
       tenantPeak: 0, largestBudgetPeak: 0, budgetsWithOverlap: 0, budgetPeaks: { belowLimit: 0, atLimit: 0 } } });
@@ -557,6 +559,14 @@ describe("offline PostgreSQL accounting restore", () => {
     try {
       db.exec(`DROP TRIGGER postgresql_request_no_update; DROP TRIGGER postgresql_claim_no_update;
         DROP TRIGGER receipt_immutable_update; DROP TRIGGER control_event_no_update`);
+      // Keep the publication earlier than all synthetic request offsets.
+      db.exec(`DROP TRIGGER candidate_revision_no_update; DROP TRIGGER candidate_validation_no_update;
+        DROP TRIGGER candidate_approval_no_update; DROP TRIGGER release_immutable_update;
+        UPDATE semantic_candidate_revisions SET proposed_at='2000-01-01T00:00:00.000Z';
+        UPDATE semantic_candidate_validations SET validated_at='2000-01-01T00:00:00.000Z';
+        UPDATE semantic_candidate_approvals SET approved_at='2000-01-01T00:00:00.000Z';
+        UPDATE semantic_releases SET created_at='2000-01-01T00:00:00.000Z';
+        UPDATE control_object_events SET recorded_at='2000-01-01T00:00:00.000Z' WHERE object_kind='release'`);
       const times = db.prepare(`SELECT a.request_id,c.created_at FROM postgresql_read_approvals a
         JOIN approval_contracts c ON c.tenant_id=a.tenant_id AND c.id=a.contract_id`).all();
       expect(times).toHaveLength(21);
@@ -833,6 +843,93 @@ describe("offline PostgreSQL accounting restore", () => {
       try { broken.exec("PRAGMA foreign_keys=OFF"); broken.exec(sql); } finally { broken.close(); }
       await compare("before", name, 2, "tenant-a", false, true);
     }
+  });
+  it("counts each referenced release once after retirement and head deactivation", async () => {
+    await copyFile(file("done"), file("retiring"));
+    const store = openPostgresSqliteControl(file("retiring"));
+    try {
+      await retireSemanticRelease(pgAccess(store.db, "owner"), "release", "private-retirement");
+      await pgRun(store.db, "UPDATE postgresql_source_heads SET active=0");
+      const db = new DatabaseSync(file("retiring"));
+      try { db.prepare("VACUUM INTO ?").run(file("retired")); } finally { db.close(); }
+    } finally { store.close(); }
+    const before = await readFile(file("retired"));
+    expect(await usage("retired")).toMatchObject({ referencedReleases: 1, requests: 2, successes: 1, failures: 1 });
+    expect(await usage("published")).toMatchObject({ referencedReleases: 0 });
+    expect(await compare("published", "pending", 1, "tenant-a", false, false, true)).toMatchObject({
+      restored: { releases: 0 }, reference: { releases: 1 }, differences: { releases: { referenceOnly: 1 } }
+    });
+    await compare("done", "retired", 0, "tenant-a", false, false, true);
+    expect((await readFile(file("retired"))).equals(before)).toBe(true);
+  });
+  it("compares validation evidence for the linked revision without exporting it", async () => {
+    await copyFile(file("pending"), file("revalidated"));
+    const db = new DatabaseSync(file("revalidated"));
+    try {
+      db.exec(`DROP TRIGGER candidate_validation_no_update;
+        UPDATE semantic_candidate_validations SET evidence_ref='private-replacement'`);
+    } finally { db.close(); }
+    await compare("pending", "revalidated", 0);
+    const report = await compare("pending", "revalidated", 1, "tenant-a", false, false, true);
+    expect(report.differences.releases).toEqual({ changed: 1, restoredOnly: 0, referenceOnly: 0 });
+    expect(report.differences.requests.changed).toBe(0);
+  });
+  it.each([
+    ["metric", { ...pgAction, metricId: "other" }],
+    ["parameters", { ...pgAction, parameters: { extra: null } }],
+    ["profile", { ...pgAction, profile: "unrelated" }],
+  ] as const)("checks the rehashed action against its release before approval: %s", async (label, action) => {
+    const name = "rehashed-" + label;
+    await copyFile(file("pending"), file(name));
+    const raw = canonicalControlJson(action);
+    const db = new DatabaseSync(file(name));
+    try {
+      db.exec("DROP TRIGGER postgresql_request_no_update");
+      db.prepare("UPDATE postgresql_read_requests SET action_json=?,action_digest=?").run(raw, await sha256Text(raw));
+    } finally { db.close(); }
+    await expect(usage(name)).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
+  it.each([
+    ["missing promotion", "DROP TRIGGER promotion_no_delete; DELETE FROM semantic_release_promotions"],
+    ["peer approval", "DROP TRIGGER candidate_approval_no_update; UPDATE semantic_candidate_approvals SET tenant_id='tenant-b'"],
+    ["missing approval", "DROP TRIGGER candidate_approval_no_delete; DELETE FROM semantic_candidate_approvals"],
+    ["missing validation", "DROP TRIGGER candidate_validation_no_delete; DELETE FROM semantic_candidate_validations"],
+    ["wrong revision", "DROP TRIGGER promotion_no_update; UPDATE semantic_release_promotions SET revision_id='private-other'"],
+    ["wrong promoter", "DROP TRIGGER promotion_no_update; UPDATE semantic_release_promotions SET promoted_by='google:other-owner'"],
+    ["mismatched validator", "DROP TRIGGER candidate_validation_no_update; UPDATE semantic_candidate_validations SET validated_by='google:other-owner'"],
+    ["changed definition", `DROP TRIGGER candidate_revision_no_update;
+      UPDATE semantic_candidate_revisions SET definition_json=json_set(definition_json,'$.measure.aggregate','SUM')`],
+    ["changed release digest", `DROP TRIGGER release_immutable_update;
+      UPDATE semantic_releases SET payload=json_set(payload,'$.definitionDigest','sha256:'||lower(hex(zeroblob(32))))`],
+    ["wrong physical binding", `DROP TRIGGER postgresql_source_no_update;
+      UPDATE postgresql_source_versions SET source_json=json_set(source_json,'$.tenantColumn','other_id')`],
+    ["wrong release state", `DROP TRIGGER release_immutable_update;
+      UPDATE semantic_releases SET payload=json_set(payload,'$.state','revoked')`],
+    ["withdrawn approval", `DROP TRIGGER guard_approval_withdrawal;
+      INSERT INTO semantic_approval_withdrawals(tenant_id,approval_id,revision_id,withdrawn_by,reason)
+      SELECT tenant_id,id,revision_id,approved_by,'private-withdrawn' FROM semantic_candidate_approvals`],
+    ["out of order review", `DROP TRIGGER candidate_validation_no_update;
+      UPDATE semantic_candidate_validations SET validated_at='2090-01-01T00:00:00.000Z'`],
+    ["request before release", `DROP TRIGGER postgresql_request_no_update;
+      UPDATE postgresql_read_requests SET requested_at='2000-01-01T00:00:00.000Z'`],
+    ["missing release event", "DROP TRIGGER control_event_no_delete; DELETE FROM control_object_events WHERE object_kind='release'"],
+    ["duplicate release event", `DROP TRIGGER control_event_append_guard;
+      INSERT INTO control_object_events(tenant_id,object_kind,object_id,actor,recorded_at)
+      SELECT tenant_id,object_kind,object_id,actor,recorded_at FROM control_object_events WHERE object_kind='release'`],
+    ["release after contract", "DROP TRIGGER control_event_no_update; UPDATE control_object_events SET sequence=sequence+100 WHERE object_kind='release'"]
+  ])("rejects shared PostgreSQL release history damage: %s", async (label, sql) => {
+    const name = "lineage-" + label;
+    await copyFile(file("claimed"), file(name));
+    const db = new DatabaseSync(file(name));
+    try {
+      db.exec("PRAGMA foreign_keys=OFF");
+      db.exec(sql);
+      expect(db.prepare("SELECT changes() AS n").get()?.n).toBe(1);
+    } finally { db.close(); }
+    await copyFile(file(name), file(name + "-copy"));
+    await compare(name, name + "-copy", 2, "tenant-a", false, false, true);
+    await expect(usage(name)).rejects.toMatchObject({ code: 2, stdout: "" });
+    expect(await usage(name, "tenant-b")).toMatchObject({ requests: 0 });
   });
   it("separates lost requests from lost approvals before the first claim", async () => {
     await compare("published", "before", 0, "tenant-a", true, true);

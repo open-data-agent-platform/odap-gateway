@@ -202,8 +202,24 @@ versions prevent comparison. No connection reference is resolved or printed.
 
 Use `--include-requests` to compare requests before dispatch, requester
 delegations (including revocation) and owner approvals. This mode checks
-stored action digests, source and release references, issued contract terms
-and claim bindings. Each linked approval contract must have exactly one
+stored action digests, issued contract terms and claim bindings. The
+`releases` group counts distinct Semantic Releases referenced by requests,
+including requests still awaiting approval. It does not count unused releases.
+For each one the verifier checks:
+
+- The original source version, physical table and tenant column, target,
+  metric ID and parameter names. Changing the active head or retiring the
+  release later does not erase an earlier request.
+- A proposal, validation, non-withdrawn approval and promotion bound to
+  the same revision and owner. The SHA-256 digest of the stored definition
+  must match the revision, validation and published release.
+- The review timestamps, release creation event and order of subsequent
+  approvals. A request cannot predate its release.
+
+Changed provenance or validation evidence counts as a changed release.
+Missing links prevent a report even if both copies have the same omission.
+The verifier does not fetch evidence references or certify their contents.
+Each linked approval contract must have exactly one
 creation event matching its issuer and issue time, with a positive sequence.
 A sequence change counts as a changed approval. The raw approval deadline
 must be ten minutes after issuance; earlier delegation expiry still limits
@@ -242,8 +258,8 @@ Receipt comparisons and single-snapshot metrics also report
 events sharing a millisecond. Each approval must precede its claim. A
 cancellation or an uncertain observation can appear in either order while
 the claim is open. Only a success or acknowledged failure closes it.
-Reversed dependencies or reused sequences among the selected approvals
-and receipts prevent the report.
+Reversed dependencies or reused sequences among the selected releases,
+approvals and receipts prevent the report.
 
 - `tenantPeak` is the largest number of simultaneously open claims across
   the tenant, not the sum of the individual budget peaks.
@@ -301,6 +317,7 @@ This read-only mode requires the catalog, request, approval, control and
 execution receipt checks. It reports no identifiers. Each retained request
 counts once as unclaimed, unresolved, failed or successful. An uncertain
 observation followed by a terminal failure counts only as a failure.
+`referencedReleases` is the distinct release count across those requests.
 `contractStates` counts linked approvals by their final recorded state
 (`authorized`, `consumed` or `revoked`). An authorized row does not establish
 that the approval is unexpired or that its delegation is still active.

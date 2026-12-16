@@ -116,7 +116,9 @@ def catalog_history(db, tenant, budgets):
 
 
 REQUEST_TABLES = ("postgresql_read_requests", "postgresql_read_approvals", "postgresql_agent_delegations",
-                  "postgresql_source_versions", "semantic_releases", "approval_contracts", "control_object_events")
+                  "postgresql_source_versions", "semantic_releases", "approval_contracts", "control_object_events",
+                  "semantic_release_promotions", "semantic_candidate_approvals", "semantic_candidate_validations",
+                  "semantic_candidate_revisions", "semantic_approval_withdrawals")
 
 
 def unique_fields(pairs):
@@ -125,32 +127,108 @@ def unique_fields(pairs):
     return fields
 
 
+def release_history(db, tenant, budgets):
+    # Resolve each referenced publication once. Current heads and availability
+    # views may have changed since the request was accepted.
+    releases, sequences, revisions, approvals = {}, set(), set(), set()
+    cursor = db.cursor()
+    cursor.row_factory = sqlite3.Row
+    for row in cursor.execute("""
+        WITH used AS (
+          SELECT DISTINCT tenant_id,release_id,source_id FROM (
+            SELECT tenant_id,release_id,source_id FROM main.postgresql_read_requests
+            WHERE tenant_id=? COLLATE BINARY LIMIT 10001
+          )
+        )
+        SELECT q.release_id,q.source_id,s.target,s.owner_id,s.budget_id,s.source_json,
+               r.payload,r.created_at,r.created_by,e.sequence,e.actor,e.recorded_at,
+               p.approval_id,p.revision_id,p.promoted_by,a.approved_by,a.approved_at,
+               v.validated_by,v.validated_at,v.evidence_ref,v.definition_digest AS reviewed,
+               d.definition_json,d.definition_digest,d.owner_id AS revision_owner,
+               d.provenance_ref,d.proposed_by,d.proposed_at
+        FROM used q
+        JOIN main.postgresql_source_versions s ON s.tenant_id=q.tenant_id AND s.id=q.source_id
+        JOIN main.semantic_releases r ON r.tenant_id=q.tenant_id AND r.id=q.release_id
+        JOIN main.control_object_events e ON e.tenant_id=q.tenant_id AND e.object_kind='release' AND e.object_id=r.id
+        JOIN main.semantic_release_promotions p ON p.tenant_id=q.tenant_id AND p.release_id=r.id
+        JOIN main.semantic_candidate_approvals a ON a.tenant_id=q.tenant_id AND a.id=p.approval_id AND a.revision_id=p.revision_id
+        JOIN main.semantic_candidate_validations v ON v.tenant_id=q.tenant_id AND v.revision_id=p.revision_id
+        JOIN main.semantic_candidate_revisions d ON d.tenant_id=q.tenant_id AND d.id=p.revision_id
+        WHERE NOT EXISTS (SELECT 1 FROM main.semantic_approval_withdrawals w
+                          WHERE w.tenant_id=q.tenant_id AND w.approval_id=p.approval_id)
+        LIMIT 10001
+    """, (tenant,)):
+        release, source, owner = row["release_id"], row["source_id"], row["owner_id"]
+        revision, approval, sequence = row["revision_id"], row["approval_id"], row["sequence"]
+        for field in ("release_id", "source_id", "owner_id", "target", "revision_id", "approval_id",
+                      "provenance_ref", "proposed_by", "evidence_ref"):
+            identifier(row[field])
+        require(len(releases) < 10000 and release not in releases and row["budget_id"] in budgets)
+        require(revision not in revisions and approval not in approvals)
+        require(type(sequence) is int and sequence > 0 and sequence not in sequences)
+        revisions.add(revision)
+        approvals.add(approval)
+        sequences.add(sequence)
+        require(owner == row["revision_owner"] == row["validated_by"] == row["approved_by"]
+                == row["promoted_by"] == row["created_by"] == row["actor"])
+        require(row["recorded_at"] == row["created_at"])
+        require(timestamp(row["proposed_at"]) <= timestamp(row["validated_at"])
+                <= timestamp(row["approved_at"]) <= timestamp(row["created_at"]))
+
+        raw = row["definition_json"]
+        require(isinstance(raw, str) and len(raw) <= 32768)
+        digest = "sha256:" + hashlib.sha256(raw.encode()).hexdigest()
+        require(digest == row["definition_digest"] == row["reviewed"])
+        require(isinstance(row["payload"], str) and isinstance(row["source_json"], str))
+        require(json.loads(row["payload"], object_pairs_hook=unique_fields) == dict(
+            schemaVersion="0.1", id=release, tenantId=tenant, sourceRevision=source,
+            definitionDigest=digest, owner=owner, state="released"))
+        definition = json.loads(raw, object_pairs_hook=unique_fields)
+        physical = json.loads(row["source_json"], object_pairs_hook=unique_fields)
+        require(isinstance(physical, dict) and set(physical) == {"database", "schema", "table", "tenantColumn"})
+        for value in physical.values():
+            identifier(value)
+        require(isinstance(definition, dict) and set(definition) == {
+            "profile", "tenantId", "sourceRevision", "target", "metricId", "table", "measure", "filters"})
+        require(definition["profile"] == "odap.postgresql-metric.v1"
+                and definition.get("tenantId") == tenant and definition.get("sourceRevision") == source
+                and definition["target"] == row["target"] and isinstance(definition["filters"], dict)
+                and len(definition["filters"]) <= 16 and isinstance(definition["measure"], dict)
+                and isinstance(definition["metricId"], str) and definition["metricId"].strip())
+        require(definition.get("table") == dict(database=physical["database"], schema=physical["schema"],
+                                                name=physical["table"], tenantColumn=physical["tenantColumn"]))
+        releases[release] = dict(source=source, owner=owner, target=row["target"], budget=row["budget_id"],
+                                 metric=definition["metricId"], filters=set(definition["filters"]),
+                                 revision=revision, digest=digest, approval=approval, sequence=sequence,
+                                 provenance=row["provenance_ref"], proposer=row["proposed_by"], proposed=row["proposed_at"],
+                                 evidence=row["evidence_ref"], validated=row["validated_at"], approved=row["approved_at"],
+                                 created=row["created_at"])
+    return releases
+
+
 def request_history(db, tenant, budgets, claims):
-    # Use immutable source versions, not the current-source or claimable views.
+    releases = release_history(db, tenant, budgets)
     requests, delegations, approvals = {}, {}, {}
     for row in db.execute("""
-        SELECT q.id,q.requester_id,q.release_id,q.source_id,q.action_digest,q.statement_digest,q.requested_at,
-               v.target,v.owner_id,v.budget_id,q.action_json,r.payload
-        FROM postgresql_read_requests q
-        LEFT JOIN postgresql_source_versions v ON v.tenant_id=q.tenant_id AND v.id=q.source_id
-        LEFT JOIN semantic_releases r ON r.tenant_id=q.tenant_id AND r.id=q.release_id
-        WHERE q.tenant_id=? COLLATE BINARY LIMIT 10001
+        SELECT id,requester_id,release_id,source_id,action_digest,statement_digest,requested_at,action_json
+        FROM main.postgresql_read_requests WHERE tenant_id=? COLLATE BINARY LIMIT 10001
     """, (tenant,)):
-        key, reader, release, source, action, statement, at, target, owner, budget, raw, payload = row
-        for value in (key, reader, release, source, target, owner):
+        key, reader, release, source, action, statement, at, raw = row
+        for value in (key, reader, release, source):
             identifier(value)
-        require(len(requests) < 10000 and key not in requests and budget in budgets)
+        # A missing link in the publication joins must not hide its request.
+        require(len(requests) < 10000 and key not in requests and release in releases)
+        publication = releases[release]
         timestamp(at)
-        require(isinstance(raw, str) and isinstance(payload, str))
+        require(publication["source"] == source and publication["created"] <= at and isinstance(raw, str))
         require(action == "sha256:" + hashlib.sha256(raw.encode()).hexdigest())
         require(isinstance(statement, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", statement))
         operation = json.loads(raw, object_pairs_hook=unique_fields)
-        publication = json.loads(payload, object_pairs_hook=unique_fields)
-        require(isinstance(operation, dict) and operation.get("target") == target)
-        require(isinstance(publication, dict) and publication.get("sourceRevision") == source
-                and publication.get("owner") == owner and publication.get("id") == release
-                and publication.get("tenantId") == tenant)
-        requests[key] = row[1:10]
+        require(isinstance(operation, dict) and set(operation) == {"profile", "target", "metricId", "parameters"})
+        require(operation["profile"] == "odap.metric-read.v1"
+                and operation.get("target") == publication["target"] and operation.get("metricId") == publication["metric"]
+                and isinstance(operation.get("parameters"), dict) and set(operation["parameters"]) == publication["filters"])
+        requests[key] = (*row[1:7], publication["target"], publication["owner"], publication["budget"])
 
     seen = set()
     for row in db.execute("""
@@ -172,6 +250,7 @@ def request_history(db, tenant, budgets, claims):
     # The log also contains contracts issued outside this adapter. Only the
     # selected tenant's linked approvals can supply PostgreSQL timing evidence.
     events = {}
+    sequences = {release["sequence"] for release in releases.values()}
     for contract, actor, recorded, sequence in db.execute("""
         SELECT object_id,actor,recorded_at,sequence FROM main.control_object_events
         WHERE tenant_id=? COLLATE BINARY AND object_kind='contract' COLLATE BINARY
@@ -179,7 +258,9 @@ def request_history(db, tenant, budgets, claims):
             SELECT contract_id FROM main.postgresql_read_approvals WHERE tenant_id=? COLLATE BINARY LIMIT 10001
           ) LIMIT 10001
     """, (tenant, tenant)):
-        require(len(events) < 10000 and contract not in events and type(sequence) is int and sequence > 0)
+        require(len(events) < 10000 and contract not in events and type(sequence) is int
+                and sequence > 0 and sequence not in sequences)
+        sequences.add(sequence)
         events[contract] = (actor, recorded, sequence)
 
     for row in db.execute("""
@@ -195,6 +276,7 @@ def request_history(db, tenant, budgets, claims):
         event = events.pop(contract, None)
         require(event is not None and event[:2] == (creator, issued))
         reader, release, source, action, statement, at, target, owner, budget = requests[key]
+        require(releases[release]["sequence"] < event[2])
         require(actor == creator == owner and actor != reader and linked == release and isinstance(payload, str))
         # Migration 0035 sets this deadline in the same insert as the contract.
         # Delegated consent can shorten the effective term, not the raw approval.
@@ -216,7 +298,7 @@ def request_history(db, tenant, budgets, claims):
             require(latest <= consent[6])
         approvals[key] = (contract, actor, expiry, delegation, issued, event[2])
     require(not events and claims.keys() <= approvals.keys())
-    return dict(requests=requests, approvals=approvals, delegations=delegations)
+    return dict(requests=requests, releases=releases, approvals=approvals, delegations=delegations)
 
 
 def lifecycle_history(db, tenant, approvals, claims):
@@ -334,8 +416,8 @@ def concurrency_history(budgets, claims, controls, unresolved):
     # receipt_history has already checked each payload against its original row.
     # Replay the shared append order, not the wall clock or the receipt ID.
     approvals = controls["approvals"]
-    seen = {approval[5] for approval in approvals.values()}
-    require(len(seen) == len(approvals))
+    seen = {release["sequence"] for release in controls["releases"].values()}
+    seen.update(approval[5] for approval in approvals.values())
     bindings = {claim[0]: (claim[1], approvals[key][5]) for key, claim in claims.items()}
     active = set()
     occupied, peaks = Counter(), Counter()
@@ -585,7 +667,7 @@ def usage_metrics(path, tenant, as_of=None, minutes=None):
     if successes:
         start = min(timestamp(request[5]) for request in requests.values())
         elapsed = (min(at for _, at in successes) - start) // timedelta(milliseconds=1)
-    report = dict(requests=len(requests), unclaimed=len(requests) - counts["attempts"],
+    report = dict(requests=len(requests), referencedReleases=counts["releases"], unclaimed=len(requests) - counts["attempts"],
                   requestToApprovalMs=stage_delays_ms(len(requests), (
                       (requests[key][5], at) for key, at in issued.items())),
                   approvalToClaimMs=stage_delays_ms(len(issued), (
