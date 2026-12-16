@@ -704,6 +704,14 @@ inside a configuration resolver.
    That revision can no longer be published. Submit a new revision for review.
    If publication wins, the response is `already_promoted` with `releaseId`;
    use `retire` separately to prevent future claims on that release.
+   To confirm a decision without repeating it, current tenant reviewers
+   and owners can call `inspect-revision` (session MCP:
+   `postgresql_inspect_revision`) with only `revisionId`. It returns the
+   recorded state (`candidate`, `validated`, `approved`, `withdrawn`,
+   `published` or `retired`), identifiers, definition digest and decision
+   times, not reasons, evidence references or the definition. Unlike
+   `review`, this read remains available after the source head changes.
+   A historical `published` state does not imply that a read can run now.
 2. `request` compiles the exact released action and persists its action/statement
    digests. `approve-read` requires the designated owner, a different requester,
    and the exact reviewed action, requester, release and source version. It creates

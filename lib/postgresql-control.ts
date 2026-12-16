@@ -3,6 +3,7 @@ import type { ControlAccess } from "./control-storage";
 import { compilePostgresMetric, type PostgresSource } from "./postgresql-metric-compiler";
 import { exactFields, routeId } from "./control-command-request";
 import { promoteSemanticRevision, retireSemanticRelease, withdrawSemanticApproval } from "./semantic-candidate-storage";
+import { readSemanticReview } from "./semantic-review";
 import { postgresAgentAudience, postgresAgentBinding, type PostgresAgentProof } from "./postgresql-agent";
 import { exportPostgresEvidence } from "./postgresql-evidence-export";
 import { exportPostgresDenialEvidence } from "./postgresql-denial-evidence-export";
@@ -105,18 +106,36 @@ export async function approvePostgresRevision(access: ControlAccess, input: {
   return { approvalId: input.approvalId };
 }
 
+// The immutable revision identifies the engine even when its source head has
+// expired. The subsequent status read or withdrawal checks current authority.
+async function postgresRevisionOwner(access: ControlAccess, revisionId: string) {
+  postgresControlId(revisionId);
+  const row = required(await access.db.prepare(`SELECT owner_id FROM semantic_candidate_revisions
+    WHERE tenant_id=? AND id=? AND json_extract(definition_json,'$.profile')='odap.postgresql-metric.v1'`)
+    .bind(access.tenantId, revisionId).first<{ owner_id: string }>());
+  return row.owner_id;
+}
+
+export async function inspectPostgresRevision(access: ControlAccess, revisionId: string) {
+  await postgresRevisionOwner(access, revisionId);
+  const review = required(await readSemanticReview(access, revisionId));
+  // Historical status is not a live eligibility check. Never forward action hints.
+  return {
+    tenantId: review.tenantId, revisionId: review.revisionId, metricId: review.metricId,
+    definitionDigest: review.definitionDigest, sourceRevision: review.sourceRevision,
+    state: review.state, approvalId: review.approvalId, releaseId: review.releaseId,
+    validatedAt: review.validatedAt, approvedAt: review.approvedAt, withdrawnAt: review.withdrawnAt,
+    publishedAt: review.publishedAt, retiredAt: review.retiredAt,
+  };
+}
+
 export async function withdrawPostgresRevision(access: ControlAccess, input: {
   approvalId: string; revisionId: string; reason: string;
 }) {
   postgresControlId(input.approvalId);
-  postgresControlId(input.revisionId);
-  if (!label(input.reason)) throw new PostgresControlDenied();
-  // Scope the immutable revision, not the current source head. The shared write
-  // checks the exact approval, active owner and competing promotion atomically.
-  required(await access.db.prepare(`SELECT id FROM semantic_candidate_revisions
-    WHERE tenant_id=? AND id=? AND owner_id=?
-      AND json_extract(definition_json,'$.profile')='odap.postgresql-metric.v1'`)
-    .bind(access.tenantId, input.revisionId, access.principalId).first());
+  if (!label(input.reason) || await postgresRevisionOwner(access, input.revisionId) !== access.principalId) {
+    throw new PostgresControlDenied();
+  }
   return withdrawSemanticApproval(access, input);
 }
 
@@ -312,6 +331,7 @@ export async function postgresControlCommand(access: ControlAccess, command: str
   switch (command) {
     case "propose": { const d = fields(["revisionId", "provenanceRef", "definition"]); return proposePostgresRevision(access, d as Parameters<typeof proposePostgresRevision>[1]); }
     case "review": return reviewPostgresRevision(access, fields(["revisionId"]).revisionId as string);
+    case "inspect-revision": return inspectPostgresRevision(access, fields(["revisionId"]).revisionId as string);
     case "validate": { const d = fields(["revisionId", "reviewedDigest", "evidenceRef"]); return validatePostgresRevision(access, d as Parameters<typeof validatePostgresRevision>[1]); }
     case "approve-revision": { const d = fields(["approvalId", "revisionId", "reviewedDigest", "evidenceRef"]); return approvePostgresRevision(access, d as Parameters<typeof approvePostgresRevision>[1]); }
     case "withdraw-revision": {

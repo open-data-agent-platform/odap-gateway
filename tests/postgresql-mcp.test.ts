@@ -90,6 +90,21 @@ it.each([false, true])("exports a current-owner snapshot through the official MC
     .toMatchObject({ consistent: true, state: "observation-required", providerVerified: false });
   expect(resolve).not.toHaveBeenCalled();
 });
+it.each([false, true])("reads historical revision state through the official reviewer client (modern=%s)", async modern => {
+  const reviewerCookie = SESSION_COOKIE + "=" + await signAuthPayload({ provider: "google", providerId: "reviewer",
+    email: "synthetic@example.test", name: "Synthetic", expiresAt: Date.now() + 600000 }, secret);
+  const reviewer = await client(false, modern, "tenant-a", { Origin: origin, Cookie: reviewerCookie });
+  const operation = { name: "postgresql_inspect_revision", arguments: { revisionId: "revision" } };
+  expect((await reviewer.client.listTools()).tools.some(tool => tool.name === operation.name)).toBe(true);
+  await pgRun(store.db, "UPDATE postgresql_source_heads SET active=0");
+  const result = await reviewer.client.callTool(operation);
+  expect(result.isError).toBe(false);
+  expect(JSON.parse(text(result))).toMatchObject({ state: "published", approvalId: "approval", releaseId: "release" });
+  expect(text(result)).not.toMatch(/synthetic:|google:|canRequest|canWithdraw|definition_json/);
+  await pgRun(store.db, "UPDATE control_memberships SET role='reader' WHERE principal_id='google:reviewer'");
+  expect((await reviewer.client.callTool(operation)).isError).toBe(true);
+  expect(resolve).not.toHaveBeenCalled();
+});
 it.each([false, true])("initializes the official session client and shares current control authority (modern=%s)", async modern => {
   const connection = await client(false, modern);
   expect(connection.methods).toContain(modern ? "server/discover" : "initialize");

@@ -10,6 +10,7 @@ import { postgresHostAdmission, PostgresHostBusy } from "./admission";
 
 const commandFields: Record<string, string[]> = {
   propose: ["revisionId", "provenanceRef", "definition"], review: ["revisionId"],
+  "inspect-revision": ["revisionId"],
   validate: ["revisionId", "reviewedDigest", "evidenceRef"],
   "approve-revision": ["approvalId", "revisionId", "reviewedDigest", "evidenceRef"],
   "withdraw-revision": ["approvalId", "revisionId", "reason"],
