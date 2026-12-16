@@ -1,5 +1,6 @@
 """Compare PostgreSQL attempt and concurrency accounting in detached SQLite backups."""
 import argparse
+from collections import Counter
 import hashlib
 from datetime import datetime, timedelta
 import json
@@ -273,6 +274,45 @@ def receipt_history(db, tenant, claims, observations, failures, controls):
     return found
 
 
+def budget_capacity(budgets, history):
+    spent, occupied = Counter(), Counter()
+    for claim, observation, failure in history.values():
+        budget = claim[1]
+        spent[budget] += 1
+        # Uncertainty and cancellation intent do not return an in-flight slot.
+        if not failure and (not observation or observation[0] != "succeeded"):
+            occupied[budget] += 1
+
+    attempts = dict(belowLimit=0, atLimit=0)
+    concurrency = dict(belowLimit=0, atLimit=0, overLimit=0, missingLimit=0)
+    without_limit = 0
+    pressure = {}
+    for key, (quota, limit) in budgets.items():
+        # Attempt quotas predate claims. Concurrency limits can postdate them.
+        require(spent[key] <= quota)
+        exhausted = spent[key] == quota
+        attempts["atLimit" if exhausted else "belowLimit"] += 1
+        if limit is None:
+            concurrency["missingLimit"] += 1
+            without_limit += occupied[key]
+            pressure[key] = "missingConcurrencyLimit"
+        elif occupied[key] >= limit:
+            concurrency["atLimit" if occupied[key] == limit else "overLimit"] += 1
+            pressure[key] = "concurrencyLimit"
+        else:
+            concurrency["belowLimit"] += 1
+            pressure[key] = "withinBothLimits"
+        if exhausted:
+            pressure[key] = "attemptLimit"
+
+    capacity = dict(budgets=len(budgets), attempts=attempts, concurrency=concurrency,
+                    unresolvedWithoutLimit=without_limit, withinBothLimits=sum(
+                        state == "withinBothLimits" for state in pressure.values()))
+    counts = dict(budgets=len(budgets), missingLimits=concurrency["missingLimit"],
+                  attempts=len(history), unresolved=sum(occupied.values()), capacity=capacity)
+    return counts, pressure
+
+
 def inventory(path, tenant, include_controls, include_catalog, include_requests, include_receipts):
     required = CONTROL_TABLES if include_controls else ()
     if include_receipts:
@@ -332,15 +372,12 @@ def inventory(path, tenant, include_controls, include_catalog, include_requests,
         if include_catalog:
             controls.update(catalog_history(db, tenant, budgets))
 
-    # Uncertainty and cancellation intent do not return an in-flight slot.
     history = {key: (row, observations.get(key), failures.get(key)) for key, row in claims.items()}
-    unresolved = sum(key not in failures and observations.get(key, (None,))[0] != "succeeded" for key in claims)
-    counts = dict(budgets=len(budgets), missingLimits=sum(limit is None for _, limit in budgets.values()),
-                  attempts=len(history), unresolved=unresolved)
+    counts, pressure = budget_capacity(budgets, history)
     counts.update({name: len(rows) for name, rows in controls.items()})
     if include_catalog:
         counts["activeHeads"] = sum(active for _, active in controls["heads"].values())
-    return dict(budgets=budgets, claims=history, **controls), counts
+    return dict(budgets=budgets, claims=history, **controls), counts, pressure
 
 
 def unclaimed_by_approval(history):
@@ -369,10 +406,11 @@ def stage_delays_ms(denominator, pairs):
                 p50=values[(n - 1) // 2] if n else None, p95=values[(95 * n - 1) // 100] if n else None)
 
 
-def request_backlog(history, as_of, minutes):
+def request_backlog(history, pressure, as_of, minutes):
     end = timestamp(as_of)
     waiting = {stage: [] for stage in ("awaitingApproval", "awaitingClaim", "awaitingOutcome", "cancellationRequested")}
     closed = dict(stopped=0, revoked=0, expired=0)
+    by_capacity = dict(attemptLimit=0, missingConcurrencyLimit=0, concurrencyLimit=0, withinBothLimits=0)
     for key, request in history["requests"].items():
         approval = history["approvals"].get(key)
         consent = history["delegations"].get(key)
@@ -405,6 +443,7 @@ def request_backlog(history, as_of, minutes):
             closed["expired"] += 1
         elif approval:
             waiting["awaitingClaim"].append(approval[4])
+            by_capacity[pressure[request[8]]] += 1
         else:
             waiting["awaitingApproval"].append(request[5])
 
@@ -413,12 +452,13 @@ def request_backlog(history, as_of, minutes):
         ages = [(end - timestamp(start)) // timedelta(milliseconds=1) for start in starts]
         report[stage] = dict(count=len(ages), stale=sum(age >= minutes * 60000 for age in ages),
                              oldestMs=max(ages, default=None))
+    report["awaitingClaim"]["byCapacity"] = by_capacity
     return report
 
 
 def usage_metrics(path, tenant, as_of=None, minutes=None):
-    history, counts = inventory(path, tenant, include_controls=True, include_catalog=True,
-                                include_requests=True, include_receipts=True)
+    history, counts, pressure = inventory(path, tenant, include_controls=True, include_catalog=True,
+                                         include_requests=True, include_receipts=True)
     requests = history["requests"]
     issued = {key: approval[4] for key, approval in history["approvals"].items()}
     by_cancellation = {source: dict(awaitingObservation=0, observationRequired=0, succeeded=0,
@@ -452,11 +492,12 @@ def usage_metrics(path, tenant, as_of=None, minutes=None):
                       (issued[key], claim[4]) for key, (claim, _, _) in history["claims"].items())),
                   unclaimedByApproval=unclaimed_by_approval(history),
                   claimedByCancellation=by_cancellation,
+                  capacity=counts["capacity"],
                   successes=len(successes), failures=failures, unresolved=counts["unresolved"],
                   firstSuccessMs=elapsed, **weekly_usage(successes),
                   providerVerified=False, pilotAcceptance=False, retryAuthorized=False, servingAuthorized=False)
     if as_of is not None:
-        report["backlog"] = request_backlog(history, as_of, minutes)
+        report["backlog"] = request_backlog(history, pressure, as_of, minutes)
     return report
 
 
@@ -503,8 +544,8 @@ def main():
             return 0
         a, b = distinct_snapshots(args.restored, args.reference)
         options = (args.tenant, args.include_controls, args.include_catalog, args.include_requests, args.include_receipts)
-        left, restored = inventory(a, *options)
-        right, reference = inventory(b, *options)
+        left, restored, _ = inventory(a, *options)
+        right, reference, _ = inventory(b, *options)
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
         print("No comparison: unusable PostgreSQL accounting snapshots or tenant.", file=sys.stderr)
         return 2

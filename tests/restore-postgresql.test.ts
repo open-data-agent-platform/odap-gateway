@@ -78,6 +78,7 @@ describe("offline PostgreSQL accounting restore", () => {
       await stopPostgresRead(pgAccess(store.db, "owner"), "second");
       snapshot("late-stop", 0);
       await approvePostgresFixture(store.db, "third");
+      snapshot("third-approved", 0);
       await stopPostgresRead(access, "third");
       snapshot("early-stop", 0);
     } finally { store.close(); }
@@ -111,6 +112,92 @@ describe("offline PostgreSQL accounting restore", () => {
   const backlog = async (name: string, ms: number, tenant = "tenant-a") =>
     (await usage(name, tenant, ...asOf(ms))).backlog;
   const noWait = { count: 0, stale: 0, oldestMs: null };
+  const emptyPressure = { attemptLimit: 0, missingConcurrencyLimit: 0, concurrencyLimit: 0, withinBothLimits: 0 };
+  const captured = (name: string) => clock(name, "SELECT max(created_at) AS at FROM approval_contracts");
+  it("does not pool exhausted attempts with a spare budget after terminal outcomes", async () => {
+    await copyFile(file("third-approved"), file("spare"));
+    const db = new DatabaseSync(file("spare"));
+    try {
+      db.exec(`INSERT INTO postgresql_read_budgets VALUES('tenant-a','private-spare',20);
+        INSERT INTO postgresql_concurrency_limits VALUES('tenant-a','private-spare',10)`);
+    } finally { db.close(); }
+    const capacity = { budgets: 2, attempts: { belowLimit: 1, atLimit: 1 },
+      concurrency: { belowLimit: 2, atLimit: 0, overLimit: 0, missingLimit: 0 },
+      unresolvedWithoutLimit: 0, withinBothLimits: 1 };
+    const report = await usage("spare", "tenant-a", ...asOf(captured("spare")));
+    expect(report.capacity).toEqual(capacity);
+    expect(report.backlog.awaitingClaim.byCapacity).toEqual({ ...emptyPressure, attemptLimit: 1 });
+    expect(report).toMatchObject({ failures: 1, successes: 1, unresolved: 0, retryAuthorized: false, servingAuthorized: false });
+    const comparison = await compare("spare", "third-approved", 1);
+    expect(comparison.restored.capacity).toEqual(capacity);
+    expect(comparison.reference.capacity.withinBothLimits).toBe(0);
+    expect((await usage("spare", "tenant-b")).capacity).toEqual({ budgets: 0, attempts: { belowLimit: 0, atLimit: 0 },
+      concurrency: { belowLimit: 0, atLimit: 0, overLimit: 0, missingLimit: 0 },
+      unresolvedWithoutLimit: 0, withinBothLimits: 0 });
+  });
+  it("separates pending cancellations, missing concurrency and released slots for waiting approvals", async () => {
+    await copyFile(file("uncertain"), file("working"));
+    const store = openPostgresSqliteControl(file("working"));
+    try {
+      await approvePostgresFixture(store.db, "next");
+      const db = new DatabaseSync(file("working"));
+      try {
+        db.exec("DROP TRIGGER postgresql_concurrency_no_update; UPDATE postgresql_concurrency_limits SET limit_in_flight=1");
+        db.prepare("VACUUM INTO ?").run(file("occupied"));
+        db.exec("DROP TRIGGER postgresql_concurrency_no_delete; DELETE FROM postgresql_concurrency_limits");
+        db.prepare("VACUUM INTO ?").run(file("unconfigured"));
+        db.exec("INSERT INTO postgresql_concurrency_limits VALUES('tenant-a','budget',1)");
+        const digest = db.prepare("SELECT statement_digest FROM postgresql_read_claims").get()?.statement_digest as string;
+        expect(await recordPostgresFailure(pgAccess(store.db), "request", "private-intent", digest, "57014")).toBe(true);
+        db.prepare("VACUUM INTO ?").run(file("released"));
+      } finally { db.close(); }
+    } finally { store.close(); }
+    const at = clock("released", "SELECT recorded_at AS at FROM postgresql_terminal_failures");
+    const occupied = await usage("occupied", "tenant-a", ...asOf(at));
+    expect(occupied.capacity).toMatchObject({ attempts: { belowLimit: 1 }, concurrency: { atLimit: 1 },
+      withinBothLimits: 0, unresolvedWithoutLimit: 0 });
+    expect(occupied.backlog.awaitingClaim.byCapacity).toEqual({ ...emptyPressure, concurrencyLimit: 1 });
+    const missing = await usage("unconfigured", "tenant-a", ...asOf(at));
+    expect(missing.capacity).toMatchObject({ concurrency: { missingLimit: 1, atLimit: 0 },
+      withinBothLimits: 0, unresolvedWithoutLimit: 1 });
+    expect(missing.backlog.awaitingClaim.byCapacity).toEqual({ ...emptyPressure, missingConcurrencyLimit: 1 });
+    const released = await usage("released", "tenant-a", ...asOf(at));
+    expect(released.capacity).toMatchObject({ concurrency: { belowLimit: 1 }, withinBothLimits: 1 });
+    expect(released.backlog.awaitingClaim.byCapacity).toEqual({ ...emptyPressure, withinBothLimits: 1 });
+    expect((await backlog("released", captured("released") + 600000)).awaitingClaim.byCapacity).toEqual(emptyPressure);
+  });
+  it("retains historical over-occupancy and counts each waiting approval only once", async () => {
+    await copyFile(file("claimed"), file("full"));
+    const store = openPostgresSqliteControl(file("full"));
+    try {
+      const access = pgAccess(store.db);
+      await approvePostgresFixture(store.db, "another");
+      const { row } = await preparePostgresDispatch(access, "another");
+      expect(await claimPostgresRead(access, row, "private-another")).toBe(true);
+      await approvePostgresFixture(store.db, "waiting");
+      const db = new DatabaseSync(file("full"));
+      try {
+        // A newly provisioned limit can be smaller than the pre-0038 backlog.
+        db.exec("DROP TRIGGER postgresql_concurrency_no_update; UPDATE postgresql_concurrency_limits SET limit_in_flight=1");
+        db.prepare("VACUUM INTO ?").run(file("over"));
+      } finally { db.close(); }
+    } finally { store.close(); }
+    const report = await usage("over", "tenant-a", ...asOf(captured("over")));
+    expect(report.capacity).toMatchObject({ attempts: { atLimit: 1 }, concurrency: { overLimit: 1 }, withinBothLimits: 0 });
+    expect(report.backlog.awaitingClaim.byCapacity).toEqual({ ...emptyPressure, attemptLimit: 1 });
+  });
+  it("rejects more claims than an immutable attempt quota even for equal snapshots", async () => {
+    await copyFile(file("done"), file("overdrawn"));
+    const db = new DatabaseSync(file("overdrawn"));
+    try {
+      db.exec(`DROP TRIGGER postgresql_budget_no_update;
+        UPDATE postgresql_read_budgets SET limit_attempts=1;
+        INSERT INTO postgresql_read_budgets VALUES('tenant-a','private-extra',5)`);
+    } finally { db.close(); }
+    await copyFile(file("overdrawn"), file("overdrawn-copy"));
+    await compare("overdrawn", "overdrawn-copy", 2);
+    await expect(usage("overdrawn")).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
   it("ages requests and approvals from different clocks and closes at the exact deadline", async () => {
     const requested = clock("pending", "SELECT requested_at AS at FROM postgresql_read_requests");
     const issued = clock("before", "SELECT created_at AS at FROM approval_contracts");

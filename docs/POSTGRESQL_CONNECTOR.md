@@ -171,6 +171,19 @@ Missing concurrency limits are counted separately. Unconfirmed observations
 and cancellation requests do not free a slot. Success and acknowledged failure
 release capacity without refunding the attempt.
 
+Each comparison side and the single-snapshot metrics report include
+`capacity`. Both `attempts` and `concurrency` count **budgets**, not
+requests. Each breakdown sums to `capacity.budgets`, including unused
+budgets. Only budgets strictly below both recorded limits count toward
+`withinBothLimits`. Spare capacity does not transfer between budgets.
+
+- More claims than the immutable attempt quota invalidates the snapshot
+  (exit 2), even when both copies agree.
+- A concurrency limit can be introduced after claims exist. `overLimit`
+  counts those above their recorded limit separately from `atLimit`.
+  `missingLimit` counts budgets without a concurrency limit;
+  `unresolvedWithoutLimit` counts unresolved **claims** on those budgets.
+
 By default only limits, claims, observations and terminal failures are compared.
 Add `--include-controls` on two schema 0039+ backups to also compare stops and
 cancellation requests by original request, actor, timestamp and source bindings.
@@ -329,6 +342,13 @@ threshold) and `oldestMs` (null when empty):
 | `awaitingClaim` | Approval contract creation |
 | `awaitingOutcome` | Dispatch claim, including explicitly uncertain outcomes |
 | `cancellationRequested` | First recorded cancellation request on an unresolved claim |
+
+`awaitingClaim.byCapacity` counts each waiting approval once, using the
+budget bound to its source version. The first applicable category wins:
+`attemptLimit` (quota exhausted), `missingConcurrencyLimit`,
+`concurrencyLimit` (at or above the limit), then `withinBothLimits`.
+These counts describe the snapshot, not the cause of the wait. Several
+requests can see the same free slot; none reserves it until claimed.
 
 The first two counts plus `closedUnclaimed` sum to `unclaimed`. Explicit
 stops take precedence over delegation revocation, then expiry at the
