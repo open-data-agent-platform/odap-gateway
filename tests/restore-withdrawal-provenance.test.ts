@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFile, link, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { canonicalControlJson } from "../lib/control-objects";
 import { approveSemanticRevision, promoteSemanticRevision, proposeSemanticRevision,
   recordSemanticValidation, withdrawSemanticApproval } from "../lib/semantic-candidate-storage";
 import { jobDatabase, jobSqlite } from "./fixtures/job-sqlite";
@@ -18,15 +20,21 @@ const input={revisionId:"rev",approvalId:"dec",releaseId:"new"};
 const withdrawal={revisionId:"rev",approvalId:"dec",reason:"fixture:correct-definition"};
 const w="DROP TRIGGER withdrawal_no_update",a="DROP TRIGGER candidate_approval_no_update",
   r="DROP TRIGGER candidate_revision_no_update",v="DROP TRIGGER candidate_validation_no_update";
-async function compare(restored: string,reference: string,code=0,tenant="t") {
+async function compare(restored: string,reference: string,code=0,tenant="t",pins: string[]=[]) {
   const result=await exec(python,["-B","scripts/check-restore-withdrawals.py","--restored",file(restored),
-    "--reference",file(reference),"--tenant",tenant]).then(r=>({...r,code:0}),
+    "--reference",file(reference),"--tenant",tenant,...pins.map(path=>"--withdrawal-pins="+path)]).then(r=>({...r,code:0}),
     (e:{code:number;stdout:string;stderr:string})=>e);
   expect(result.code).toBe(code);
   if(code===2){expect(result.stdout).toBe("");expect(result.stderr.replace(/\r\n/g,"\n"))
     .toBe("No comparison: unusable standalone snapshots, tenant or withdrawal bindings.\n");return null;}
   expect(result.stderr).toBe("");expect(result.stdout).not.toMatch(/"owner"|"rev"|"dec"|"t"|sha256:|fixture:|SELECT |\.sqlite/);
   return JSON.parse(result.stdout);
+}
+async function exportPins(name: string,...options: string[]){
+  const out=await exec(python,["-B","scripts/check-restore-withdrawals.py","--tenant","t","--pin-snapshot",file(name),...options]);
+  expect(out.stderr).toBe("");
+  expect(out.stdout).toMatch(/^(?:sha256:[0-9a-f]{64}\r?\n)+$/);
+  return out.stdout.trim().split(/\r?\n/);
 }
 async function corrupt(name: string,queries: string[],source="withdrawn") {
   await copyFile(file(source),file(name));
@@ -92,6 +100,81 @@ describe("offline approval withdrawal restore comparison",{timeout:25000},()=>{
   it("does not trust two equally old empty histories",async()=>{
     await copyFile(file("approved"),file("old-copy"));
     expect(await compare("approved","old-copy")).toMatchObject({restored:{withdrawals:0},publicationAuthorized:false,servingAuthorized:false});
+    const path=join(dir,"trusted.sha256");
+    await writeFile(path,(await exportPins("withdrawn"))[0]+"\r\n");
+    expect(await compare("approved","old-copy",1,"t",[path])).toMatchObject({withdrawalComparison:"equal",
+      retainedPins:{expected:1,missingFromBoth:1,missingFromRestored:1,missingFromReference:1,allPresent:false}});
+    expect(await compare("approved","withdrawn",1,"t",[path])).toMatchObject({withdrawalComparison:"different",
+      retainedPins:{missingFromBoth:0,missingFromRestored:1,missingFromReference:0}});
+    expect(await compare("withdrawn","changed-authority",0,"t",[path])).toMatchObject({
+      retainedPins:{expected:1,allPresent:true},publicationAuthorized:false,executionAuthorized:false});
+    expect(await compare("withdrawn","changed-authority",1,"peer",[path])).toMatchObject({
+      withdrawalComparison:"equal",retainedPins:{missingFromBoth:1}});
+  });
+  it("matches an independently calculated withdrawal digest including review and decision history",async()=>{
+    const record=await jobSqlite(file("withdrawn"),"readonly-first",
+      "SELECT r.definition_digest AS definitionDigest,r.proposed_at AS proposedAt,v.validated_at AS validatedAt,"+
+      "a.approved_at AS approvedAt,w.withdrawn_at AS withdrawnAt FROM semantic_candidate_revisions r "+
+      "JOIN semantic_candidate_validations v ON r.id=v.revision_id JOIN semantic_candidate_approvals a ON r.id=a.revision_id "+
+      "JOIN semantic_approval_withdrawals w ON w.approval_id=a.id WHERE r.tenant_id='t' AND r.id='rev'");
+    const json=canonicalControlJson({...record,profile:"odap.gateway.withdrawal.v1",tenantId:"t",approvalId:"dec",
+      revisionId:"rev",ownerId:"owner",reason:withdrawal.reason,proposedBy:"owner",
+      provenanceRef:"fixture:catalog",evidenceRef:"fixture:review"});
+    expect(await exportPins("withdrawn")).toEqual(["sha256:"+createHash("sha256").update(json).digest("hex")]);
+  });
+  it("retains distinct approval IDs and allows a subset without hiding a newer withdrawal",async()=>{
+    await copyFile(file("withdrawn"),file("two"));
+    const db=access("two");
+    const proposal=await proposeSemanticRevision(db,{revisionId:"next",ownerId:"owner",
+      provenanceRef:"fixture:catalog",definitionJson:JSON.stringify(metric)});
+    await recordSemanticValidation(db,"next",proposal.definitionDigest,"fixture:review");
+    const ids={revisionId:"next",approvalId:"second"};
+    await approveSemanticRevision(db,{...ids,reviewedDigest:proposal.definitionDigest,evidenceRef:"fixture:review"});
+    await withdrawSemanticApproval(db,{...ids,reason:"private:\nsecond\tdecision"});
+    const pins=await exportPins("two"),[first]=await exportPins("withdrawn"),path=join(dir,"two.sha256");
+    expect(pins).toHaveLength(2);
+    expect(pins).toEqual([...new Set(pins)].sort());
+    expect(pins).toContain(first);
+    await writeFile(path,first);
+    expect(await compare("two","withdrawn",1,"t",[path])).toMatchObject({restoredOnly:1,retainedPins:{allPresent:true}});
+    await writeFile(path,pins.reverse().join("\n"));
+    expect(await compare("two","withdrawn",1,"t",[path])).toMatchObject({retainedPins:{
+      expected:2,missingFromBoth:0,missingFromRestored:0,missingFromReference:1}});
+    await corrupt("partial-pins",[w,"UPDATE semantic_approval_withdrawals SET withdrawn_by='other' WHERE approval_id='second'"],"two");
+    await expect(exportPins("partial-pins")).rejects.toMatchObject({code:2,stdout:""});
+  });
+  it("detects shared withdrawal replacement despite equal comparison results",async()=>{
+    const path=join(dir,"replacement.sha256");
+    await writeFile(path,(await exportPins("withdrawn"))[0]);
+    for(const [name,mutation] of [
+      ["reason",[w,"UPDATE semantic_approval_withdrawals SET reason='private-replacement'"]],
+      ["evidence",[v,"UPDATE semantic_candidate_validations SET evidence_ref='private-replacement'"]],
+      ["provenance",[r,"UPDATE semantic_candidate_revisions SET provenance_ref='private-replacement'"]],
+      ["time",[w,"UPDATE semantic_approval_withdrawals SET withdrawn_at='2099-01-01T00:00:00.000Z'"]]
+    ] as const){
+      const left="pin-"+name,right=left+"-copy";
+      await corrupt(left,[...mutation]);await copyFile(file(left),file(right));
+      expect(await compare(left,right,1,"t",[path])).toMatchObject({
+        withdrawalComparison:"equal",retainedPins:{missingFromBoth:1,allPresent:false}});
+    }
+  });
+  it("rejects empty or mixed withdrawal exports without writing partial pins",async()=>{
+    for(const name of ["approved","pre16","no-file"]){
+      await expect(exportPins(name)).rejects.toMatchObject({code:2,stdout:""});
+    }
+    for(const flag of ["--restored","--reference","--withdrawal-pins","--pin-snapshot"]){
+      await expect(exportPins("withdrawn",flag,file("approved"))).rejects.toMatchObject({code:2,stdout:""});
+    }
+  });
+  it("rejects malformed, repeated or missing withdrawal pin inputs",async()=>{
+    const path=join(dir,"invalid.sha256"),pin="sha256:"+"c".repeat(64);
+    for(const content of ["",pin+"\n"+pin,pin.toUpperCase(),pin+"\n\n"," "+pin,pin.repeat(11000)]){
+      await writeFile(path,content);
+      await compare("withdrawn","changed-authority",2,"t",[path]);
+    }
+    await writeFile(path,pin);
+    await compare("withdrawn","changed-authority",2,"t",[path,path]);
+    await compare("withdrawn","changed-authority",2,"t",[path+".absent"]);
   });
   it("retains original history after current authority and source changes",async()=>{
     expect(await compare("withdrawn","changed-authority")).toMatchObject({withdrawalComparison:"equal",restored:{withdrawals:1}});

@@ -88,6 +88,7 @@ def main():
     parser.add_argument("--postgresql-denial-pins", action="append", metavar="FILE")
     parser.add_argument("--request-pins", action="append", metavar="FILE")
     parser.add_argument("--retirement-pins", action="append", metavar="FILE")
+    parser.add_argument("--withdrawal-pins", action="append", metavar="FILE")
     parser.add_argument("--include-postgresql", action="store_true",
                         help="include tenant PostgreSQL accounting, controls, catalog, requests and receipts (0039+)")
     parser.add_argument("--include-audit", action="store_true",
@@ -106,6 +107,7 @@ def main():
             "denials": ["--postgresql-denial-pins=" + path for path in args.postgresql_denial_pins or []],
             "cancellations": ["--request-pins=" + path for path in args.request_pins or []],
             "retirements": ["--retirement-pins=" + path for path in args.retirement_pins or []],
+            "withdrawals": ["--withdrawal-pins=" + path for path in args.withdrawal_pins or []],
         }
         checks, retained = {}, {}
         for name, key in selected.items():

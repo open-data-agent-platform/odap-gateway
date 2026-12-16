@@ -8,7 +8,7 @@ import re
 import sqlite3
 import sys
 
-from restore_snapshot import distinct_snapshots, open_snapshot
+from restore_snapshot import distinct_snapshots, open_snapshot, pin_coverage, profile_digest, read_digest_pins
 
 
 MAX_ROWS = 10000
@@ -113,33 +113,68 @@ def checked_withdrawals(db, tenant, rows):
                 raise ValueError("missing PostgreSQL source table")
             check_postgresql_source(db, tenant, owner, definition)
         revisions.add(revision)
-        result[approval] = row[1:-1]
+        # Keep raw bytes in pairwise equality. A pin binds them through the
+        # checked digest; ownerId covers the four equal actor fields above.
+        result[approval] = (raw, dict(
+            profile="odap.gateway.withdrawal.v1", tenantId=tenant, approvalId=approval, revisionId=revision,
+            definitionDigest=digest, ownerId=owner, provenanceRef=provenance, proposedBy=proposer,
+            proposedAt=proposed_at, evidenceRef=evidence, validatedAt=validated_at,
+            approvedAt=approved_at, reason=reason, withdrawnAt=at))
     return result
 
 
+def withdrawal_digests(records):
+    return {profile_digest(record) for _, record in records.values()}
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--restored", required=True, type=Path)
-    parser.add_argument("--reference", required=True, type=Path)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--restored", type=Path)
+    mode.add_argument("--pin-snapshot", type=Path, action="append",
+                      help="emit only withdrawal digests from one trusted, nonempty snapshot")
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--withdrawal-pins", type=Path, action="append", metavar="FILE",
+                        help="also check separately retained approval withdrawals in both inputs")
     parser.add_argument("--tenant", required=True)
     args = parser.parse_args()
+    if args.pin_snapshot:
+        if len(args.pin_snapshot) != 1 or args.reference or args.withdrawal_pins:
+            parser.error("pin export requires a single snapshot and no comparison options")
+    elif not args.reference:
+        parser.error("--restored requires --reference")
     try:
         if not text(args.tenant, 256):
             raise ValueError("invalid tenant")
+        if args.pin_snapshot:
+            records = withdrawals(args.pin_snapshot[0].resolve(strict=True), args.tenant)
+            if not records:
+                raise ValueError("empty withdrawal history")
+            print("\n".join(sorted(withdrawal_digests(records))))
+            return 0
+        pins = read_digest_pins(args.withdrawal_pins, MAX_ROWS)
         restored, reference = distinct_snapshots(args.restored, args.reference)
         old, other = withdrawals(restored, args.tenant), withdrawals(reference, args.tenant)
+        old_missing = pins - withdrawal_digests(old) if pins else set()
+        other_missing = pins - withdrawal_digests(other) if pins else set()
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
+        if args.pin_snapshot:
+            print("No pins: require a usable snapshot with recorded tenant withdrawals.", file=sys.stderr)
+            return 2
         print("No comparison: unusable standalone snapshots, tenant or withdrawal bindings.", file=sys.stderr)
         return 2
     differences = dict(referenceOnly=len(other.keys() - old.keys()), restoredOnly=len(old.keys() - other.keys()),
                        changed=sum(old[k] != other[k] for k in old.keys() & other.keys()))
     different = any(differences.values())
-    print(json.dumps(dict(withdrawalComparison="different" if different else "equal", **differences,
-                          restored={"withdrawals": len(old)}, reference={"withdrawals": len(other)},
-                          scope="recorded-tenant-approval-withdrawals-only", issuerAuthenticated=False,
-                          definitionValidated=False, publicationAuthorized=False, executionAuthorized=False,
-                          retryAuthorized=False, servingAuthorized=False)))
-    return int(different)
+    report = dict(withdrawalComparison="different" if different else "equal", **differences,
+                  restored={"withdrawals": len(old)}, reference={"withdrawals": len(other)},
+                  scope="recorded-tenant-approval-withdrawals-only", issuerAuthenticated=False,
+                  definitionValidated=False, publicationAuthorized=False, executionAuthorized=False,
+                  retryAuthorized=False, servingAuthorized=False)
+    if pins:
+        report["retainedPins"] = pin_coverage(pins, old_missing, other_missing)
+    print(json.dumps(report))
+    return int(different or bool(old_missing or other_missing))
 
 
 if __name__ == "__main__":

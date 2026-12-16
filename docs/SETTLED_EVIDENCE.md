@@ -1000,6 +1000,31 @@ definition compiler, check all approvals or authorize publication, serving,
 execution or replay. Keep copies isolated; never erase withdrawals, recreate
 approvals or infer permission from an absent marker to repair a discrepancy.
 
+#### Detect withdrawal loss shared by both copies
+
+Two backups can both predate a withdrawal and its audit event. Before
+recovery, export a list from a trusted, detached snapshot with withdrawals.
+Use a fresh destination and retain it separately only after a successful exit.
+Example in a POSIX shell:
+
+```sh
+python -B scripts/check-restore-withdrawals.py --tenant tenant-id --pin-snapshot trusted.sqlite > withdrawals.sha256
+python -B scripts/check-restore-withdrawals.py --restored restored.sqlite --reference later-ledger.sqlite \
+  --tenant tenant-id --withdrawal-pins withdrawals.sha256
+```
+
+Export emits sorted digests only. Empty or invalid histories exit 2 without
+a list. Each digest binds the tenant, approval and revision IDs, verified
+definition digest, owner, proposer, provenance and evidence references, exact
+withdrawal reason and proposal, validation, approval and withdrawal times.
+Use one ASCII file containing 1 to 10,000 unique `sha256:` lines with 64
+lowercase hex digits each. These are sensitive fingerprints, not signatures.
+
+Comparison reports coverage counts in `retainedPins`, not the digests.
+Missing entries exit 1 even when `withdrawalComparison` is `equal`; invalid
+input exits 2. A subset checks only those entries. Regenerating the list from
+the copies under investigation cannot establish their completeness or freshness.
+
 ### A missing dispatch claim is not permission to retry
 
 Job preparation creates the job address and a pending receipt **before**
@@ -1070,17 +1095,17 @@ provider state or the freshness of the reference.
 Matching snapshots do not authorize serving, retries, execution or settlement.
 
 **Independently retained records.** Two copies can agree and still omit
-the same refusal, cancellation or retirement. Supply any of these optional
+the same refusal, cancellation, retirement or approval withdrawal. Supply any of these optional
 lists from separate custody when running the Gateway comparison:
 
 ```sh
 python -B scripts/check-restore-gateway.py --restored restored.sqlite --reference later-ledger.sqlite \
   --tenant tenant-id --postgresql-denial-pins denials.sha256 --request-pins requests.sha256 \
-  --retirement-pins retirements.sha256
+  --retirement-pins retirements.sha256 --withdrawal-pins withdrawals.sha256
 ```
 
-`retainedPins.denials`, `retainedPins.cancellations` and
-`retainedPins.retirements` appear only for
+`retainedPins.denials`, `retainedPins.cancellations`,
+`retainedPins.retirements` and `retainedPins.withdrawals` appear only for
 requested checks. Each is `present` (all listed digests in both copies),
 `missing` (exit 1 even if both inventories are equal) or `unavailable`
 (incomplete, exit 2). `complete: true` means the checks ran, not that they

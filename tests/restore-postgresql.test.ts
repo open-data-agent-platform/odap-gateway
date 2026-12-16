@@ -144,14 +144,14 @@ describe("offline PostgreSQL accounting restore", () => {
       } finally { native.close(); store.close(); }
     });
 
-    async function comparison(left: string, right: string, expected: number, aggregate = false) {
+    async function comparison(left: string, right: string, expected: number, aggregate = false, ...flags: string[]) {
       const args = aggregate ? ["scripts/check-restore-gateway.py", "--include-audit", "--include-postgresql"]
         : ["scripts/check-restore-withdrawals.py"];
       const result = await exec(python, ["-B", ...args, "--tenant", "tenant-a", "--restored", file(left),
-        "--reference", file(right)]).then(r => ({ ...r, code: 0 }), (e: { code: number; stdout: string; stderr: string }) => e);
+        "--reference", file(right), ...flags]).then(r => ({ ...r, code: 0 }), (e: { code: number; stdout: string; stderr: string }) => e);
       expect(result.code, result.stderr + result.stdout).toBe(expected);
-      expect(result.stdout + result.stderr).not.toMatch(/google:|private-|unpublished|revision-1|orders|\btenant-a\b|\.sqlite/);
-      if (expected === 2) {
+      expect(result.stdout + result.stderr).not.toMatch(/google:|private-|unpublished|revision-1|orders|\btenant-a\b|sha256:|\.sqlite/);
+      if (expected === 2 && !aggregate) {
         expect(result.stdout).toBe("");
         expect(result.stderr).toMatch(/^No comparison:/);
         return;
@@ -167,6 +167,27 @@ describe("offline PostgreSQL accounting restore", () => {
       expect(await comparison("revision-withdrawn", "revision-withdrawn-copy", 0, true)).toMatchObject({
         complete: true, checks: { withdrawals: "equal", audit: "equal" }, executionAuthorized: false });
     }, 30000);
+    it("flags joint PostgreSQL withdrawal and audit loss in equal Gateway snapshots via separate pins", async () => {
+      const pins = join(dir, "withdrawals.sha256");
+      const exported = await exec(python, ["-B", "scripts/check-restore-withdrawals.py", "--tenant", "tenant-a",
+        "--pin-snapshot", file("revision-withdrawn")]);
+      expect(exported.stderr).toBe("");
+      expect(exported.stdout).toMatch(/^sha256:[0-9a-f]{64}\r?\n$/);
+      await writeFile(pins, exported.stdout);
+      await copyFile(file("approved-only"), file("stale"));
+      await copyFile(file("revision-withdrawn"), file("retained"));
+      expect(await comparison("approved-only", "stale", 0, true)).not.toHaveProperty("retainedPins");
+      expect(await comparison("approved-only", "stale", 1, true, "--withdrawal-pins", pins)).toMatchObject({
+        complete: true, checks: { withdrawals: "equal", audit: "equal", postgresql: "equal" },
+        retainedPins: { withdrawals: "missing" }, executionAuthorized: false });
+      expect(await comparison("revision-withdrawn", "retained", 0, true, "--withdrawal-pins", pins)).toMatchObject({
+        complete: true, retainedPins: { withdrawals: "present" }, servingAuthorized: false });
+      expect(await comparison("revision-withdrawn", "retained", 1, true, "--retirement-pins", pins, "--withdrawal-pins", pins))
+        .toMatchObject({ complete: true, retainedPins: { withdrawals: "present", retirements: "missing" } });
+      await writeFile(pins, "private-bad");
+      expect(await comparison("revision-withdrawn", "retained", 2, true, "--withdrawal-pins", pins)).toMatchObject({
+        complete: false, checks: { withdrawals: "unavailable", audit: "equal" }, retainedPins: { withdrawals: "unavailable" } });
+    }, 60000);
     it("compares the original source after PostgreSQL owner and head deactivation", async () => {
       expect(await comparison("revision-withdrawn", "withdrawn-inactive", 0)).toMatchObject({
         withdrawalComparison: "equal", restored: { withdrawals: 1 }, publicationAuthorized: false });
