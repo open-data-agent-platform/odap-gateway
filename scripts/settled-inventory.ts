@@ -28,13 +28,17 @@ type InventoryEntry = InventoryPin & {
   file: string; auxiliary?: EvidenceFile; previous?: EvidenceFile; retained: boolean; numbered: boolean;
 };
 
-async function readInventory(path: string, paired: boolean, inventoryDigest?: string, seen = new Set<string>()): Promise<InventoryPin[]> {
+async function readRows<T>(path: string, parse: (entry: unknown) => T, inventoryDigest?: string): Promise<T[]> {
   const text = await readText(path, 65536);
   if (inventoryDigest && await sha256Text(text) !== inventoryDigest) throw new Error("Inventory checksum mismatch");
   const lines = text.replace(/\r?\n$/, "").split(/\r?\n/);
   if (lines.length > 100) throw new Error("Inventory count mismatch");
-  return lines.map(line => {
-    const entry: unknown = JSON.parse(line);
+  return lines.map(line => parse(JSON.parse(line)));
+}
+
+function sqlRowParser(paired: boolean) {
+  const seen = new Set<string>();
+  return (entry: unknown): InventoryPin => {
     if (!Array.isArray(entry) || entry.length !== (paired ? 4 : 3)) throw new Error("Invalid inventory");
     const [intentId, digest, audience, auxiliaryDigest] = entry;
     if (typeof intentId !== "string" || !intentId.trim() ||
@@ -43,7 +47,7 @@ async function readInventory(path: string, paired: boolean, inventoryDigest?: st
         !(audience === null || (typeof audience === "string" && audience.trim()))) throw new Error("Invalid inventory");
     unique(seen, intentId);
     return { intentId, digest, audience, auxiliaryDigest };
-  });
+  };
 }
 
 const maxBatches = 10;
@@ -64,9 +68,19 @@ export function parseBatchLists(args: string[], history: boolean) {
   return { batches, earlierBatches, rest: args.slice(cursor) };
 }
 
-export async function readPinnedInventory(list: string, pinFile: string, paired: boolean, files?: string[]) {
+type BatchRange = { firstLine: number; listed: number };
+
+export function batchMismatches(batches: BatchRange[] | undefined, lines: number[]) {
+  return batches?.map(({ firstLine, listed }) => ({
+    firstLine, listed, mismatchLines: lines.filter(n => n >= firstLine && n < firstLine + listed).map(n => n - firstLine + 1)
+  }));
+}
+
+// Reuse the same row parser for the whole index so uniqueness checks
+// span batch boundaries, but never carry over into the next inventory.
+export async function readPinnedRows<T>(list: string, pinFile: string, parse: (entry: unknown) => T, files?: string[]) {
   const inventoryDigest = await readPin(pinFile);
-  if (!files) return { inventoryDigest, entries: await readInventory(list, paired, inventoryDigest) };
+  if (!files) return { inventoryDigest, entries: await readRows(list, parse, inventoryDigest) };
 
   // The pinned index names no files. Only open paths explicitly supplied
   // by the caller, checking each digest before accepting any of its rows.
@@ -77,14 +91,18 @@ export async function readPinnedInventory(list: string, pinFile: string, paired:
   if (digests.length !== files.length || digests.some(d => !/^sha256:[0-9a-f]{64}$/.test(d))) {
     throw new Error("Invalid batch index");
   }
-  const seen = new Set<string>(), entries: InventoryPin[] = [];
-  const batches: { firstLine: number; listed: number }[] = [];
+  const entries: T[] = [];
+  const batches: BatchRange[] = [];
   for (const [i, file] of files.entries()) {
-    const batch = await readInventory(file, paired, digests[i], seen);
+    const batch = await readRows(file, parse, digests[i]);
     batches.push({ firstLine: entries.length + 1, listed: batch.length });
     entries.push(...batch);
   }
   return { inventoryDigest, entries, batches };
+}
+
+export function readPinnedInventory(list: string, pinFile: string, paired: boolean, files?: string[]) {
+  return readPinnedRows(list, pinFile, sqlRowParser(paired), files);
 }
 
 // Pass only canonical SQL bytes already checked by the profile verifier.
@@ -175,7 +193,7 @@ export async function loadInventory(list: string, files: InventorySources, paire
   earlier?: { pin: string; list: string; growth?: boolean }) {
   const indexed = Array.isArray(files) ? undefined : files;
   if (((earlier || indexed) && !pinFile) || (indexed?.earlierBatches && !earlier)) throw new Error("Invalid pin");
-  const current = pinFile === undefined ? { entries: await readInventory(list, paired), inventoryDigest: undefined, batches: undefined } :
+  const current = pinFile === undefined ? { entries: await readRows(list, sqlRowParser(paired)), inventoryDigest: undefined, batches: undefined } :
     await readPinnedInventory(list, pinFile, paired, indexed?.batches);
   const previous = earlier && await readPinnedInventory(earlier.list, earlier.pin, paired, indexed?.earlierBatches);
   const growth = paired && earlier?.growth === true;

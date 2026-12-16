@@ -10,7 +10,8 @@ import { AuxiliaryCostHistory } from "./auxiliary-cost-history";
 import { cancellationInputs, cancellationUsage, compareCancellations } from "./cancellation-snapshot";
 import { budgetInventory, budgetRegressions } from "./budget-inventory";
 import { attributionGaps, counterRegressions } from "./coverage-policy";
-import { alignInventory, AuxiliaryInventoryBindings, parseBatchLists, readPinnedInventory, SqlInventoryBindings } from "./settled-inventory";
+import { alignInventory, AuxiliaryInventoryBindings, batchMismatches, parseBatchLists, readPinnedInventory,
+  SqlInventoryBindings } from "./settled-inventory";
 
 function invalid(): never { throw new Error("Invalid snapshot"); }
 
@@ -128,9 +129,7 @@ function openSnapshot(input: string, inventory: Inventory, tenantId: string, pri
       const coverage = await compareCoverage(closing);
       const requiresReview = mismatchLines.length > 0 || assessment?.requiresReview === true || coverage?.requiresReview === true;
       const lines = ordered(mismatchLines);
-      const batches = inventory.batches?.map(({ firstLine, listed }) => ({
-        firstLine, listed, mismatchLines: lines.filter(n => n >= firstLine && n < firstLine + listed).map(n => n - firstLine + 1)
-      }));
+      const batches = batchMismatches(inventory.batches, lines);
       return { inventoryDigest, listed: entries.length, matched: entries.length - mismatchLines.length,
         mismatchLines: lines, batches, requiresReview, budget: assessment, coverage,
         ...(paired && { sqlMismatchLines: ordered(sqlMismatchLines), auxiliaryMismatchLines: ordered(auxiliaryMismatchLines),

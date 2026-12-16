@@ -979,10 +979,36 @@ expectation requires an active owner and cannot be combined with other
 options. It has no inventory digest and is not a retained export.
 
 This is a count of records in one copy, not proof that the archive is
-complete. Owners with more than 100 claims cannot establish full coverage
-by checking separate subsets. Compare recorded inventories separately
+complete. Compare recorded inventories separately
 with `check-restore-postgresql.py --include-receipts`. No check here
 contacts a provider or authorizes replay.
+
+#### Verify multiple PostgreSQL batches
+
+For up to 1,000 claims, give the verifier one independently pinned
+[index](SETTLED_EVIDENCE.md#verify-multiple-snapshot-batches) and 1-10
+PostgreSQL inventories in index order. Each list still has 1-100 rows
+of `[requestId,intentId,exportDigest]` and a 64 KiB limit. The index
+contains only the SHA-256 digest of each list's exact bytes, one
+`sha256:<lowercase hex>` per line. Pin the exact index bytes at capture
+time, including line endings. Do not derive the pin from the restored copy.
+
+```sh
+node dist/evidence/scripts/check-postgresql-snapshot.js restored.sqlite set.sha256 set.index TENANT OWNER \
+  --batches first.jsonl second.jsonl --retained earlier --require-owner-coverage --require-terminal
+```
+
+The verifier checks the entire set in one read transaction. It never
+adds up independent coverage reports. With `--batches`, `inventoryDigest`
+identifies the index. Number retained exports and read top-level line
+numbers continuously across lists. Each `batches` entry also reports
+`firstLine`, `listed` and one-based local `mismatchLines`. After a 100-row
+first list, `101.json` belongs to line 1 of the second list.
+
+A missing, reordered or changed list, a repeated request ID, intent ID
+or digest anywhere in the set, or an invalid retained file exits 2
+without a partial report. A mismatch against a valid inventory exits 1.
+Separate invocations cannot establish coverage beyond the index limit.
 
 ## Verification and remaining work
 

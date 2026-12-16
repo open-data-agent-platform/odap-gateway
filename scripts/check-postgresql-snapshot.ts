@@ -2,29 +2,22 @@ import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { routeId } from "../lib/control-command-request";
-import { sha256Text } from "../lib/control-objects";
 import type { ControlAccess } from "../lib/control-storage";
 import { postgresEvidenceMaxBytes, verifyPostgresEvidence } from "../lib/postgresql-evidence";
 import { exportPostgresEvidence } from "../lib/postgresql-evidence-export";
 import { readEvidenceText } from "./evidence-input";
 import { connectSnapshot } from "./evidence-snapshot";
 import { postgresHistory } from "./postgresql-history";
-import { readPin } from "./settled-inventory";
+import { batchMismatches, parseBatchLists, readPinnedRows } from "./settled-inventory";
 
 const usage = "Usage: check-postgresql-snapshot SNAPSHOT PIN INVENTORY TENANT OWNER " +
-  "[--retained DIR] [--require-owner-coverage] [--require-terminal]\n" +
+  "[--batches LIST ...] [--retained DIR] [--require-owner-coverage] [--require-terminal]\n" +
   "   or: check-postgresql-snapshot SNAPSHOT --expect-no-claims TENANT OWNER";
 function invalid(): never { throw new Error("Invalid snapshot"); }
 
-async function inventory(pin: string, list: string) {
-  const inventoryDigest = await readPin(pin);
-  const text = await readEvidenceText(list, 65536);
-  if (await sha256Text(text) !== inventoryDigest) invalid();
-  const lines = text.replace(/\r?\n$/, "").split(/\r?\n/);
-  if (lines.length > 100) invalid();
+function inventory(pin: string, list: string, files?: string[]) {
   const requests = new Set<string>(), intents = new Set<string>(), digests = new Set<string>();
-  const entries = lines.map(line => {
-    const row: unknown = JSON.parse(line);
+  return readPinnedRows(list, pin, row => {
     if (!Array.isArray(row) || row.length !== 3) invalid();
     const [requestId, intentId, digest] = row;
     if (typeof requestId !== "string" || !routeId.test(requestId) || requests.has(requestId) ||
@@ -34,8 +27,7 @@ async function inventory(pin: string, list: string) {
     intents.add(intentId);
     digests.add(digest);
     return { requestId, intentId, digest };
-  });
-  return { entries, inventoryDigest };
+  }, files);
 }
 
 function checkScope(db: DatabaseSync, tenant: string, owner: string) {
@@ -100,9 +92,9 @@ async function ownerCoverage({ db, tenantId, principalId }: ControlAccess, liste
   return { recordedClaims: row.recorded, unlistedClaims: row.recorded - listed };
 }
 
-type Inventory = Awaited<ReturnType<typeof inventory>> | { entries: []; inventoryDigest: null };
+type Inventory = Awaited<ReturnType<typeof inventory>> | { entries: []; inventoryDigest: null; batches?: undefined };
 
-async function compare(access: ControlAccess, { entries, inventoryDigest }: Inventory, directory: string | undefined,
+async function compare(access: ControlAccess, { entries, inventoryDigest, batches }: Inventory, directory: string | undefined,
   requireTerminal: boolean, requireOwnerCoverage: boolean) {
   const exactLines: number[] = [], extendedLines: number[] = [], mismatchLines: number[] = [];
   const succeededLines: number[] = [], failedLines: number[] = [], pendingLines: number[] = [], cancellationRequestLines: number[] = [];
@@ -139,7 +131,7 @@ async function compare(access: ControlAccess, { entries, inventoryDigest }: Inve
   const requiresReview = incomplete || (requireTerminal && pendingLines.length > 0);
   return { scope: requireOwnerCoverage ? "snapshot-postgresql-owner-claims" : "listed-postgresql-claims-only",
     inventoryDigest, ...(inventoryDigest === null && { expectedNone: true }), coverage,
-    listed: entries.length, matched: entries.length - mismatchLines.length,
+    listed: entries.length, matched: entries.length - mismatchLines.length, batches: batchMismatches(batches, mismatchLines),
     exactLines, extendedLines, mismatchLines, retainedBundles: !!directory, requireTerminal, requiresReview,
     outcomes: incomplete ? undefined : { succeededLines, failedLines, pendingLines, cancellationRequestLines },
     monetaryCost: "unpriced", issuerAuthenticated: false, providerVerified: false, executionAuthorized: false,
@@ -153,15 +145,17 @@ async function main(args: string[]) {
   if (requireTerminal) args = args.slice(0, -1);
   const coverage = !expectNone && args.at(-1) === "--require-owner-coverage";
   if (coverage) args = args.slice(0, -1);
-  const [tenant, owner, flag, directory] = args.slice(expectNone ? 2 : 3);
+  const [tenant, owner, ...options] = args.slice(expectNone ? 2 : 3);
   const fields = expectNone ? [path, tenant, owner] : [path, pin, list, tenant, owner];
-  const validOptions = expectNone ? args.length === 4 : args.length === 5 ||
-    (args.length === 7 && flag === "--retained" && !!directory.trim() && !directory.startsWith("--"));
-  if (!validOptions || fields.some(v => !v?.trim() || v.startsWith("--"))) {
+  const parsed = parseBatchLists(options, false);
+  const tail = parsed?.rest ?? [];
+  const [flag, directory] = tail;
+  const validTail = !tail.length || (tail.length === 2 && flag === "--retained" && directory.trim() && !directory.startsWith("--"));
+  if (!parsed || !validTail || (expectNone && options.length) || fields.some(v => !v?.trim() || v.startsWith("--"))) {
     console.error(usage); process.exitCode = 2; return;
   }
   if (directory && !lstatSync(directory).isDirectory()) invalid();
-  const inputs: Inventory = expectNone ? { entries: [], inventoryDigest: null } : await inventory(pin, list);
+  const inputs: Inventory = expectNone ? { entries: [], inventoryDigest: null } : await inventory(pin, list, parsed.batches);
   const snapshot = connectSnapshot(path, tenant, owner, db => checkScope(db, tenant, owner));
   let report;
   try { report = await compare(snapshot.access, inputs, directory, requireTerminal, coverage || expectNone); }

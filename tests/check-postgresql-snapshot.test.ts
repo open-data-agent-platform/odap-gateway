@@ -26,13 +26,17 @@ async function manifest(raw: string) {
   return [id + ".pin", id];
 }
 
+function exportRow(bundle: Bundle) {
+  const { requestId, intentId } = JSON.parse(bundle.json);
+  return JSON.stringify([requestId, intentId, bundle.digest]);
+}
+
 async function args(snapshot: string, bundles: Bundle[], retained = false) {
   const id = crypto.randomUUID();
   if (retained) await mkdir(file(id));
   const rows: string[] = [];
   for (const [i, bundle] of bundles.entries()) {
-    const { requestId, intentId } = JSON.parse(bundle.json);
-    rows.push(JSON.stringify([requestId, intentId, bundle.digest]));
+    rows.push(exportRow(bundle));
     if (retained) await writeFile(join(file(id), (i + 1) + ".json"), bundle.json);
   }
   return [snapshot, ...await manifest(rows.join("\r\n") + "\r\n"), tenant, owner, ...(retained ? ["--retained", id] : [])];
@@ -368,4 +372,138 @@ it("keeps zero claims distinct from a missing inventory or incompatible options"
     await expect(check(...args)).rejects.toMatchObject({ code: 2, stdout: "", stderr: expect.stringContaining("Usage:") });
   }
   await expect(check("empty", ...await manifest(""), tenant, owner, coverage)).rejects.toMatchObject(invalid);
+});
+
+async function indexed(snapshot: string, ...lists: string[]) {
+  const files: string[] = [], digests: string[] = [];
+  for (const list of lists) {
+    const name = crypto.randomUUID();
+    await writeFile(file(name), list);
+    files.push(name);
+    digests.push(await sha256Text(list));
+  }
+  const index = digests.join("\r\n") + "\r\n";
+  return [snapshot, ...await manifest(index), tenant, owner, "--batches", ...files];
+}
+
+it("checks 101 PostgreSQL claims under one owner denominator and maps the last mismatch", async () => {
+  const path = file("batch-live.db");
+  initializePostgresLocalFixture(path);
+  const store = openPostgresSqliteControl(path), db = store.db;
+  const reader = pgAccess(db), operator = pgAccess(db, "owner");
+  const rows: string[] = [];
+  let earlier: Bundle;
+  try {
+    await seedPostgresControl(db, undefined, 101);
+    await publishPostgresFixture(db);
+    for (let n = 1; n <= 101; n++) {
+      const request = "private-request-" + n, intent = "private-intent-" + n;
+      await approvePostgresFixture(db, request);
+      const { row } = await preparePostgresDispatch(reader, request);
+      expect(await claimPostgresRead(reader, row, intent)).toBe(true);
+      if (n < 101) expect(await observePostgresRead(reader, request, intent, "succeeded")).toBe(true);
+      rows.push(exportRow(await exportPostgresEvidence(operator, request)));
+    }
+    earlier = await exportPostgresEvidence(operator, "private-request-101");
+    expect(await observePostgresRead(reader, "private-request-101", "private-intent-101", "succeeded")).toBe(true);
+    rows[100] = exportRow(await exportPostgresEvidence(operator, "private-request-101"));
+  } finally { store.close(); }
+  const copy = "batch.db";
+  const native = new DatabaseSync(path);
+  try { native.prepare("VACUUM INTO ?").run(file(copy)); } finally { native.close(); }
+  const before = await readFile(file(copy));
+  const first = rows.slice(0, 100).join("\n") + "\n";
+  const inputs = await indexed(copy, first, rows[100]);
+  const full = await report(0, [...inputs, coverage, "--require-terminal"]);
+  expect(full).toMatchObject({ inventoryDigest: await sha256Text(await readFile(file(inputs[2]), "utf8")),
+    listed: 101, matched: 101, coverage: { recordedClaims: 101, unlistedClaims: 0 },
+    batches: [{ firstLine: 1, listed: 100, mismatchLines: [] }, { firstLine: 101, listed: 1, mismatchLines: [] }] });
+  expect(full.outcomes.succeededLines).toEqual(Array.from({ length: 101 }, (_, i) => i + 1));
+  const partial = await report(1, [...await indexed(copy, first), coverage]);
+  expect(partial.coverage).toEqual({ recordedClaims: 101, unlistedClaims: 1 });
+  expect(partial).not.toHaveProperty("outcomes");
+  const stale = await report(1, [...await indexed(copy, first, exportRow(earlier)), coverage]);
+  expect(stale).toMatchObject({ matched: 100, mismatchLines: [101],
+    batches: [{ mismatchLines: [] }, { firstLine: 101, mismatchLines: [1] }] });
+  expect(stale).not.toHaveProperty("coverage");
+  expect(stale).not.toHaveProperty("outcomes");
+  expect((await readFile(file(copy))).equals(before)).toBe(true);
+}, 90000);
+
+it("numbers retained exports globally and checks pending progress across batches", async () => {
+  const inputs = await indexed("retired", exportRow(uncertain), exportRow(pending));
+  const retained = (await args("retired", [uncertain, pending], true)).slice(5);
+  const flags = [...inputs, ...retained, coverage, "--require-terminal"];
+  expect(await report(0, flags)).toMatchObject({ matched: 2, extendedLines: [1, 2],
+    coverage: { recordedClaims: 2, unlistedClaims: 0 },
+    outcomes: { failedLines: [1], succeededLines: [2], cancellationRequestLines: [1] } });
+  await writeFile(join(file(retained[1]), "2.json"), uncertain.json);
+  await expect(check(...flags)).rejects.toMatchObject(invalid);
+});
+
+it("checks a missing last retained export even after another batch failed to match", async () => {
+  const inputs = await indexed("empty", exportRow(success), exportRow(failed));
+  const retained = (await args("empty", [success, failed], true)).slice(5);
+  const flags = [...inputs, ...retained, coverage];
+  expect((await report(1, flags)).mismatchLines).toEqual([1, 2]);
+  await rm(join(file(retained[1]), "2.json"));
+  await expect(check(...flags)).rejects.toMatchObject(invalid);
+});
+
+it("does not let a batch boundary turn an unconfirmed request into a terminal outcome", async () => {
+  const inputs = await indexed("uncertain", exportRow(success), exportRow(uncertain));
+  const result = await report(1, [...inputs, coverage, "--require-terminal"]);
+  expect(result).toMatchObject({ matched: 2, coverage: { unlistedClaims: 0 },
+    outcomes: { succeededLines: [1], pendingLines: [2], cancellationRequestLines: [2] } });
+  for (const name of inputs.slice(6)) expect(JSON.stringify(result)).not.toContain(name);
+  expect(await report(0, await args("complete", [success]))).not.toHaveProperty("batches");
+});
+
+it("rejects repeated PostgreSQL request, intent and digest bindings across valid batch pins", async () => {
+  const first = exportRow(success);
+  for (const last of [first, JSON.stringify(["private-first", "private-j", failed.digest]),
+    JSON.stringify(["private-second", "private-i", failed.digest]),
+    JSON.stringify(["private-second", "private-j", success.digest])]) {
+    await expect(check(...await indexed("complete", first, last))).rejects.toMatchObject(invalid);
+  }
+});
+
+it("binds the exact index, batch order, file count and final bytes before reporting", async () => {
+  const inputs = await indexed("complete", exportRow(success), exportRow(failed));
+  const prefix = inputs.slice(0, 6), [one, two] = inputs.slice(6);
+  for (const files of [[two, one], [one], [one, two, one], [one, one], [one, "absent"]]) {
+    await expect(check(...prefix, ...files)).rejects.toMatchObject(invalid);
+  }
+  await writeFile(file(two), exportRow(failed) + "\n");
+  await expect(check(...inputs)).rejects.toMatchObject(invalid);
+  await writeFile(file(two), exportRow(failed));
+  await writeFile(file(inputs[2]), (await readFile(file(inputs[2]), "utf8")).replaceAll("\r", ""));
+  await expect(check(...inputs)).rejects.toMatchObject(invalid);
+});
+
+it("bounds each PostgreSQL batch and the complete index without accepting empty lists", async () => {
+  const rows = Array.from({ length: 1000 }, (_, i) =>
+    JSON.stringify(["r" + i, "i" + i, "sha256:" + i.toString(16).padStart(64, "0")]));
+  const largest = await indexed("empty", ...Array.from({ length: 10 }, (_, i) =>
+    rows.slice(i * 100, (i + 1) * 100).join("\n")));
+  const missing = await report(1, largest);
+  expect(missing).toMatchObject({ listed: 1000, matched: 0 });
+  expect(missing.batches[9]).toMatchObject({ firstLine: 901, listed: 100 });
+  for (const lists of [rows.slice(0, 11), [rows.slice(0, 101).join("\n")], [rows[0], ""], [rows[0], rows[1].padEnd(65537)]]) {
+    await expect(check(...await indexed("empty", ...lists))).rejects.toMatchObject(invalid);
+  }
+});
+
+it("refuses non-digest indexes, stale top-level pins and mixed PostgreSQL list modes", async () => {
+  const inputs = await indexed("complete", exportRow(success), exportRow(failed));
+  const options = inputs.slice(5);
+  for (const index of ["one.jsonl\ntwo.jsonl", "\n", "x".repeat(1025), success.digest + "\n\n" + failed.digest]) {
+    await expect(check("complete", ...await manifest(index), tenant, owner, ...options)).rejects.toMatchObject(invalid);
+  }
+  await writeFile(file(inputs[1]), success.digest);
+  await expect(check(...inputs)).rejects.toMatchObject(invalid);
+  for (const values of [[...inputs.slice(0, 6)], [...inputs, ...options], [...none("empty"), ...options],
+    [...inputs.slice(0, 5), "--earlier-batches", "file"], [...inputs, coverage, ...options]]) {
+    await expect(check(...values)).rejects.toMatchObject({ code: 2, stdout: "", stderr: expect.stringContaining("Usage:") });
+  }
 });
