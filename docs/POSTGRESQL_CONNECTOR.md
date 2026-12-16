@@ -312,6 +312,31 @@ These are historical streaks, not necessarily current. Delegated reads count
 toward the requester, not a separate agent. These figures do not establish
 unique people, complete retention, live provider results or pilot acceptance.
 
+#### Measure the backlog at capture
+
+Add both `--as-of 2026-12-16T12:00:00.000Z` and `--stale-after-minutes 5`
+to the metrics command, substituting the actual UTC snapshot time and a
+positive whole-minute threshold. Neither option is used for comparisons.
+An event in the checked request history later than capture prevents the
+report. This does not reconstruct an earlier snapshot.
+
+Each waiting stage in `backlog` reports `count`, `stale` (at or above the
+threshold) and `oldestMs` (null when empty):
+
+| Stage | Age measured from |
+| --- | --- |
+| `awaitingApproval` | Request creation |
+| `awaitingClaim` | Approval contract creation |
+| `awaitingOutcome` | Dispatch claim, including explicitly uncertain outcomes |
+| `cancellationRequested` | First recorded cancellation request on an unresolved claim |
+
+The first two counts plus `closedUnclaimed` sum to `unclaimed`. Explicit
+stops take precedence over delegation revocation, then expiry at the
+earlier applicable approval or delegation deadline. The last two counts
+sum to `unresolved`: stops, expiry and revocation do not finish an attempt.
+The report measures retained evidence only, not live eligibility,
+abandonment or a reason to retry.
+
 ### Loopback HTTP service
 
 ```js

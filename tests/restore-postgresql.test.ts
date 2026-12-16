@@ -96,13 +96,105 @@ describe("offline PostgreSQL accounting restore", () => {
     await copyFile(file("event-only"), file("event-only-copy"));
   }, 30000);
   afterAll(async () => { if (dir) await rm(dir, { recursive: true, force: true }); });
-  async function usage(name: string, tenant = "tenant-a") {
+  async function usage(name: string, tenant = "tenant-a", ...args: string[]) {
     const result = await exec(python, ["-B", "scripts/check-restore-postgresql.py",
-      "--metrics-snapshot", file(name), "--tenant", tenant]);
+      "--metrics-snapshot", file(name), "--tenant", tenant, ...args]);
     expect(result.stderr).toBe("");
     expect(result.stdout).not.toMatch(/tenant-a|google:|sha256:|private-|fixture|revision-1/);
     return JSON.parse(result.stdout);
   }
+  function clock(name: string, sql: string) {
+    const db = new DatabaseSync(file(name), { readOnly: true });
+    try { return Date.parse(db.prepare(sql).get()?.at as string); } finally { db.close(); }
+  }
+  const asOf = (ms: number) => ["--as-of", new Date(ms).toISOString(), "--stale-after-minutes", "1"];
+  const backlog = async (name: string, ms: number, tenant = "tenant-a") =>
+    (await usage(name, tenant, ...asOf(ms))).backlog;
+  const noWait = { count: 0, stale: 0, oldestMs: null };
+  it("ages requests and approvals from different clocks and closes at the exact deadline", async () => {
+    const requested = clock("pending", "SELECT requested_at AS at FROM postgresql_read_requests");
+    const issued = clock("before", "SELECT created_at AS at FROM approval_contracts");
+    expect(await usage("before")).not.toHaveProperty("backlog");
+    expect(await backlog("pending", requested + 59999)).toMatchObject({
+      awaitingApproval: { count: 1, stale: 0, oldestMs: 59999 }, awaitingClaim: noWait
+    });
+    expect(await backlog("pending", requested + 60000)).toMatchObject({
+      awaitingApproval: { count: 1, stale: 1, oldestMs: 60000 }
+    });
+    expect(await backlog("before", issued)).toMatchObject({
+      awaitingApproval: noWait, awaitingClaim: { count: 1, stale: 0, oldestMs: 0 }
+    });
+    expect(await backlog("before", issued + 599999)).toMatchObject({
+      awaitingClaim: { count: 1, stale: 1, oldestMs: 599999 }
+    });
+    expect(await backlog("before", issued + 600000)).toMatchObject({
+      awaitingClaim: noWait, closedUnclaimed: { stopped: 0, revoked: 0, expired: 1 }
+    });
+  });
+  it("keeps unresolved attempts open after expiry and ages cancellations from the first request", async () => {
+    const claimed = clock("claimed", "SELECT claimed_at AS at FROM postgresql_read_claims");
+    const cancelled = clock("cancelled-request", "SELECT requested_at AS at FROM postgresql_cancellation_requests");
+    const end = cancelled + 3600000;
+    expect(await backlog("claimed", claimed + 3600000)).toMatchObject({
+      awaitingOutcome: { count: 1, stale: 1, oldestMs: 3600000 }, cancellationRequested: noWait,
+      closedUnclaimed: { expired: 0 }
+    });
+    for (const name of ["cancelled-request", "uncertain"]) {
+      expect(await backlog(name, end)).toMatchObject({
+        asOf: new Date(end).toISOString(), staleAfterMinutes: 1, awaitingOutcome: noWait,
+        cancellationRequested: { count: 1, stale: 1, oldestMs: 3600000 }
+      });
+    }
+    expect(await backlog("failed", end)).toMatchObject({ awaitingOutcome: noWait, cancellationRequested: noWait });
+    expect(await backlog("early-stop", end)).toMatchObject({
+      awaitingApproval: noWait, awaitingClaim: noWait, awaitingOutcome: noWait, cancellationRequested: noWait,
+      closedUnclaimed: { stopped: 1, revoked: 0, expired: 0 }
+    });
+  });
+  it("does not close an unconfirmed claim on a later owner stop", async () => {
+    await copyFile(file("claimed"), file("open-stop"));
+    const store = openPostgresSqliteControl(file("open-stop"));
+    try {
+      expect(await observePostgresRead(pgAccess(store.db), "request", "private-intent", "observation-required")).toBe(true);
+      await stopPostgresRead(pgAccess(store.db, "owner"), "request");
+    } finally { store.close(); }
+    const db = new DatabaseSync(file("open-stop"));
+    try { db.prepare("VACUUM INTO ?").run(file("open-stop-copy")); } finally { db.close(); }
+    const claimed = clock("open-stop-copy", "SELECT claimed_at AS at FROM postgresql_read_claims");
+    const before = await readFile(file("open-stop-copy"));
+    expect(await backlog("open-stop-copy", claimed + 600000)).toMatchObject({
+      awaitingOutcome: { count: 1, stale: 1, oldestMs: 600000 }, cancellationRequested: noWait,
+      closedUnclaimed: { stopped: 0, expired: 0, revoked: 0 }
+    });
+    expect((await readFile(file("open-stop-copy"))).equals(before)).toBe(true);
+  });
+  it.each([
+    ["pending", "SELECT requested_at AS at FROM postgresql_read_requests"],
+    ["before", "SELECT created_at AS at FROM approval_contracts"],
+    ["claimed", "SELECT claimed_at AS at FROM postgresql_read_claims"],
+    ["cancelled-request", "SELECT requested_at AS at FROM postgresql_cancellation_requests"],
+    ["uncertain", "SELECT observed_at AS at FROM postgresql_read_observations"],
+    ["failed", "SELECT recorded_at AS at FROM postgresql_terminal_failures"],
+    ["done", "SELECT observed_at AS at FROM postgresql_read_observations WHERE outcome='succeeded'"],
+    ["late-stop", "SELECT stopped_at AS at FROM postgresql_read_stops"]
+  ])("rejects a capture before the retained event: %s", async (name, sql) => {
+    const earlier = clock(name, sql) - 1;
+    await expect(backlog(name, earlier)).rejects.toMatchObject({ code: 2, stdout: "",
+      stderr: expect.stringMatching(/^No comparison: unusable PostgreSQL accounting snapshots or tenant\.\r?\n$/) });
+    expect(await backlog(name, earlier, "tenant-b")).toMatchObject({ awaitingApproval: noWait, awaitingClaim: noWait,
+      awaitingOutcome: noWait, cancellationRequested: noWait, closedUnclaimed: { stopped: 0, revoked: 0, expired: 0 } });
+  });
+  it("requires an unambiguous capture and positive whole minutes only in metrics mode", async () => {
+    const pair = asOf(Date.UTC(2090, 0, 1));
+    for (const args of [pair.slice(0, 2), pair.slice(2), [...pair, ...pair.slice(0, 2)], [...pair, ...pair.slice(2)],
+      ["--as-of", "2090-02-30T00:00:00.000Z", ...pair.slice(2)],
+      ...["0", "-1", "1.5"].map(value => [...pair.slice(0, 3), value])]) {
+      await expect(usage("before", "tenant-a", ...args)).rejects.toMatchObject({ code: 2, stdout: "" });
+    }
+    await expect(exec(python, ["-B", "scripts/check-restore-postgresql.py", "--tenant", "tenant-a",
+      "--restored", file("before"), "--reference", file("pending"), ...pair]))
+      .rejects.toMatchObject({ code: 2, stdout: "" });
+  });
   it("separates recorded usage from failed, unresolved and never claimed requests", async () => {
     expect(await usage("uncertain")).toMatchObject({ successes: 0, unresolved: 1, firstSuccessMs: null,
       consecutiveWeeklyRequesters: 0, longestRequesterStreakWeeks: 0 });
@@ -204,6 +296,15 @@ describe("offline PostgreSQL accounting restore", () => {
       approved: { ...empty, noStopOrRevocation: 1, requesterStopped: 1 },
       notApproved: { ...empty, noStopOrRevocation: 1, requesterStopped: 1, ownerStopped: 1 }
     } });
+    const issued = clock("mixed-copy", "SELECT max(created_at) AS at FROM approval_contracts");
+    expect(await backlog("mixed-copy", issued)).toMatchObject({
+      awaitingApproval: { count: 1 }, awaitingClaim: { count: 1, stale: 0, oldestMs: 0 },
+      closedUnclaimed: { stopped: 3, expired: 0, revoked: 0 }, awaitingOutcome: noWait, cancellationRequested: noWait
+    });
+    expect(await backlog("mixed-copy", issued + 600000)).toMatchObject({
+      awaitingApproval: { count: 1, stale: 1 }, awaitingClaim: noWait,
+      closedUnclaimed: { stopped: 3, expired: 1, revoked: 0 }
+    });
   });
 
   const emptyOutcomes = { awaitingObservation: 0, observationRequired: 0, succeeded: 0, failed57014: 0, failed42501: 0 };
@@ -497,6 +598,13 @@ describe("offline PostgreSQL accounting restore", () => {
       requestToApprovalMs: { samples: 1, excluded: 0 }, approvalToClaimMs: { samples: 0, excluded: 1 } });
     expect(await usage("revoked-stopped")).toMatchObject({ unclaimed: 1,
       unclaimedByApproval: { approved: { revokedOnly: 0, requesterStopped: 1 } } });
+    const deadline = clock("consent", "SELECT expires_at AS at FROM postgresql_agent_delegations");
+    expect(await backlog("consent", deadline - 1)).toMatchObject({ awaitingClaim: { count: 1 } });
+    expect(await backlog("consent", deadline)).toMatchObject({ awaitingClaim: noWait, closedUnclaimed: { expired: 1 } });
+    expect(await backlog("revoked", deadline)).toMatchObject({ closedUnclaimed: { expired: 0, revoked: 1 } });
+    expect(await backlog("revoked-stopped", deadline)).toMatchObject({ closedUnclaimed: { expired: 0, revoked: 0, stopped: 1 } });
+    const revoked = clock("revoked", "SELECT revoked_at AS at FROM postgresql_agent_delegations");
+    await expect(backlog("revoked", revoked - 1)).rejects.toMatchObject({ code: 2, stdout: "" });
     expect(await compare("consent", "revoked", 1, "tenant-a", false, false, true)).toMatchObject({
       differences: { delegations: { changed: 1 }, approvals: { changed: 0 }, requests: { changed: 0 } } });
   });

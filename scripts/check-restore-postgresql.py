@@ -369,7 +369,54 @@ def stage_delays_ms(denominator, pairs):
                 p50=values[(n - 1) // 2] if n else None, p95=values[(95 * n - 1) // 100] if n else None)
 
 
-def usage_metrics(path, tenant):
+def request_backlog(history, as_of, minutes):
+    end = timestamp(as_of)
+    waiting = {stage: [] for stage in ("awaitingApproval", "awaitingClaim", "awaitingOutcome", "cancellationRequested")}
+    closed = dict(stopped=0, revoked=0, expired=0)
+    for key, request in history["requests"].items():
+        approval = history["approvals"].get(key)
+        consent = history["delegations"].get(key)
+        stop = history["stops"].get(key)
+        cancellation = history["cancellations"].get(key)
+        # This measures one capture, not an earlier reconstruction of it.
+        require(request[5] <= as_of and (not approval or approval[4] <= as_of))
+        require((not stop or stop[2] <= as_of) and (not cancellation or cancellation[2] <= as_of))
+        if consent:
+            # Migration 0036 fixes expiry at ten minutes after delegation.
+            require(timestamp(consent[5]) - end <= timedelta(minutes=10))
+            require(consent[6] is None or consent[6] <= as_of)
+
+        if key in history["claims"]:
+            claim, observation, failure = history["claims"][key]
+            require(claim[4] <= as_of and (not observation or observation[1] <= as_of)
+                    and (not failure or failure[1] <= as_of))
+            if failure or (observation and observation[0] == "succeeded"):
+                continue
+            # A later stop, expiry or revocation cannot resolve an admitted read.
+            if cancellation:
+                waiting["cancellationRequested"].append(cancellation[2])
+            else:
+                waiting["awaitingOutcome"].append(claim[4])
+        elif stop:
+            closed["stopped"] += 1
+        elif consent and consent[6] is not None:
+            closed["revoked"] += 1
+        elif (approval and approval[2] <= as_of) or (consent and consent[5] <= as_of):
+            closed["expired"] += 1
+        elif approval:
+            waiting["awaitingClaim"].append(approval[4])
+        else:
+            waiting["awaitingApproval"].append(request[5])
+
+    report = dict(asOf=as_of, staleAfterMinutes=minutes, closedUnclaimed=closed)
+    for stage, starts in waiting.items():
+        ages = [(end - timestamp(start)) // timedelta(milliseconds=1) for start in starts]
+        report[stage] = dict(count=len(ages), stale=sum(age >= minutes * 60000 for age in ages),
+                             oldestMs=max(ages, default=None))
+    return report
+
+
+def usage_metrics(path, tenant, as_of=None, minutes=None):
     history, counts = inventory(path, tenant, include_controls=True, include_catalog=True,
                                 include_requests=True, include_receipts=True)
     requests = history["requests"]
@@ -398,16 +445,19 @@ def usage_metrics(path, tenant):
     if successes:
         start = min(timestamp(request[5]) for request in requests.values())
         elapsed = (min(at for _, at in successes) - start) // timedelta(milliseconds=1)
-    return dict(requests=len(requests), unclaimed=len(requests) - counts["attempts"],
-                requestToApprovalMs=stage_delays_ms(len(requests), (
-                    (requests[key][5], at) for key, at in issued.items())),
-                approvalToClaimMs=stage_delays_ms(len(issued), (
-                    (issued[key], claim[4]) for key, (claim, _, _) in history["claims"].items())),
-                unclaimedByApproval=unclaimed_by_approval(history),
-                claimedByCancellation=by_cancellation,
-                successes=len(successes), failures=failures, unresolved=counts["unresolved"],
-                firstSuccessMs=elapsed, **weekly_usage(successes),
-                providerVerified=False, pilotAcceptance=False, retryAuthorized=False, servingAuthorized=False)
+    report = dict(requests=len(requests), unclaimed=len(requests) - counts["attempts"],
+                  requestToApprovalMs=stage_delays_ms(len(requests), (
+                      (requests[key][5], at) for key, at in issued.items())),
+                  approvalToClaimMs=stage_delays_ms(len(issued), (
+                      (issued[key], claim[4]) for key, (claim, _, _) in history["claims"].items())),
+                  unclaimedByApproval=unclaimed_by_approval(history),
+                  claimedByCancellation=by_cancellation,
+                  successes=len(successes), failures=failures, unresolved=counts["unresolved"],
+                  firstSuccessMs=elapsed, **weekly_usage(successes),
+                  providerVerified=False, pilotAcceptance=False, retryAuthorized=False, servingAuthorized=False)
+    if as_of is not None:
+        report["backlog"] = request_backlog(history, as_of, minutes)
+    return report
 
 
 def changes(restored, reference):
@@ -431,6 +481,8 @@ def main():
                         help="also compare requests, delegations and issued approval bindings")
     parser.add_argument("--include-receipts", action="store_true",
                         help="also verify execution receipts and creation events (includes controls and requests)")
+    parser.add_argument("--as-of", action="append", help="snapshot capture time in UTC with milliseconds")
+    parser.add_argument("--stale-after-minutes", action="append", type=int, help="inclusive wait threshold in whole minutes")
     args = parser.parse_args()
     if bool(args.restored) != bool(args.reference):
         parser.error("--restored and --reference must be supplied together")
@@ -438,10 +490,16 @@ def main():
         parser.error("--metrics-snapshot always checks all PostgreSQL history; omit comparison flags")
     if args.include_receipts:
         args.include_controls = args.include_requests = True
+    as_of = minutes = None
+    if args.as_of or args.stale_after_minutes:
+        if (not args.metrics_snapshot or len(args.as_of or []) != 1 or len(args.stale_after_minutes or []) != 1
+                or not 1 <= args.stale_after_minutes[0] <= 2**53 - 1):
+            parser.error("backlog requires --metrics-snapshot, one --as-of and one positive --stale-after-minutes")
+        as_of, minutes = args.as_of[0], args.stale_after_minutes[0]
     try:
         identifier(args.tenant)
         if args.metrics_snapshot:
-            print(json.dumps(usage_metrics(args.metrics_snapshot.resolve(strict=True), args.tenant)))
+            print(json.dumps(usage_metrics(args.metrics_snapshot.resolve(strict=True), args.tenant, as_of, minutes)))
             return 0
         a, b = distinct_snapshots(args.restored, args.reference)
         options = (args.tenant, args.include_controls, args.include_catalog, args.include_requests, args.include_receipts)
