@@ -1,0 +1,276 @@
+import { copyFile, link, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { openPostgresSqliteControl } from "../integrations/postgresql/sqlite-control";
+import { canonicalControlJson, sha256Text } from "../lib/control-objects";
+import { cancelPostgresRead, claimPostgresRead, observePostgresRead, preparePostgresDispatch } from "../lib/postgresql-control";
+import { exportPostgresEvidence } from "../lib/postgresql-evidence-export";
+import { recordPostgresFailure } from "../lib/postgresql-terminal";
+import { buildDetachedVerifier } from "./fixtures/detached-verifier";
+import { approvePostgresFixture, pgAccess, pgRun, publishPostgresFixture, seedPostgresControl } from "./fixtures/postgresql-control";
+import { initializePostgresLocalFixture } from "./fixtures/postgresql-local-store";
+
+const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+type Bundle = Awaited<ReturnType<typeof exportPostgresEvidence>>;
+const tenant = "tenant-a", owner = "google:owner";
+let dir: string, check: Awaited<ReturnType<typeof buildDetachedVerifier>>;
+let pending: Bundle, success: Bundle, requested: Bundle, uncertain: Bundle, failed: Bundle;
+const file = (name: string) => join(dir, name);
+const invalid = { code: 2, stdout: "", stderr: expect.stringMatching(/^Unreadable or invalid snapshot input\r?\n$/) };
+
+async function manifest(raw: string) {
+  const id = crypto.randomUUID();
+  await writeFile(file(id), raw);
+  await writeFile(file(id + ".pin"), await sha256Text(raw) + "\r\n");
+  return [id + ".pin", id];
+}
+
+async function args(snapshot: string, bundles: Bundle[], retained = false) {
+  const id = crypto.randomUUID();
+  if (retained) await mkdir(file(id));
+  const rows: string[] = [];
+  for (const [i, bundle] of bundles.entries()) {
+    const { requestId, intentId } = JSON.parse(bundle.json);
+    rows.push(JSON.stringify([requestId, intentId, bundle.digest]));
+    if (retained) await writeFile(join(file(id), (i + 1) + ".json"), bundle.json);
+  }
+  return [snapshot, ...await manifest(rows.join("\r\n") + "\r\n"), tenant, owner, ...(retained ? ["--retained", id] : [])];
+}
+
+async function report(code: 0 | 1, inputs: string[]) {
+  const result = await check(...inputs).then(r => ({ ...r, code: 0 }), e => e);
+  expect(result.code, result.stderr).toBe(code);
+  expect(result.stderr).toBe("");
+  expect(result.stdout).not.toMatch(/google:|tenant-a|private-|reader_a|pg-pending-|orders|SELECT |revision-1/);
+  expect(result.stdout).not.toContain(dir);
+  const value = JSON.parse(result.stdout);
+  expect(value).toMatchObject({ requiresReview: code === 1, monetaryCost: "unpriced", issuerAuthenticated: false,
+    executionAuthorized: false, providerVerified: false, archiveCompletenessVerified: false, cancellationConfirmed: false });
+  return value;
+}
+
+beforeAll(async () => {
+  vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("No provider access"));
+  dir = await mkdtemp(join(tmpdir(), "odap-pg-recovery-"));
+  check = await buildDetachedVerifier(dir, "check-postgresql-snapshot");
+  const path = file("live.db");
+  initializePostgresLocalFixture(path);
+  const store = openPostgresSqliteControl(path), db = store.db;
+  const access = pgAccess(db), operator = pgAccess(db, "owner");
+  const snapshot = (name: string) => {
+    const reader = new DatabaseSync(path);
+    try { reader.prepare("VACUUM INTO ?").run(file(name)); } finally { reader.close(); }
+  };
+  const claim = async (request: string, intent: string) => {
+    await approvePostgresFixture(db, request);
+    const { row } = await preparePostgresDispatch(access, request);
+    expect(await claimPostgresRead(access, row, intent)).toBe(true);
+    return row;
+  };
+  try {
+    await seedPostgresControl(db);
+    await publishPostgresFixture(db);
+    snapshot("empty");
+    await claim("private-first", "private-i");
+    pending = await exportPostgresEvidence(operator, "private-first");
+    snapshot("pending");
+    expect(await observePostgresRead(access, "private-first", "private-i", "succeeded")).toBe(true);
+    success = await exportPostgresEvidence(operator, "private-first");
+    const next = await claim("private-second", "private-j");
+    await cancelPostgresRead(operator, "private-second");
+    requested = await exportPostgresEvidence(operator, "private-second");
+    snapshot("requested");
+    expect(await observePostgresRead(access, "private-second", "private-j", "observation-required")).toBe(true);
+    uncertain = await exportPostgresEvidence(operator, "private-second");
+    snapshot("uncertain");
+    expect(await recordPostgresFailure(access, "private-second", "private-j", next.statement_digest, "57014")).toBe(true);
+    failed = await exportPostgresEvidence(operator, "private-second");
+    snapshot("complete");
+    await pgRun(db, "UPDATE postgresql_source_heads SET active=0");
+    await pgRun(db, "UPDATE control_memberships SET active=0 WHERE role='reader'");
+    snapshot("retired");
+    await pgRun(db, "UPDATE control_memberships SET active=0 WHERE principal_id='google:owner'");
+    snapshot("withdrawn");
+  } finally { store.close(); }
+}, 60000);
+afterAll(async () => {
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+  vi.restoreAllMocks();
+  if (dir) await rm(dir, { recursive: true, force: true });
+});
+
+it("verifies reordered exact exports after retirement and preserves all snapshot bytes", async () => {
+  const inputs = await args("retired", [failed, success]);
+  const before = await readFile(file("retired")), names = await readdir(dir);
+  expect(await report(0, [...inputs, "--require-terminal"])).toMatchObject({
+    listed: 2, matched: 2, exactLines: [1, 2], extendedLines: [], mismatchLines: [],
+    outcomes: { succeededLines: [2], failedLines: [1], pendingLines: [], cancellationRequestLines: [1] }
+  });
+  expect(await readFile(file("retired"))).toEqual(before);
+  expect(await readdir(dir)).toEqual(names);
+});
+
+it("separates an exact unresolved claim from a terminal requirement", async () => {
+  const inputs = await args("pending", [pending]);
+  expect((await report(0, inputs)).outcomes.pendingLines).toEqual([1]);
+  expect(await report(1, [...inputs, "--require-terminal"])).toMatchObject({
+    matched: 1, requireTerminal: true, mismatchLines: [], outcomes: { pendingLines: [1] } });
+});
+
+it("requires the retained bytes to recognize pending progress", async () => {
+  const strict = await report(1, await args("complete", [pending, failed]));
+  expect(strict).toMatchObject({ matched: 1, mismatchLines: [1], exactLines: [2] });
+  expect(strict).not.toHaveProperty("outcomes");
+  const advanced = await report(0, [...await args("complete", [uncertain, pending], true), "--require-terminal"]);
+  expect(advanced).toMatchObject({ matched: 2, extendedLines: [1, 2], exactLines: [], mismatchLines: [],
+    outcomes: { succeededLines: [2], failedLines: [1], cancellationRequestLines: [1], pendingLines: [] } });
+});
+
+it("does not treat a cancellation or an unconfirmed observation as final", async () => {
+  const inputs = await args("uncertain", [success, requested], true);
+  expect(await report(1, [...inputs, "--require-terminal"])).toMatchObject({
+    exactLines: [1], extendedLines: [2], outcomes: { pendingLines: [2], cancellationRequestLines: [2] } });
+  expect((await report(0, inputs)).outcomes.failedLines).toEqual([]);
+});
+
+it("flags shared omissions even if two stale copies agree", async () => {
+  await copyFile(file("empty"), file("also-empty"));
+  const inputs = await args("empty", [success, requested], true);
+  for (const name of ["empty", "also-empty"]) {
+    const result = await report(1, [name, ...inputs.slice(1)]);
+    expect(result).toMatchObject({ matched: 0, mismatchLines: [1, 2] });
+    expect(result).not.toHaveProperty("outcomes");
+  }
+});
+
+it("rejects rollback of a terminal export and loss of a pending observation", async () => {
+  for (const older of [failed, uncertain]) {
+    expect((await report(1, await args("requested", [older], true))).mismatchLines).toEqual([1]);
+  }
+});
+
+async function modified(bundle: Bundle, change: (data: { source: { roleName: string }; receipts: unknown[] }) => void) {
+  const data = JSON.parse(bundle.json);
+  change(data);
+  const json = canonicalControlJson(data);
+  return { json, digest: await sha256Text(json) };
+}
+
+it("rejects changed historical source bindings even with a valid earlier pin", async () => {
+  const replaced = await modified(pending, data => { data.source.roleName = "another_role"; });
+  expect((await report(1, await args("complete", [replaced], true))).mismatchLines).toEqual([1]);
+});
+
+it("requires byte equality for a terminal pin even when receipts can be reordered", async () => {
+  const reordered = await modified(success, data => data.receipts.reverse());
+  expect((await report(1, await args("complete", [reordered], true))).mismatchLines).toEqual([1]);
+});
+
+it("checks the current source owner and scoped claim on each copy", async () => {
+  const inputs = await args("complete", [success]);
+  for (const who of ["google:reader", "google:other-owner", "absent"]) {
+    await expect(check(...inputs.map(v => v === owner ? who : v))).rejects.toMatchObject(invalid);
+  }
+  await expect(check("withdrawn", ...inputs.slice(1))).rejects.toMatchObject(invalid);
+  await expect(check(...inputs.map(v => v === tenant ? "absent" : v))).rejects.toMatchObject(invalid);
+  expect((await report(1, inputs.map(v => v === tenant ? "tenant-b" : v))).matched).toBe(0);
+});
+
+it("validates every retained file and its tenant before emitting even partial results", async () => {
+  const inputs = await args("complete", [success, failed], true);
+  await expect(check(...inputs.map(v => v === tenant ? "tenant-b" : v))).rejects.toMatchObject(invalid);
+  const last = join(file(inputs[6]), "2.json");
+  await writeFile(last, uncertain.json);
+  await expect(check(...inputs)).rejects.toMatchObject(invalid);
+  await rm(last);
+  await expect(check(...inputs)).rejects.toMatchObject(invalid);
+  await link(join(file(inputs[6]), "1.json"), last);
+  await expect(check(...inputs)).rejects.toMatchObject(invalid);
+});
+
+it("rejects invalid, repeated or oversized inventory bindings before checking the snapshot", async () => {
+  const row = (request: string, intent: string, digest = success.digest) => JSON.stringify([request, intent, digest]);
+  const first = row("r", "i");
+  for (const raw of ["", "\n", first + "\n\n", first + "\n" + row("r", "j", failed.digest),
+    first + "\n" + row("s", "i", failed.digest), first + "\n" + row("s", "j"), row("r", "i", "bad"),
+    row("?", "i"), row("r", "../i"), JSON.stringify(["r", "i", success.digest, "extra"]), "x".repeat(65537),
+    Array.from({ length: 101 }, (_, i) => row("r" + i, "i" + i, "sha256:" + i.toString(16).padStart(64, "0"))).join("\n")]) {
+    await expect(check("complete", ...await manifest(raw), tenant, owner)).rejects.toMatchObject(invalid);
+  }
+  const inputs = await args("complete", [success]);
+  await writeFile(file(inputs[2]), first);
+  await expect(check(...inputs)).rejects.toMatchObject(invalid);
+}, 30000);
+
+it("checks intent identity independently of a correct request and digest", async () => {
+  const list = await manifest(JSON.stringify(["private-first", "private-j", success.digest]));
+  expect((await report(1, ["complete", ...list, tenant, owner])).mismatchLines).toEqual([1]);
+});
+
+async function altered(sql: string, source = "complete") {
+  const id = crypto.randomUUID();
+  await copyFile(file(source), file(id));
+  const db = new DatabaseSync(file(id));
+  try { db.exec(sql); } finally { db.close(); }
+  return id;
+}
+
+it("rejects an orphan creation event even when the pinned pending export is still reproducible", async () => {
+  const snapshot = await altered("DROP TRIGGER control_event_append_guard; " +
+    "INSERT INTO control_object_events(tenant_id,object_kind,object_id,actor,recorded_at) " +
+    "SELECT tenant_id,object_kind,'pg-observed-private-i',actor,recorded_at FROM control_object_events " +
+    "WHERE object_id='pg-pending-private-i'", "pending");
+  await expect(check(...await args(snapshot, [pending]))).rejects.toMatchObject(invalid);
+});
+
+it("does not accept a backdated addition to an independently verified pending history", async () => {
+  const data = JSON.parse(uncertain.json);
+  // Move the uncertain observation after the cancellation, even on a coarse clock.
+  const observationTime = new Date(Date.parse(data.cancellation.recordedAt) + 1000).toISOString();
+  const copy = await altered("DROP TRIGGER postgresql_observation_no_update; " +
+    "DROP TRIGGER receipt_immutable_update; DROP TRIGGER control_event_no_update", "uncertain");
+  const db = new DatabaseSync(file(copy));
+  try {
+    db.prepare("UPDATE postgresql_read_observations SET observed_at=? WHERE intent_id='private-j'").run(observationTime);
+    db.prepare("UPDATE evidence_receipts SET created_at=?, payload=json_set(payload,'$.recordedAt',?) " +
+      "WHERE id='pg-observed-private-j'").run(observationTime, observationTime);
+    db.prepare("UPDATE control_object_events SET recorded_at=? WHERE object_id='pg-observed-private-j'").run(observationTime);
+  } finally { db.close(); }
+  data.cancellation = null;
+  data.receipts = data.receipts.filter((r: { id: string }) => !r.id.startsWith("pg-cancel-"));
+  data.observation.recordedAt = observationTime;
+  data.receipts.find((r: { id: string }) => r.id.startsWith("pg-observed-")).recordedAt = observationTime;
+  const json = canonicalControlJson(data);
+  const result = await report(1, await args(copy, [{ json, digest: await sha256Text(json) }], true));
+  expect(result.mismatchLines).toEqual([1]);
+  expect(result.extendedLines).toEqual([]);
+});
+
+it("withholds results for broken receipt creation provenance or parent links", async () => {
+  for (const sql of ["DROP TRIGGER control_event_no_delete; DELETE FROM control_object_events WHERE object_id='pg-failed-private-j'",
+    "PRAGMA ignore_check_constraints=ON; DROP TRIGGER receipt_immutable_update; UPDATE evidence_receipts SET contract_id=NULL WHERE id='pg-failed-private-j'"]) {
+    await expect(check(...await args(await altered(sql), [success, failed]))).rejects.toMatchObject(invalid);
+  }
+});
+
+it("refuses substitute views, journal-dependent files and links without writing to them", async () => {
+  const view = await altered("ALTER TABLE postgresql_read_claims RENAME TO original_claims;" +
+    "CREATE VIEW postgresql_read_claims AS SELECT * FROM original_claims");
+  await copyFile(file("complete"), file("wal"));
+  await writeFile(file("wal-wal"), "offline");
+  await copyFile(file("complete"), file("hard"));
+  await link(file("hard"), file("linked"));
+  for (const path of [view, "wal", "linked", "missing"]) {
+    await expect(check(...await args(path, [success]))).rejects.toMatchObject(invalid);
+  }
+  expect(await readdir(dir)).not.toContain("missing");
+});
+
+it("does not accept ambiguous option combinations", async () => {
+  const inputs = await args("complete", [success]);
+  for (const tail of [["--require-terminal", "--require-terminal"], ["--retained"], ["--retained", "--require-terminal"],
+    ["--allow-progress"], ["--retained", "one", "--retained", "two"]]) {
+    await expect(check(...inputs, ...tail)).rejects.toMatchObject({ code: 2, stdout: "", stderr: expect.stringContaining("Usage:") });
+  }
+});

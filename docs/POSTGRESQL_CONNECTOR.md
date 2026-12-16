@@ -921,6 +921,43 @@ replay the query or make a formal scoring/independent-signoff claim. The profile
 `odap.gateway.local.postgresql-read-evidence.v1` is a local engineering format,
 not a protocol change.
 
+### Check a restored control snapshot against retained exports
+
+Two copies of the ledger can be missing the same execution. Compare each
+copy against a separately kept inventory of the original owner exports.
+Use a trusted, offline, standalone SQLite copy (schema 0039 or later,
+rollback journal mode, no sidecars or links). Do not use a live store.
+
+```sh
+npm run evidence:build
+node dist/evidence/scripts/check-postgresql-snapshot.js restored.sqlite inventory.sha256 inventory.jsonl TENANT OWNER
+node dist/evidence/scripts/check-postgresql-snapshot.js restored.sqlite inventory.sha256 inventory.jsonl TENANT OWNER --retained earlier --require-terminal
+```
+
+The pin is the independently retained `sha256:<lowercase hex>` digest of
+the exact UTF-8 inventory bytes, including line endings. Each JSON line is
+`[requestId,intentId,exportDigest]`. Use 1-100 lines (64 KiB total), with
+unique request IDs, intent IDs and digests. The named source owner must be
+active in the selected tenant in the copy. This checks stored membership;
+the CLI does not authenticate the person running it.
+
+By default each re-export must match its digest exactly. With `--retained`,
+provide the original canonical export bytes for **every** line in
+`1.json`, `2.json`, etc. under the supplied directory. Each file must pass
+its own scope and digest checks. Only pending histories may gain new
+receipts. Earlier facts cannot change, disappear or be backfilled before
+the latest retained receipt. Terminal exports must still match exactly.
+
+The report uses one-based line numbers. Exit 0 means all listed claims
+matched the selected policy. Exit 1 requires review: inspect `mismatchLines`
+for missing or changed records. Outcomes are withheld on any mismatch.
+`--require-terminal` also returns 1 for pending lines, including unconfirmed
+observations. A request to cancel is not a terminal result. Exit 2 means
+invalid inputs, unavailable authority or inconsistent evidence; no partial
+report is emitted. Unlisted claims are outside this check. Compare the
+full recorded inventories separately with `check-restore-postgresql.py
+--include-receipts`. No check here contacts a provider or authorizes replay.
+
 ## Verification and remaining work
 
 `npm test` runs pure compiler tests. `npm run test:postgresql` requires a new,
