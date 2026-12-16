@@ -115,7 +115,7 @@ def catalog_history(db, tenant, budgets):
 
 
 REQUEST_TABLES = ("postgresql_read_requests", "postgresql_read_approvals", "postgresql_agent_delegations",
-                  "postgresql_source_versions", "semantic_releases", "approval_contracts")
+                  "postgresql_source_versions", "semantic_releases", "approval_contracts", "control_object_events")
 
 
 def unique_fields(pairs):
@@ -168,7 +168,19 @@ def request_history(db, tenant, budgets, claims):
         seen.add(delegation)
         delegations[key] = row[1:]
 
-    contracts = set()
+    # The log also contains contracts issued outside this adapter. Only the
+    # selected tenant's linked approvals can supply PostgreSQL timing evidence.
+    events = {}
+    for contract, actor, recorded, sequence in db.execute("""
+        SELECT object_id,actor,recorded_at,sequence FROM main.control_object_events
+        WHERE tenant_id=? COLLATE BINARY AND object_kind='contract' COLLATE BINARY
+          AND object_id COLLATE BINARY IN (
+            SELECT contract_id FROM main.postgresql_read_approvals WHERE tenant_id=? COLLATE BINARY LIMIT 10001
+          ) LIMIT 10001
+    """, (tenant, tenant)):
+        require(len(events) < 10000 and contract not in events and type(sequence) is int and sequence > 0)
+        events[contract] = (actor, recorded, sequence)
+
     for row in db.execute("""
         SELECT a.request_id,a.contract_id,a.approved_by,a.expires_at,a.delegation_id,
                c.release_id,c.created_by,c.payload,c.created_at
@@ -178,11 +190,14 @@ def request_history(db, tenant, budgets, claims):
     """, (tenant,)):
         key, contract, actor, expiry, delegation, linked, creator, payload, issued = row
         identifier(contract)
-        require(key in requests and key not in approvals and contract not in contracts)
+        require(key in requests and key not in approvals)
+        event = events.pop(contract, None)
+        require(event is not None and event[:2] == (creator, issued))
         reader, release, source, action, statement, at, target, owner, budget = requests[key]
         require(actor == creator == owner and actor != reader and linked == release and isinstance(payload, str))
-        timestamp(expiry)
-        timestamp(issued)
+        # Migration 0035 sets this deadline in the same insert as the contract.
+        # Delegated consent can shorten the effective term, not the raw approval.
+        require(timestamp(expiry) - timestamp(issued) == timedelta(minutes=10))
         consent = delegations.get(key)
         require(delegation == (consent[0] if consent else None))
         effective = min(expiry, consent[5]) if consent else expiry
@@ -198,9 +213,8 @@ def request_history(db, tenant, budgets, claims):
             require((charged, principal, bound) == (budget, reader, statement) and issued <= latest < effective)
         if consent and consent[6] is not None:
             require(latest <= consent[6])
-        contracts.add(contract)
-        approvals[key] = (contract, actor, expiry, delegation, issued)
-    require(claims.keys() <= approvals.keys())
+        approvals[key] = (contract, actor, expiry, delegation, issued, event[2])
+    require(not events and claims.keys() <= approvals.keys())
     return dict(requests=requests, approvals=approvals, delegations=delegations)
 
 
@@ -262,7 +276,7 @@ def receipt_history(db, tenant, claims, observations, failures, controls):
 def inventory(path, tenant, include_controls, include_catalog, include_requests, include_receipts):
     required = CONTROL_TABLES if include_controls else ()
     if include_receipts:
-        required += ("evidence_receipts", "control_object_events")
+        required += ("evidence_receipts",)
     if include_requests:
         required += REQUEST_TABLES
     if include_catalog:
@@ -348,10 +362,18 @@ def unclaimed_by_approval(history):
     return groups
 
 
+def stage_delays_ms(denominator, pairs):
+    values = sorted((timestamp(end) - timestamp(start)) // timedelta(milliseconds=1) for start, end in pairs)
+    n = len(values)
+    return dict(denominator=denominator, excluded=denominator - n, samples=n,
+                p50=values[(n - 1) // 2] if n else None, p95=values[(95 * n - 1) // 100] if n else None)
+
+
 def usage_metrics(path, tenant):
     history, counts = inventory(path, tenant, include_controls=True, include_catalog=True,
                                 include_requests=True, include_receipts=True)
     requests = history["requests"]
+    issued = {key: approval[4] for key, approval in history["approvals"].items()}
     by_cancellation = {source: dict(awaitingObservation=0, observationRequired=0, succeeded=0,
                                     failed57014=0, failed42501=0)
                        for source in ("notRequested", "byRequester", "byOwner")}
@@ -377,6 +399,10 @@ def usage_metrics(path, tenant):
         start = min(timestamp(request[5]) for request in requests.values())
         elapsed = (min(at for _, at in successes) - start) // timedelta(milliseconds=1)
     return dict(requests=len(requests), unclaimed=len(requests) - counts["attempts"],
+                requestToApprovalMs=stage_delays_ms(len(requests), (
+                    (requests[key][5], at) for key, at in issued.items())),
+                approvalToClaimMs=stage_delays_ms(len(issued), (
+                    (issued[key], claim[4]) for key, (claim, _, _) in history["claims"].items())),
                 unclaimedByApproval=unclaimed_by_approval(history),
                 claimedByCancellation=by_cancellation,
                 successes=len(successes), failures=failures, unresolved=counts["unresolved"],
@@ -394,7 +420,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--restored", type=Path)
-    mode.add_argument("--metrics-snapshot", type=Path, help="measure retained successful reads and weekly reuse")
+    mode.add_argument("--metrics-snapshot", type=Path, help="measure approval and claim delays, outcomes and weekly reuse")
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--tenant", required=True)
     parser.add_argument("--include-controls", action="store_true",

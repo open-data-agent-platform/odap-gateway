@@ -190,7 +190,12 @@ versions prevent comparison. No connection reference is resolved or printed.
 Use `--include-requests` to compare requests before dispatch, requester
 delegations (including revocation) and owner approvals. This mode checks
 stored action digests, source and release references, issued contract terms
-and claim bindings. A claim without its approval prevents comparison, even
+and claim bindings. Each linked approval contract must have exactly one
+creation event matching its issuer and issue time, with a positive sequence.
+A sequence change counts as a changed approval. The raw approval deadline
+must be ten minutes after issuance; earlier delegation expiry still limits
+the effective contract. Unrelated contract events are out of scope.
+A claim without its approval prevents comparison, even
 if both copies have the same gap. A pending request needs no approval.
 Only counts are printed. The check does not recompile SQL, validate current
 permissions or compare verification keys. Combine with `--include-catalog`
@@ -257,6 +262,19 @@ This read-only mode requires the catalog, request, approval, control and
 execution receipt checks. It reports no identifiers. Each retained request
 counts once as unclaimed, unresolved, failed or successful. An uncertain
 observation followed by a terminal failure counts only as a failure.
+
+Two timing summaries use recorded UTC timestamps:
+
+| Field | Denominator | Included pairs |
+| --- | --- | --- |
+| `requestToApprovalMs` | All retained requests | Request to contract creation, even if never claimed or later stopped or revoked |
+| `approvalToClaimMs` | All retained approvals | Contract creation to dispatch claim, including failed and unresolved attempts |
+
+Each reports `denominator`, completed pairs (`samples`), missing endpoints
+(`excluded`) and nearest-rank `p50` and `p95` in milliseconds. Equal
+timestamps count as zero. With no pairs both percentiles are null. Missing
+endpoints do not establish abandonment. These intervals are not semantic
+definition review time, provider latency or Gateway processing benchmarks.
 
 `unclaimedByApproval` splits requests without a dispatch claim into `approved`
 and `notApproved` by the presence of a retained approval. Within each group,

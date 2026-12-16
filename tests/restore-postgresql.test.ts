@@ -112,6 +112,78 @@ describe("offline PostgreSQL accounting restore", () => {
       providerVerified: false, pilotAcceptance: false });
     expect(await usage("done", "tenant-b")).toMatchObject({ requests: 0, activeWeeks: 0, firstSuccessMs: null });
   });
+  it("keeps missing approval and claim samples separate from zero elapsed time", async () => {
+    const empty = { denominator: 0, excluded: 0, samples: 0, p50: null, p95: null };
+    const waiting = { ...empty, denominator: 1, excluded: 1 };
+    expect(await usage("done", "tenant-b")).toMatchObject({ requestToApprovalMs: empty, approvalToClaimMs: empty });
+    expect(await usage("pending")).toMatchObject({ requestToApprovalMs: waiting, approvalToClaimMs: empty });
+    expect(await usage("before")).toMatchObject({
+      requestToApprovalMs: { denominator: 1, excluded: 0, samples: 1 }, approvalToClaimMs: waiting
+    });
+    expect(await usage("early-stop")).toMatchObject({
+      requestToApprovalMs: { denominator: 3, excluded: 0, samples: 3 },
+      approvalToClaimMs: { denominator: 3, excluded: 1, samples: 2 }
+    });
+  });
+  it("retains zero milliseconds for same-tick request, approval and claim", async () => {
+    await copyFile(file("claimed"), file("same-tick"));
+    const db = new DatabaseSync(file("same-tick"));
+    try {
+      const issued = db.prepare("SELECT created_at FROM approval_contracts").get()?.created_at as string;
+      db.exec(`DROP TRIGGER postgresql_request_no_update; DROP TRIGGER postgresql_claim_no_update;
+        DROP TRIGGER receipt_immutable_update; DROP TRIGGER control_event_no_update`);
+      db.prepare("UPDATE postgresql_read_requests SET requested_at=?").run(issued);
+      db.prepare("UPDATE postgresql_read_claims SET claimed_at=?").run(issued);
+      db.prepare("UPDATE evidence_receipts SET created_at=?,payload=json_set(payload,'$.recordedAt',?)").run(issued, issued);
+      db.prepare("UPDATE control_object_events SET recorded_at=? WHERE object_kind='receipt'").run(issued);
+    } finally { db.close(); }
+    const zero = { denominator: 1, excluded: 0, samples: 1, p50: 0, p95: 0 };
+    expect(await usage("same-tick")).toMatchObject({ requestToApprovalMs: zero, approvalToClaimMs: zero });
+  });
+  it("computes nearest-rank approval and claim delays from their own complete pairs", async () => {
+    initializePostgresLocalFixture(file("delays"));
+    const store = openPostgresSqliteControl(file("delays"));
+    try {
+      await seedPostgresControl(store.db, undefined, 21);
+      await publishPostgresFixture(store.db);
+      const reader = pgAccess(store.db);
+      for (let i = 0; i <= 20; i++) {
+        const key = "timing-" + i;
+        await approvePostgresFixture(store.db, key);
+        if (i === 20) break;
+        const { row } = await preparePostgresDispatch(reader, key);
+        expect(await claimPostgresRead(reader, row, "private-" + i)).toBe(true);
+      }
+      await requestPostgresRead(reader, { requestId: "waiting", releaseId: "release", action: pgAction });
+    } finally { store.close(); }
+    // Offset both endpoints around each real issuance, without relying on wall-clock sleeps.
+    const db = new DatabaseSync(file("delays"));
+    try {
+      db.exec(`DROP TRIGGER postgresql_request_no_update; DROP TRIGGER postgresql_claim_no_update;
+        DROP TRIGGER receipt_immutable_update; DROP TRIGGER control_event_no_update`);
+      const times = db.prepare(`SELECT a.request_id,c.created_at FROM postgresql_read_approvals a
+        JOIN approval_contracts c ON c.tenant_id=a.tenant_id AND c.id=a.contract_id`).all();
+      expect(times).toHaveLength(21);
+      for (const row of times) {
+        const i = Number(String(row.request_id).slice("timing-".length));
+        const issued = Date.parse(String(row.created_at));
+        const start = new Date(issued - i * 1001).toISOString();
+        db.prepare("UPDATE postgresql_read_requests SET requested_at=? WHERE id=?").run(start, row.request_id);
+        if (i === 20) continue;
+        const claim = new Date(issued + (19 - i) * 7).toISOString(), id = "pg-pending-private-" + i;
+        db.prepare("UPDATE postgresql_read_claims SET claimed_at=? WHERE request_id=?").run(claim, row.request_id);
+        db.prepare("UPDATE evidence_receipts SET created_at=?,payload=json_set(payload,'$.recordedAt',?) WHERE id=?").run(claim, claim, id);
+        db.prepare("UPDATE control_object_events SET recorded_at=? WHERE object_kind='receipt' AND object_id=?").run(claim, id);
+      }
+      db.prepare("VACUUM INTO ?").run(file("delays-copy"));
+    } finally { db.close(); }
+    const before = await readFile(file("delays-copy"));
+    expect(await usage("delays-copy")).toMatchObject({ requests: 22, unclaimed: 2, unresolved: 20, successes: 0,
+      requestToApprovalMs: { denominator: 22, excluded: 1, samples: 21, p50: 10010, p95: 19019 },
+      approvalToClaimMs: { denominator: 21, excluded: 1, samples: 20, p50: 63, p95: 126 }
+    });
+    expect((await readFile(file("delays-copy"))).equals(before)).toBe(true);
+  }, 30000);
   it("partitions unclaimed usage by approval and recorded stop actor without counting late stops", async () => {
     const empty = { noStopOrRevocation: 0, requesterStopped: 0, ownerStopped: 0, revokedOnly: 0 };
     expect((await usage("late-stop")).unclaimedByApproval).toEqual({ approved: empty, notApproved: empty });
@@ -365,6 +437,47 @@ describe("offline PostgreSQL accounting restore", () => {
     await compare("published", "before", 0, "tenant-b", false, false, true);
     await compare("before", "done", 1, "tenant-a", true, true, true);
   });
+  it.each([
+    ["missing", "DROP TRIGGER control_event_no_delete; DELETE FROM control_object_events WHERE object_kind='contract'"],
+    ["clock", "DROP TRIGGER control_event_no_update; UPDATE control_object_events SET recorded_at='2090-01-01T00:00:00.000Z' WHERE object_kind='contract'"],
+    ["actor", "DROP TRIGGER control_event_no_update; UPDATE control_object_events SET actor='private-other' WHERE object_kind='contract'"],
+    ["sequence", "DROP TRIGGER control_event_no_update; UPDATE control_object_events SET sequence=0 WHERE object_kind='contract'"],
+    ["duplicate", `DROP TRIGGER control_event_append_guard;
+      INSERT INTO control_object_events(tenant_id,object_kind,object_id,actor,recorded_at)
+      SELECT tenant_id,object_kind,object_id,actor,recorded_at FROM control_object_events WHERE object_kind='contract'`],
+    ["expiry", `DROP TRIGGER postgresql_approval_no_update; DROP TRIGGER contract_immutable_update;
+      UPDATE postgresql_read_approvals SET expires_at='2090-01-01T00:00:00.000Z';
+      UPDATE approval_contracts SET payload=json_set(payload,'$.expiresAt','2090-01-01T00:00:00.000Z')`],
+  ])("rejects unusable approval timing in both copies: %s", async (name, sql) => {
+    const target = "approval-" + name;
+    await copyFile(file("before"), file(target));
+    const db = new DatabaseSync(file(target));
+    try {
+      db.exec(sql);
+      expect(db.prepare("SELECT changes() AS n").get()?.n).toBe(1);
+    } finally { db.close(); }
+    await copyFile(file(target), file(target + "-copy"));
+    await compare(target, target + "-copy", 0);
+    await compare(target, target + "-copy", 2, "tenant-a", false, false, true);
+    await expect(usage(target)).rejects.toMatchObject({ code: 2, stdout: "" });
+    expect(await usage(target, "tenant-b")).toMatchObject({ requests: 0 });
+  });
+  it("reports changed approval event sequence but ignores unrelated contracts", async () => {
+    await copyFile(file("before"), file("other-contract"));
+    const db = new DatabaseSync(file("other-contract"));
+    try {
+      db.exec(`DROP TRIGGER control_event_append_guard;
+        INSERT INTO control_object_events(tenant_id,object_kind,object_id,actor,recorded_at)
+        SELECT tenant_id,object_kind,'private-unrelated',actor,recorded_at FROM control_object_events WHERE object_kind='contract'`);
+      db.prepare("VACUUM INTO ?").run(file("unrelated"));
+      db.exec(`DROP TRIGGER control_event_no_update;
+        UPDATE control_object_events SET sequence=sequence+100 WHERE object_kind='contract' AND object_id!='private-unrelated'`);
+      db.prepare("VACUUM INTO ?").run(file("approval-resequenced"));
+    } finally { db.close(); }
+    await compare("before", "unrelated", 0, "tenant-a", false, false, true);
+    const report = await compare("before", "approval-resequenced", 1, "tenant-a", false, false, true);
+    expect(report.differences.approvals).toEqual({ referenceOnly: 0, restoredOnly: 0, changed: 1 });
+  });
   it("reports revocation after approval without rewriting the delegated contract", async () => {
     await copyFile(file("published"), file("agent"));
     const store = openPostgresSqliteControl(file("agent"));
@@ -380,7 +493,8 @@ describe("offline PostgreSQL accounting restore", () => {
       } finally { db.close(); }
     } finally { store.close(); }
     expect(await usage("consent")).toMatchObject({ unclaimedByApproval: { approved: { noStopOrRevocation: 1 } } });
-    expect(await usage("revoked")).toMatchObject({ unclaimedByApproval: { approved: { revokedOnly: 1 } } });
+    expect(await usage("revoked")).toMatchObject({ unclaimedByApproval: { approved: { revokedOnly: 1 } },
+      requestToApprovalMs: { samples: 1, excluded: 0 }, approvalToClaimMs: { samples: 0, excluded: 1 } });
     expect(await usage("revoked-stopped")).toMatchObject({ unclaimed: 1,
       unclaimedByApproval: { approved: { revokedOnly: 0, requesterStopped: 1 } } });
     expect(await compare("consent", "revoked", 1, "tenant-a", false, false, true)).toMatchObject({
