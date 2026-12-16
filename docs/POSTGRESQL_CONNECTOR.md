@@ -253,13 +253,22 @@ The comparison includes lifecycle event sequences, which are independent
 of receipt creation sequences. An unrelated contract is outside this scope.
 `--include-requests` alone compares issuance, not subsequent transitions.
 
+The `retirements` group covers only releases referenced by this tenant's
+PostgreSQL requests. A retirement marker and its audit event must agree on
+owner and time. Either one alone prevents a report. The comparison detects
+changes to the reason or sequence without printing them. A request, approval
+or claim cannot postdate retirement. When timestamps tie, the approval and
+claim events must precede retirement in the shared log. A later cancellation
+or outcome is valid for an already claimed read. If both copies lost both
+records, the verifier cannot detect the retirement or infer live availability.
+
 Receipt comparisons and single-snapshot metrics also report
 `concurrencyHistory`. The verifier replays creation sequences, including
 events sharing a millisecond. Each approval must precede its claim. A
 cancellation or an uncertain observation can appear in either order while
 the claim is open. Only a success or acknowledged failure closes it.
 Reversed dependencies or reused sequences among the selected releases,
-approvals and receipts prevent the report.
+retirements, approvals and receipts prevent the report.
 
 - `tenantPeak` is the largest number of simultaneously open claims across
   the tenant, not the sum of the individual budget peaks.
@@ -318,6 +327,8 @@ execution receipt checks. It reports no identifiers. Each retained request
 counts once as unclaimed, unresolved, failed or successful. An uncertain
 observation followed by a terminal failure counts only as a failure.
 `referencedReleases` is the distinct release count across those requests.
+`retiredReleases` counts the subset with a recorded retirement, not the
+number of requests affected.
 `contractStates` counts linked approvals by their final recorded state
 (`authorized`, `consumed` or `revoked`). An authorized row does not establish
 that the approval is unexpired or that its delegation is still active.
@@ -397,10 +408,13 @@ budget bound to its source version. The first applicable category wins:
 These counts describe the snapshot, not the cause of the wait. Several
 requests can see the same free slot; none reserves it until claimed.
 
-The first two counts plus `closedUnclaimed` sum to `unclaimed`. Explicit
-stops take precedence over contract or delegation revocation, then expiry at the
-earlier applicable approval or delegation deadline. The last two counts
-sum to `unresolved`: stops, expiry and revocation do not finish an attempt.
+The first two counts plus `closedUnclaimed` sum to `unclaimed`. The first
+applicable category wins: explicit stop (`stopped`), contract or delegation
+revocation (`revoked`), release retirement (`retired`), then expiry at the
+earlier approval or delegation deadline (`expired`). Retirement removes
+both pending and approved requests from the waiting counts, but leaves
+the historical `unclaimedByApproval` breakdown intact. The last two stages
+sum to `unresolved`: none of these closures finishes a claimed attempt.
 The report measures retained evidence only, not live eligibility,
 abandonment or a reason to retry.
 

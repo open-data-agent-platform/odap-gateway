@@ -345,6 +345,46 @@ def lifecycle_history(db, tenant, approvals, claims):
     return result
 
 
+def retirement_history(db, tenant, controls):
+    # Read both sides independently so an orphan event cannot look like an
+    # available release. PostgreSQL publications postdate attributed retirements.
+    events = {}
+    for release, actor, at, sequence in db.execute("""
+        SELECT object_id,actor,recorded_at,sequence FROM main.control_object_events
+        WHERE tenant_id=? COLLATE BINARY AND object_kind='semantic_release_retirement' COLLATE BINARY
+          AND object_id COLLATE BINARY IN (
+            SELECT release_id FROM main.postgresql_read_requests WHERE tenant_id=? COLLATE BINARY LIMIT 10001
+          ) LIMIT 10001
+    """, (tenant, tenant)):
+        require(release in controls["releases"] and release not in events)
+        publication = controls["releases"][release]
+        require(actor == publication["owner"] and type(sequence) is int and sequence > publication["sequence"])
+        timestamp(at)
+        require(at >= publication["created"])
+        events[release] = (actor, at, sequence)
+
+    retired = {}
+    for release, actor, at, reason in db.execute("""
+        SELECT release_id,retired_by,retired_at,reason FROM main.dispatch_retired_releases
+        WHERE tenant_id=? COLLATE BINARY AND release_id COLLATE BINARY IN (
+          SELECT release_id FROM main.postgresql_read_requests WHERE tenant_id=? COLLATE BINARY LIMIT 10001
+        ) LIMIT 10001
+    """, (tenant, tenant)):
+        event = events.pop(release, None)
+        require(event is not None and event[:2] == (actor, at))
+        require(isinstance(reason, str) and reason.strip() and len(reason) <= 1024 and "\0" not in reason)
+        retired[release] = dict(actor=actor, at=at, reason=reason, sequence=event[2])
+    require(not events)
+    for key, request in controls["requests"].items():
+        retirement = retired.get(request[1])
+        if retirement:
+            require(request[5] <= retirement["at"])
+            approval = controls["approvals"].get(key)
+            if approval:
+                require(approval[4] <= retirement["at"] and approval[5] < retirement["sequence"])
+    return retired
+
+
 def receipt_history(db, tenant, claims, observations, failures, controls):
     expected = {}
     for request, (intent, _, actor, _, claimed_at) in claims.items():
@@ -418,6 +458,9 @@ def concurrency_history(budgets, claims, controls, unresolved):
     approvals = controls["approvals"]
     seen = {release["sequence"] for release in controls["releases"].values()}
     seen.update(approval[5] for approval in approvals.values())
+    for retirement in controls["retirements"].values():
+        require(retirement["sequence"] not in seen)
+        seen.add(retirement["sequence"])
     bindings = {claim[0]: (claim[1], approvals[key][5]) for key, claim in claims.items()}
     active = set()
     occupied, peaks = Counter(), Counter()
@@ -430,6 +473,9 @@ def concurrency_history(budgets, claims, controls, unresolved):
         budget, approved = bindings[intent]
         if key == "pg-pending-" + intent:
             require(approved < sequence)
+            retirement = controls["retirements"].get(payload["semanticReleaseId"])
+            if retirement:
+                require(sequence < retirement["sequence"] and payload["recordedAt"] <= retirement["at"])
             active.add(intent)
             occupied[budget] += 1
             peaks[budget] = max(peaks[budget], occupied[budget])
@@ -485,7 +531,7 @@ def budget_capacity(budgets, history):
 def inventory(path, tenant, include_controls, include_catalog, include_requests, include_receipts):
     required = CONTROL_TABLES if include_controls else ()
     if include_receipts:
-        required += ("evidence_receipts", "contract_lifecycle", "contract_lifecycle_events")
+        required += ("evidence_receipts", "contract_lifecycle", "contract_lifecycle_events", "dispatch_retired_releases")
     if include_requests:
         required += REQUEST_TABLES
     if include_catalog:
@@ -537,6 +583,7 @@ def inventory(path, tenant, include_controls, include_catalog, include_requests,
         if include_requests:
             controls.update(request_history(db, tenant, budgets, claims))
         if include_receipts:
+            controls["retirements"] = retirement_history(db, tenant, controls)
             controls["receipts"] = receipt_history(db, tenant, claims, observations, failures, controls)
             controls["lifecycles"] = lifecycle_history(db, tenant, controls["approvals"], claims)
         if include_catalog:
@@ -587,14 +634,16 @@ def stage_delays_ms(denominator, pairs):
 def request_backlog(history, pressure, as_of, minutes):
     end = timestamp(as_of)
     waiting = {stage: [] for stage in ("awaitingApproval", "awaitingClaim", "awaitingOutcome", "cancellationRequested")}
-    closed = dict(stopped=0, revoked=0, expired=0)
+    closed = dict(stopped=0, revoked=0, retired=0, expired=0)
     by_capacity = dict(attemptLimit=0, missingConcurrencyLimit=0, concurrencyLimit=0, withinBothLimits=0)
     for key, request in history["requests"].items():
         approval = history["approvals"].get(key)
         consent = history["delegations"].get(key)
         stop = history["stops"].get(key)
         cancellation = history["cancellations"].get(key)
+        retirement = history["retirements"].get(request[1])
         # This measures one capture, not an earlier reconstruction of it.
+        require(not retirement or retirement["at"] <= as_of)
         require(request[5] <= as_of and (not approval or approval[4] <= as_of))
         require(not approval or history["lifecycles"][key][-1][3] <= as_of)
         require((not stop or stop[2] <= as_of) and (not cancellation or cancellation[2] <= as_of))
@@ -618,6 +667,8 @@ def request_backlog(history, pressure, as_of, minutes):
             closed["stopped"] += 1
         elif revoked(history, key):
             closed["revoked"] += 1
+        elif retirement:
+            closed["retired"] += 1
         elif (approval and approval[2] <= as_of) or (consent and consent[5] <= as_of):
             closed["expired"] += 1
         elif approval:
@@ -667,7 +718,8 @@ def usage_metrics(path, tenant, as_of=None, minutes=None):
     if successes:
         start = min(timestamp(request[5]) for request in requests.values())
         elapsed = (min(at for _, at in successes) - start) // timedelta(milliseconds=1)
-    report = dict(requests=len(requests), referencedReleases=counts["releases"], unclaimed=len(requests) - counts["attempts"],
+    report = dict(requests=len(requests), referencedReleases=counts["releases"], retiredReleases=counts["retirements"],
+                  unclaimed=len(requests) - counts["attempts"],
                   requestToApprovalMs=stage_delays_ms(len(requests), (
                       (requests[key][5], at) for key, at in issued.items())),
                   approvalToClaimMs=stage_delays_ms(len(issued), (
@@ -703,7 +755,7 @@ def main():
     parser.add_argument("--include-requests", action="store_true",
                         help="also compare requests, delegations and issued approval bindings")
     parser.add_argument("--include-receipts", action="store_true",
-                        help="also verify execution receipts and creation events (includes controls and requests)")
+                        help="also verify receipts, contract history and release retirements (includes controls and requests)")
     parser.add_argument("--as-of", action="append", help="snapshot capture time in UTC with milliseconds")
     parser.add_argument("--stale-after-minutes", action="append", type=int, help="inclusive wait threshold in whole minutes")
     args = parser.parse_args()

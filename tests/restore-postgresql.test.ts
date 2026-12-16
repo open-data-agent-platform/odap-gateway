@@ -87,6 +87,28 @@ describe("offline PostgreSQL accounting restore", () => {
       await stopPostgresRead(access, "third");
       snapshot("early-stop", 0);
     } finally { store.close(); }
+    await copyFile(file("claimed"), file("retiring-claim"));
+    const retiring = openPostgresSqliteControl(file("retiring-claim"));
+    try {
+      const reader = pgAccess(retiring.db);
+      const db = new DatabaseSync(file("retiring-claim"));
+      try {
+        await retireSemanticRelease(pgAccess(retiring.db, "owner"), "release", "private-retirement");
+        db.prepare("VACUUM INTO ?").run(file("retired-open"));
+        await cancelPostgresRead(reader, "request");
+        db.prepare("VACUUM INTO ?").run(file("retired-cancel"));
+        expect(await observePostgresRead(reader, "request", "private-intent", "succeeded")).toBe(true);
+        db.prepare("VACUUM INTO ?").run(file("retired-observed"));
+      } finally { db.close(); }
+    } finally { retiring.close(); }
+    await copyFile(file("before"), file("retiring-unclaimed"));
+    const waiting = openPostgresSqliteControl(file("retiring-unclaimed"));
+    try {
+      await requestPostgresRead(pgAccess(waiting.db), { requestId: "pending", releaseId: "release", action: pgAction });
+      await retireSemanticRelease(pgAccess(waiting.db, "owner"), "release", "private-retirement");
+      const db = new DatabaseSync(file("retiring-unclaimed"));
+      try { db.prepare("VACUUM INTO ?").run(file("retired-unclaimed")); } finally { db.close(); }
+    } finally { waiting.close(); }
     // Simulate a backup that lost both the attempt and its receipt while
     // preserving the original creation event and the earlier approval.
     await copyFile(file("claimed"), file("event-only"));
@@ -119,6 +141,154 @@ describe("offline PostgreSQL accounting restore", () => {
   const noWait = { count: 0, stale: 0, oldestMs: null };
   const emptyPressure = { attemptLimit: 0, missingConcurrencyLimit: 0, concurrencyLimit: 0, withinBothLimits: 0 };
   const captured = (name: string) => clock(name, "SELECT max(created_at) AS at FROM approval_contracts");
+  const retiredAt = (name: string) => clock(name, "SELECT retired_at AS at FROM dispatch_retired_releases");
+  it("removes retired pending and approved requests from backlog without double counting", async () => {
+    await copyFile(file("before"), file("retiring-queue"));
+    const store = openPostgresSqliteControl(file("retiring-queue"));
+    try {
+      const owner = pgAccess(store.db, "owner");
+      await requestPostgresRead(pgAccess(store.db), { requestId: "pending", releaseId: "release", action: pgAction });
+      await approvePostgresFixture(store.db, "revoked");
+      await approvePostgresFixture(store.db, "stopped");
+      await stopPostgresRead(owner, "stopped");
+      const db = new DatabaseSync(file("retiring-queue"));
+      try {
+        const id = db.prepare("SELECT contract_id FROM postgresql_read_approvals WHERE request_id='revoked'").get()?.contract_id as string;
+        expect(await revokeContract(owner, id, "private-revocation")).toBe(true);
+        await retireSemanticRelease(owner, "release", "private-reason");
+        db.prepare("VACUUM INTO ?").run(file("retired-queue"));
+      } finally { db.close(); }
+    } finally { store.close(); }
+    const at = retiredAt("retired-queue");
+    for (const end of [at, at + 3600000]) {
+      expect(await usage("retired-queue", "tenant-a", ...asOf(end))).toMatchObject({
+        requests: 4, unclaimed: 4, referencedReleases: 1, retiredReleases: 1,
+        backlog: { awaitingApproval: noWait, awaitingClaim: { ...noWait, byCapacity: emptyPressure },
+          closedUnclaimed: { stopped: 1, revoked: 1, retired: 2, expired: 0 } }
+      });
+    }
+    expect(await usage("retired-queue", "tenant-b")).toMatchObject({ retiredReleases: 0 });
+  });
+  it("keeps claims open across retirement until a later outcome, including after cancellation", async () => {
+    const end = clock("retired-observed", "SELECT observed_at AS at FROM postgresql_read_observations");
+    expect(await backlog("retired-open", end)).toMatchObject({ awaitingOutcome: { count: 1 }, closedUnclaimed: { retired: 0 } });
+    expect(await backlog("retired-cancel", end)).toMatchObject({ awaitingOutcome: noWait, cancellationRequested: { count: 1 } });
+    expect(await usage("retired-observed", "tenant-a", ...asOf(end))).toMatchObject({
+      retiredReleases: 1, successes: 1, unresolved: 0, backlog: { awaitingOutcome: noWait, cancellationRequested: noWait }
+    });
+    const report = await compare("claimed", "retired-open", 1, "tenant-a", false, false, false, true);
+    expect(report).toMatchObject({ restored: { retirements: 0 }, reference: { retirements: 1 },
+      differences: { retirements: { referenceOnly: 1 }, releases: { changed: 0 }, claims: { changed: 0 } } });
+  });
+  it("rejects a capture predating retirement even for an already claimed request", async () => {
+    await copyFile(file("retired-open"), file("later-retirement"));
+    const db = new DatabaseSync(file("later-retirement"));
+    try {
+      db.exec(`DROP TRIGGER retirement_no_update; DROP TRIGGER control_event_no_update;
+        UPDATE dispatch_retired_releases SET retired_at='2090-01-01T00:00:00.000Z';
+        UPDATE control_object_events SET recorded_at='2090-01-01T00:00:00.000Z' WHERE object_kind='semantic_release_retirement'`);
+    } finally { db.close(); }
+    const at = retiredAt("later-retirement");
+    expect(await backlog("later-retirement", at)).toMatchObject({ awaitingOutcome: { count: 1 } });
+    await expect(backlog("later-retirement", at - 1)).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
+  it.each([
+    ["reason", "DROP TRIGGER retirement_no_update; UPDATE dispatch_retired_releases SET reason='private-change'"],
+    ["sequence", `DROP TRIGGER control_event_no_update;
+      UPDATE control_object_events SET sequence=sequence+30 WHERE object_kind='semantic_release_retirement'`],
+  ])("compares a changed retirement without exposing the %s", async (label, sql) => {
+    const name = "changed-retirement-" + label;
+    await copyFile(file("retired-open"), file(name));
+    const db = new DatabaseSync(file(name));
+    try { db.exec(sql); } finally { db.close(); }
+    await compare("retired-open", name, 0, "tenant-a", false, false, true);
+    const report = await compare("retired-open", name, 1, "tenant-a", false, false, false, true);
+    expect(report.differences.retirements).toEqual({ changed: 1, restoredOnly: 0, referenceOnly: 0 });
+  });
+  it.each([
+    ["missing marker", "DROP TRIGGER retirement_no_delete; DELETE FROM dispatch_retired_releases"],
+    ["missing event", "DROP TRIGGER control_event_no_delete; DELETE FROM control_object_events WHERE object_kind='semantic_release_retirement'"],
+    ["peer event", `DROP TRIGGER control_event_no_update;
+      UPDATE control_object_events SET tenant_id='tenant-b' WHERE object_kind='semantic_release_retirement'`],
+    ["duplicate event", `DROP TRIGGER control_event_append_guard;
+      INSERT INTO control_object_events(tenant_id,object_kind,object_id,actor,recorded_at)
+      SELECT tenant_id,object_kind,object_id,actor,recorded_at FROM control_object_events WHERE object_kind='semantic_release_retirement'`],
+    ["wrong actor", `DROP TRIGGER control_event_no_update;
+      UPDATE control_object_events SET actor='google:other-owner' WHERE object_kind='semantic_release_retirement'`],
+    ["wrong owner", `DROP TRIGGER retirement_no_update; DROP TRIGGER control_event_no_update;
+      UPDATE dispatch_retired_releases SET retired_by='google:other-owner';
+      UPDATE control_object_events SET actor='google:other-owner' WHERE object_kind='semantic_release_retirement'`],
+    ["unknown marker", "DROP TRIGGER retirement_no_update; UPDATE dispatch_retired_releases SET retired_at=NULL,retired_by=NULL"],
+    ["invalid reason", "DROP TRIGGER retirement_no_update; UPDATE dispatch_retired_releases SET reason=hex(zeroblob(513))"],
+    ["event clock", "DROP TRIGGER retirement_no_update; UPDATE dispatch_retired_releases SET retired_at='2090-01-01T00:00:00.000Z'"],
+    ["late request", `DROP TRIGGER postgresql_request_no_update;
+      UPDATE postgresql_read_requests SET requested_at='2090-01-01T00:00:00.000Z' WHERE id='pending'`],
+    ["late approval", `DROP TRIGGER control_event_no_update;
+      UPDATE control_object_events SET sequence=sequence+30 WHERE object_kind='contract'`],
+    ["late claim", `DROP TRIGGER control_event_no_update; DROP TRIGGER retirement_no_update;
+      UPDATE dispatch_retired_releases SET retired_at=(SELECT claimed_at FROM postgresql_read_claims);
+      UPDATE control_object_events SET recorded_at=(SELECT claimed_at FROM postgresql_read_claims)
+        WHERE object_kind='semantic_release_retirement';
+      UPDATE control_object_events SET sequence=sequence+30 WHERE object_kind='receipt'`],
+  ])("rejects shared retirement damage: %s", async (label, sql) => {
+    const name = "retirement-" + label;
+    const source = label === "late request" || label === "late approval" ? "retired-unclaimed" : "retired-open";
+    await copyFile(file(source), file(name));
+    const db = new DatabaseSync(file(name));
+    try {
+      db.exec("PRAGMA foreign_keys=OFF");
+      db.exec(sql);
+      expect(db.prepare("SELECT changes() AS n").get()?.n).toBe(1);
+    } finally { db.close(); }
+    await copyFile(file(name), file(name + "-copy"));
+    await compare(name, name + "-copy", 2, "tenant-a", false, false, false, true);
+    await expect(usage(name)).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
+  it("accepts a claim and retirement in the same millisecond in append order", async () => {
+    await copyFile(file("retired-open"), file("retirement-tie"));
+    const db = new DatabaseSync(file("retirement-tie"));
+    try {
+      db.exec(`DROP TRIGGER control_event_no_update; DROP TRIGGER retirement_no_update;
+        UPDATE dispatch_retired_releases SET retired_at=(SELECT claimed_at FROM postgresql_read_claims);
+        UPDATE control_object_events SET recorded_at=(SELECT claimed_at FROM postgresql_read_claims)
+          WHERE object_kind='semantic_release_retirement'`);
+    } finally { db.close(); }
+    expect(await usage("retirement-tie")).toMatchObject({ retiredReleases: 1, unresolved: 1 });
+  });
+  it("rejects a claim one millisecond after retirement despite valid append order", async () => {
+    await copyFile(file("retired-open"), file("claim-clock"));
+    const db = new DatabaseSync(file("claim-clock"));
+    try {
+      const issued = captured("retired-open");
+      const claim = new Date(issued + 1001).toISOString();
+      const retired = new Date(issued + 1000).toISOString();
+      db.exec(`DROP TRIGGER control_event_no_update; DROP TRIGGER retirement_no_update;
+        DROP TRIGGER postgresql_claim_no_update; DROP TRIGGER receipt_immutable_update`);
+      db.prepare("UPDATE postgresql_read_claims SET claimed_at=?").run(claim);
+      db.prepare("UPDATE contract_lifecycle_events SET recorded_at=? WHERE state='consumed'").run(claim);
+      db.prepare("UPDATE evidence_receipts SET created_at=?,payload=json_set(payload,'$.recordedAt',?)").run(claim, claim);
+      db.prepare("UPDATE control_object_events SET recorded_at=? WHERE object_kind='receipt'").run(claim);
+      for (const [at, name] of [[claim, "valid-clock"], [retired, "late-clock"]]) {
+        db.prepare("UPDATE dispatch_retired_releases SET retired_at=?").run(at);
+        db.prepare("UPDATE control_object_events SET recorded_at=? WHERE object_kind='semantic_release_retirement'").run(at);
+        db.prepare("VACUUM INTO ?").run(file(name));
+      }
+    } finally { db.close(); }
+    expect(await usage("valid-clock")).toMatchObject({ retiredReleases: 1, unresolved: 1 });
+    await expect(usage("late-clock")).rejects.toMatchObject({ code: 2, stdout: "" });
+  });
+  it("ignores retirement of an unused publication in the PostgreSQL request inventory", async () => {
+    await copyFile(file("published"), file("unused-release"));
+    const store = openPostgresSqliteControl(file("unused-release"));
+    try {
+      await retireSemanticRelease(pgAccess(store.db, "owner"), "release", "private-unused");
+      const db = new DatabaseSync(file("unused-release"));
+      try { db.prepare("VACUUM INTO ?").run(file("unused-retirement")); } finally { db.close(); }
+    } finally { store.close(); }
+    const report = await compare("published", "unused-retirement", 0, "tenant-a", false, false, false, true);
+    expect(report.reference).toMatchObject({ releases: 0, retirements: 0 });
+    expect(await usage("unused-retirement")).toMatchObject({ referencedReleases: 0, retiredReleases: 0 });
+  });
   it("closes a revoked contract without treating it as a claim or a pending approval", async () => {
     await copyFile(file("before"), file("withdraw"));
     const store = openPostgresSqliteControl(file("withdraw"));
@@ -293,6 +463,7 @@ describe("offline PostgreSQL accounting restore", () => {
         SELECT tenant_id,'revision-2',target,owner_id,connection_ref,connection_digest,source_json,role_name,
           'private-other',valid_until FROM postgresql_source_versions WHERE id='revision-1'`);
       await pgRun(db, "UPDATE postgresql_source_heads SET source_id='revision-2' WHERE target='orders'");
+      await retireSemanticRelease(owner, "release", "private-rotation");
       const revisionId = "revision-other", approvalId = "approval-other", releaseId = "release-other";
       const revision = await proposePostgresRevision(pgAccess(db, "reviewer"), { revisionId,
         provenanceRef: "synthetic:rotation", definition: { ...postgresDefinition, sourceRevision: "revision-2" } });
@@ -308,8 +479,8 @@ describe("offline PostgreSQL accounting restore", () => {
       const snapshot = new DatabaseSync(file("rotate"));
       try { snapshot.prepare("VACUUM INTO ?").run(file("rotated-copy")); } finally { snapshot.close(); }
     } finally { store.close(); }
-    expect(await usage("rotated-copy")).toMatchObject({ unresolved: 2, referencedReleases: 2, concurrencyHistory: { tenantPeak: 2,
-      largestBudgetPeak: 1, budgetsWithOverlap: 0, budgetPeaks: { belowLimit: 1, atLimit: 1 } } });
+    expect(await usage("rotated-copy")).toMatchObject({ unresolved: 2, referencedReleases: 2, retiredReleases: 1,
+      concurrencyHistory: { tenantPeak: 2, largestBudgetPeak: 1, budgetsWithOverlap: 0, budgetPeaks: { belowLimit: 1, atLimit: 1 } } });
     expect(await usage("rotated-copy", "tenant-b")).toMatchObject({ concurrencyHistory: {
       tenantPeak: 0, largestBudgetPeak: 0, budgetsWithOverlap: 0, budgetPeaks: { belowLimit: 0, atLimit: 0 } } });
   });
