@@ -11,7 +11,8 @@ import { approveSemanticRevision, proposeSemanticRevision, recordSemanticValidat
 import metric from "./fixtures/revenue-metric.json";
 import { claimPostgresRead, postgresControlCommand, preparePostgresDispatch, proposePostgresRevision,
   validatePostgresRevision } from "../lib/postgresql-control";
-import { approvePostgresAgentFixture } from "./fixtures/postgresql-agent";
+import { approvePostgresAgentFixture, enrollPostgresAgent } from "./fixtures/postgresql-agent";
+import { delegatePostgresRead, revokePostgresDelegation } from "../lib/postgresql-agent";
 import { postgresBarrier, postgresDefinition } from "./fixtures/postgresql";
 
 let dir: string;
@@ -36,6 +37,67 @@ describe("authenticated PostgreSQL REST/MCP host hook", { timeout: 30000 }, () =
     await seedPostgresControl(db()); await publishPostgresFixture(db());
   });
   afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  it.each([false, true])("limits the read approval queue to the designated PostgreSQL owner (MCP=%s)", async mcp => {
+    const database = db();
+    const queue = async (principal = "owner", tenant = "tenant-a") => {
+      const response = await call("approval-queue", {}, principal, tenant, mcp);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      const body = await response.json();
+      expect(mcp ? body.result.isError : body.ok).toBe(!mcp);
+      return mcp ? JSON.parse(body.result.content[0].text) : body.result;
+    };
+    const empty = { requests: [], nextAfterRequestId: null };
+    for (const [requestId, principal] of [["pending", "reader"], ["self", "owner"], ["stopped", "reader"],
+      ["inactive", "other-reader"]]) {
+      expect((await call("request", { requestId, releaseId: "release", action: pgAction }, principal)).ok).toBe(true);
+    }
+    await approvePostgresFixture(database, "approved");
+    expect((await call("stop", { requestId: "stopped" })).ok).toBe(true);
+    await pgRun(database, "UPDATE control_memberships SET active=0 WHERE principal_id='google:other-reader'");
+    const events = () => database.prepare("SELECT COUNT(*) n FROM control_object_events").bind().first();
+    const before = await events();
+    expect(await queue()).toEqual({ requests: [{ requestId: "pending", releaseId: "release", sourceId: "revision-1",
+      requestedAt: expect.any(String), mode: "session", delegationExpiresAt: null }], nextAfterRequestId: null });
+    expect(await queue("other-owner")).toEqual(empty);
+    expect(await queue("owner", "tenant-b")).toEqual(empty);
+    expect(await events()).toEqual(before);
+    expect((await call("retire", { releaseId: "release", reason: "retired" }, "owner")).ok).toBe(true);
+    expect(await queue()).toEqual(empty);
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it("keeps only live delegations for this host in the PostgreSQL approval queue", async () => {
+    const database = db(), origin = "https://gateway.test";
+    await enrollPostgresAgent(database);
+    const delegate = async (requestId: string, audience = origin) => {
+      expect((await call("request", { requestId, releaseId: "release", action: pgAction })).ok).toBe(true);
+      return delegatePostgresRead(pgAccess(database), audience, { requestId, agentId: "agent-one", keyId: "key-one" });
+    };
+    const queue = async () => (await (await call("approval-queue", {}, "owner")).json()).result;
+    const live = await delegate("pending");
+    await delegate("different", "https://other.test");
+    const revoked = await delegate("revoked");
+    await revokePostgresDelegation(pgAccess(database), origin, revoked.delegationId);
+    expect(await queue()).toEqual({ requests: [{ requestId: "pending", releaseId: "release", sourceId: "revision-1",
+      requestedAt: expect.any(String), mode: "agent", delegationExpiresAt: live.expiresAt }], nextAfterRequestId: null });
+    await pgRun(database, "UPDATE agent_verification_keys SET active=0");
+    expect(await queue()).toEqual({ requests: [], nextAfterRequestId: null });
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it("rejects approval queue scope overrides and non-owner access", async () => {
+    for (const args of [null, [], { limit: 50 }, { tenantId: "tenant-b" }, { ownerId: "google:owner" },
+      { afterRequestId: null }, { afterRequestId: "" }, { afterRequestId: "../bad" }, { afterRevisionId: "valid" },
+      { afterRequestId: "valid", audience: "https://other.test" }]) {
+      expect((await call("approval-queue", args, "owner")).ok).toBe(false);
+    }
+    expect((await call("approval-queue", {}, "reader")).ok).toBe(false);
+    expect((await call("approval-queue", {}, "reviewer")).ok).toBe(false);
+    expect((await call("approval-queue", { afterRequestId: "z" }, "owner")).ok).toBe(true);
+    expect(resolver).not.toHaveBeenCalled();
+  });
 
   it.each([false, true])("lists pending PostgreSQL reviews without exposing closed or private decisions (MCP=%s)", async mcp => {
     const database = db(), owner = pgAccess(database, "owner"), reviewer = pgAccess(database, "reviewer");
@@ -343,7 +405,9 @@ describe("authenticated PostgreSQL REST/MCP host hook", { timeout: 30000 }, () =
       headers: { Origin: "https://gateway.test", "Content-Type": "application/json", Cookie: await cookie("reader") },
       body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }) }));
     const body = await response.json();
-    expect(body.result.tools).toHaveLength(21);
+    expect(body.result.tools).toHaveLength(22);
+    expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_approval_queue").inputSchema)
+      .toEqual({ type: "object", properties: { afterRequestId: { type: "string" } }, required: [], additionalProperties: false });
     expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_review_queue").inputSchema)
       .toEqual({ type: "object", properties: { afterRevisionId: { type: "string" } }, required: [], additionalProperties: false });
     expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_inspect_revision").inputSchema)

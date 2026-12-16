@@ -728,6 +728,18 @@ inside a configuration resolver.
    digests. `approve-read` requires the designated owner, a different requester,
    and the exact reviewed action, requester, release and source version. It creates
    the standard ApprovalContract with a ten-minute database-clock expiry.
+   To find pending reads, the designated source owner can call
+   `approval-queue` (session MCP: `postgresql_approval_queue`) with `{}`.
+   It returns up to 25 `requests` in ascending request ID order. Pass a
+   non-null `nextAfterRequestId` as `afterRequestId` to continue. As with
+   the review queue, restart to see earlier IDs added while paging.
+   Each entry contains only `requestId`, `releaseId`, `sourceId`,
+   `requestedAt`, `mode` (session or agent) and `delegationExpiresAt`
+   (null for sessions). Own requests, approvals, stops, inactive requesters,
+   unavailable releases and unusable or other-host delegations are excluded.
+   Use `inspect` with the returned request ID to review the exact action,
+   requester and any delegation before `approve-read` or `approve-agent-read`.
+   The queue neither grants approval nor reserves capacity.
 3. `execute` resolves the bound host, preflights PostgreSQL, then atomically checks
    current tenant membership, source, owner, release, expiry, stop markers, contract
    state and quota. One unique claim consumes the contract and one read attempt,

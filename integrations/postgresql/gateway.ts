@@ -2,7 +2,7 @@ import type { AuthEnv } from "../../lib/auth";
 import type { AdminStorageEnv } from "../../lib/admin-store";
 import { authorizeControlRequest } from "../../lib/control-storage";
 import { commandRequestError, exactFields, routeId } from "../../lib/control-command-request";
-import { approvePostgresAgentRead, postgresControlCommand, PostgresControlDenied } from "../../lib/postgresql-control";
+import { approvePostgresAgentRead, listPostgresApprovalQueue, postgresControlCommand, PostgresControlDenied } from "../../lib/postgresql-control";
 import { readBoundedRequestJson } from "../../lib/request-json";
 import { executeGovernedPostgresRead, postgresAgentOperation, type PostgresConnectionResolver } from "./control";
 import { delegatePostgresRead, postgresAgentAudience, postgresAgentChallenges, revokePostgresDelegation } from "../../lib/postgresql-agent";
@@ -17,6 +17,7 @@ const commandFields: Record<string, string[]> = {
   "withdraw-revision": ["approvalId", "revisionId", "reason"],
   publish: ["releaseId", "approvalId", "revisionId"], retire: ["releaseId", "reason"],
   request: ["requestId", "releaseId", "action"],
+  "approval-queue": ["afterRequestId"],
   "approve-read": ["requestId", "releaseId", "sourceId", "requesterId", "reviewedAction"],
   inspect: ["requestId"], "export-evidence": ["requestId"], stop: ["requestId"], cancel: ["requestId"], execute: ["requestId"],
   "export-denial": ["attemptId"],
@@ -29,7 +30,7 @@ export const postgresSessionTools = () => Object.entries(commandFields).map(([na
   description: "Session-authenticated PostgreSQL control command: " + name + ". Agent execution requires separate scoped signatures. No monetary cost guarantee.",
   inputSchema: { type: "object" as const, properties: Object.fromEntries(keys.map(key =>
     [key, { type: objectFields.has(key) ? "object" : "string" }])),
-    required: name === "review-queue" ? [] : keys, additionalProperties: false },
+    required: name === "review-queue" || name === "approval-queue" ? [] : keys, additionalProperties: false },
 }));
 const json = (body: unknown, status = 200) => Response.json(body, {
   status, headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
@@ -95,6 +96,7 @@ export function createPostgresGateway(options: {
       if (!body.ok) return json({ ok: false, code: "invalid_body" }, body.reason === "too_large" ? 413 : 400);
       const call = async (name: string, args: unknown) => {
         if (name === "review-queue") return postgresControlCommand(auth.access, name, args);
+        if (name === "approval-queue") return listPostgresApprovalQueue(auth.access, origin, args);
         if (!Object.hasOwn(commandFields, name) || !exactFields(args, commandFields[name])) throw new PostgresControlDenied();
         if (name === "delegate") return delegatePostgresRead(auth.access, origin, args as Parameters<typeof delegatePostgresRead>[2]);
         if (name === "revoke-delegation") return revokePostgresDelegation(auth.access, origin, args.delegationId as string);

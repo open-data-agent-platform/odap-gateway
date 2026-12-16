@@ -1,5 +1,6 @@
 import { canonicalControlJson, isSemanticRelease, sha256Text } from "./control-objects";
 import type { ControlAccess } from "./control-storage";
+import type { D1Result } from "./d1";
 import { compilePostgresMetric, type PostgresSource } from "./postgresql-metric-compiler";
 import { exactFields, routeId } from "./control-command-request";
 import { promoteSemanticRevision, retireSemanticRelease, withdrawSemanticApproval } from "./semantic-candidate-storage";
@@ -129,15 +130,22 @@ export async function inspectPostgresRevision(access: ControlAccess, revisionId:
   };
 }
 
-async function listPostgresReviewQueue(access: ControlAccess, input: unknown) {
-  let after = "";
-  if (!exactFields(input, [])) {
-    if (!exactFields(input, ["afterRevisionId"])) throw new PostgresControlDenied();
-    postgresControlId(input.afterRevisionId);
-    after = input.afterRevisionId;
-  }
-  const pageSize = 25;
+const queuePageSize = 25;
+function queueCursor(input: unknown, key: "afterRevisionId" | "afterRequestId") {
+  if (exactFields(input, [])) return "";
+  if (!exactFields(input, [key])) throw new PostgresControlDenied();
+  const after = input[key];
+  postgresControlId(after);
+  return after;
+}
+function queueRows<T>(result: D1Result<T>, id: keyof T) {
   // In one snapshot, an authorized empty page has a null row; a denied viewer has no row.
+  if (!result.success || !result.results?.length) throw new PostgresControlDenied();
+  return result.results[0][id] === null ? [] : result.results;
+}
+
+async function listPostgresReviewQueue(access: ControlAccess, input: unknown) {
+  const after = queueCursor(input, "afterRevisionId");
   const result = await access.db.prepare(`WITH viewer AS (
     SELECT tenant_id,principal_id FROM control_memberships
     WHERE tenant_id=? AND principal_id=? AND active=1 AND role IN ('owner','reviewer')
@@ -158,19 +166,18 @@ async function listPostgresReviewQueue(access: ControlAccess, input: unknown) {
     ORDER BY r.id LIMIT ?
   )
   SELECT pending.* FROM viewer LEFT JOIN pending ON 1 ORDER BY pending.revisionId`)
-    .bind(access.tenantId, access.principalId, after, pageSize + 1)
+    .bind(access.tenantId, access.principalId, after, queuePageSize + 1)
     .all<{ revisionId: string | null; metricId: string; proposedAt: string; approvalId: string | null;
       ownedByMe: number; sourceCurrent: number; state: "candidate" | "validated" | "approved" }>();
-  if (!result.success || !result.results?.length) throw new PostgresControlDenied();
-  const rows = result.results;
-  const revisions = rows[0].revisionId === null ? [] : rows.slice(0, pageSize).map(row => {
+  const rows = queueRows(result, "revisionId");
+  const revisions = rows.slice(0, queuePageSize).map(row => {
     postgresControlId(row.revisionId);
     if (row.approvalId !== null) postgresControlId(row.approvalId);
     return { revisionId: row.revisionId, metricId: row.metricId.length <= 256 ? row.metricId : null,
       proposedAt: row.proposedAt, approvalId: row.approvalId, state: row.state,
       ownedByMe: row.ownedByMe === 1, sourceCurrent: row.sourceCurrent === 1 };
   });
-  return { revisions, nextAfterRevisionId: rows.length > pageSize ? revisions[pageSize - 1].revisionId : null };
+  return { revisions, nextAfterRevisionId: rows.length > queuePageSize ? revisions[queuePageSize - 1].revisionId : null };
 }
 
 export async function withdrawPostgresRevision(access: ControlAccess, input: {
@@ -225,6 +232,41 @@ export async function requestPostgresRead(access: ControlAccess, input: { reques
     .bind(input.requestId, actionJson, compiled.actionDigest, compiled.statementDigest, access.principalId,
       access.tenantId, input.releaseId, row.id, compiled.definitionDigest).first());
   return { requestId: input.requestId, actionDigest: compiled.actionDigest, state: "awaiting-approval" as const };
+}
+
+export async function listPostgresApprovalQueue(access: ControlAccess, origin: string, input: unknown) {
+  const after = queueCursor(input, "afterRequestId");
+  // Join all delegations first. An unusable delegation must not look like a session request.
+  const result = await access.db.prepare(`WITH viewer AS (
+    SELECT tenant_id,principal_id FROM control_memberships
+    WHERE tenant_id=? AND principal_id=? AND active=1 AND role='owner'
+  ), pending AS (
+    SELECT q.id AS requestId,q.release_id AS releaseId,q.source_id AS sourceId,q.requested_at AS requestedAt,
+      CASE WHEN d.id IS NULL THEN 'session' ELSE 'agent' END AS mode,d.expires_at AS delegationExpiresAt
+    FROM viewer m JOIN postgresql_current_requests q ON q.tenant_id=m.tenant_id AND q.owner_id=m.principal_id
+    LEFT JOIN postgresql_agent_delegations d ON d.tenant_id=q.tenant_id AND d.request_id=q.id
+    WHERE q.id>? AND q.requester_id<>m.principal_id
+      AND NOT EXISTS(SELECT 1 FROM postgresql_read_approvals a WHERE a.tenant_id=q.tenant_id AND a.request_id=q.id)
+      AND NOT EXISTS(SELECT 1 FROM postgresql_read_stops s WHERE s.tenant_id=q.tenant_id AND s.request_id=q.id)
+      AND (d.id IS NULL OR (d.requester_id=q.requester_id AND d.audience=? AND d.revoked_at IS NULL
+        AND julianday(d.expires_at)>julianday('now') AND EXISTS(
+          SELECT 1 FROM agent_verification_keys k WHERE k.tenant_id=d.tenant_id AND k.agent_id=d.agent_id
+            AND k.key_id=d.key_id AND k.active=1)))
+    ORDER BY q.id LIMIT ?
+  )
+  SELECT pending.* FROM viewer LEFT JOIN pending ON 1 ORDER BY pending.requestId`)
+    .bind(access.tenantId, access.principalId, after, origin, queuePageSize + 1)
+    .all<{ requestId: string | null; releaseId: string; sourceId: string; requestedAt: string;
+      mode: "session" | "agent"; delegationExpiresAt: string | null }>();
+  const rows = queueRows(result, "requestId");
+  const requests = rows.slice(0, queuePageSize).map(row => {
+    postgresControlId(row.requestId);
+    postgresControlId(row.releaseId);
+    postgresControlId(row.sourceId);
+    return { requestId: row.requestId, releaseId: row.releaseId, sourceId: row.sourceId,
+      requestedAt: row.requestedAt, mode: row.mode, delegationExpiresAt: row.delegationExpiresAt };
+  });
+  return { requests, nextAfterRequestId: rows.length > queuePageSize ? requests[queuePageSize - 1].requestId : null };
 }
 
 // This read remains available for recovery after expiry, stop, retirement or source drift.

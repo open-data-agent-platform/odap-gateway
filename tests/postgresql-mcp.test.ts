@@ -14,7 +14,7 @@ import { connectPostgresMcpFixture } from "./fixtures/postgresql-mcp";
 import { postgresHttpRequest } from "./fixtures/postgresql-http";
 import { postgresBarrier, postgresDefinition } from "./fixtures/postgresql";
 import { revokePostgresDelegation } from "../lib/postgresql-agent";
-import { claimPostgresRead, preparePostgresDispatch, proposePostgresRevision,
+import { claimPostgresRead, preparePostgresDispatch, proposePostgresRevision, requestPostgresRead,
   withdrawPostgresRevision } from "../lib/postgresql-control";
 import { verifyPostgresEvidence } from "../lib/postgresql-evidence";
 import { verifyPostgresDenialEvidence } from "../lib/postgresql-denial-evidence";
@@ -89,6 +89,39 @@ it.each([false, true])("exports a current-owner snapshot through the official MC
   expect(result.isError).toBe(false); const bundle = JSON.parse(text(result));
   expect(await verifyPostgresEvidence(bundle.json, { tenantId: "tenant-a", requestId: "request", intentId: "intent" }, bundle.digest))
     .toMatchObject({ consistent: true, state: "observation-required", providerVerified: false });
+  expect(resolve).not.toHaveBeenCalled();
+});
+it.each([false, true])("discovers and approves pending reads through the official owner client (modern=%s)", async modern => {
+  const ownerCookie = SESSION_COOKIE + "=" + await signAuthPayload({ provider: "google", providerId: "owner",
+    email: "synthetic@example.test", name: "Synthetic", expiresAt: Date.now() + 600000 }, secret);
+  const owner = (await client(false, modern, "tenant-a", { Origin: origin, Cookie: ownerCookie })).client;
+  const queue = (args: Record<string, string>) => owner.callTool({ name: "postgresql_approval_queue", arguments: args });
+  const page = async (args: Record<string, string>) => {
+    const result = await queue(args);
+    expect(result.isError).toBe(false);
+    return JSON.parse(text(result));
+  };
+  const ids = Array.from({ length: 26 }, (_, i) => "q" + String(i).padStart(2, "0"));
+  for (const requestId of [...ids].reverse()) {
+    await requestPostgresRead(pgAccess(store.db), { requestId, releaseId: "release", action: pgAction });
+  }
+  const first = await page({});
+  expect(first.requests.map((r: { requestId: string }) => r.requestId)).toEqual(ids.slice(0, 25));
+  expect(first.nextAfterRequestId).toBe("q24");
+  const requestId = first.nextAfterRequestId;
+  const review = JSON.parse(text(await owner.callTool({ name: "postgresql_inspect", arguments: { requestId } })));
+  expect((await owner.callTool({ name: "postgresql_approve_read", arguments: { requestId,
+    requesterId: review.requester_id, releaseId: review.release_id, sourceId: review.source_id,
+    reviewedAction: JSON.parse(review.action_json) } })).isError).toBe(false);
+  const next = { afterRequestId: requestId };
+  expect(await page(next)).toMatchObject({ requests: [{ requestId: "q25" }], nextAfterRequestId: null });
+  const remaining = await page({});
+  expect(remaining.requests.map((r: { requestId: string }) => r.requestId)).toEqual(ids.filter(id => id !== requestId));
+  expect(remaining.nextAfterRequestId).toBeNull();
+  await pgRun(store.db, "UPDATE postgresql_source_heads SET active=0");
+  expect(await page({})).toEqual({ requests: [], nextAfterRequestId: null });
+  await pgRun(store.db, "UPDATE control_memberships SET role='reviewer' WHERE principal_id='google:owner'");
+  expect((await queue(next)).isError).toBe(true);
   expect(resolve).not.toHaveBeenCalled();
 });
 it.each([false, true])("pages the PostgreSQL review queue after its cursor closes (modern=%s)", async modern => {
