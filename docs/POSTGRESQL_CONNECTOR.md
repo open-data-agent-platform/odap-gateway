@@ -267,6 +267,19 @@ takes precedence over delegation revocation, regardless of event order.
 requests are excluded. These are historical records, not a check of expiry,
 current eligibility, cancellation or abandonment.
 
+`claimedByCancellation` groups dispatch claims by the first retained
+cancellation request: `byRequester`, `byOwner` or `notRequested`. A stop
+alone is not a cancellation request. Each claim counts once:
+
+- `awaitingObservation` (no observation yet) and `observationRequired`
+  (explicit uncertainty) sum across groups to `unresolved`.
+- `succeeded` counts toward `successes`, even after a cancellation request.
+- `failed57014` and `failed42501` sum across groups to `failures`. The
+  SQLSTATE records the failure, not who or what caused it.
+
+The group totals sum to `requests` minus `unclaimed`. These counts do not
+confirm cancellation delivery, release capacity or authorize a retry.
+
 `firstSuccessMs` runs from the tenant's earliest retained request to the
 earliest recorded successful observation, or is null without a success.
 It is neither onboarding time nor query latency. `activeWeeks` counts distinct

@@ -134,6 +134,69 @@ describe("offline PostgreSQL accounting restore", () => {
     } });
   });
 
+  const emptyOutcomes = { awaitingObservation: 0, observationRequired: 0, succeeded: 0, failed57014: 0, failed42501: 0 };
+  it("tracks unresolved cancellation requests through uncertainty to one terminal failure", async () => {
+    expect((await usage("claimed")).claimedByCancellation).toEqual({
+      notRequested: { ...emptyOutcomes, awaitingObservation: 1 }, byRequester: emptyOutcomes, byOwner: emptyOutcomes
+    });
+    for (const [name, stage] of [["cancelled-request", "awaitingObservation"], ["uncertain", "observationRequired"],
+      ["failed", "failed57014"]]) {
+      const report = await usage(name);
+      expect(report.claimedByCancellation).toEqual({
+        notRequested: emptyOutcomes, byRequester: { ...emptyOutcomes, [stage]: 1 }, byOwner: emptyOutcomes
+      });
+      expect(report.unresolved).toBe(name === "failed" ? 0 : 1);
+    }
+  });
+  it("keeps ordinary stops and unclaimed approvals out of the cancellation breakdown", async () => {
+    const report = await usage("early-stop");
+    expect(report.claimedByCancellation).toEqual({
+      notRequested: { ...emptyOutcomes, succeeded: 1 },
+      byRequester: { ...emptyOutcomes, failed57014: 1 }, byOwner: emptyOutcomes
+    });
+    expect((await usage("early-stop", "tenant-b")).claimedByCancellation).toEqual({
+      notRequested: emptyOutcomes, byRequester: emptyOutcomes, byOwner: emptyOutcomes
+    });
+  });
+  it("partitions mixed claims by first cancellation actor without inferring the cause of failure", async () => {
+    initializePostgresLocalFixture(file("races"));
+    const store = openPostgresSqliteControl(file("races"));
+    try {
+      await seedPostgresControl(store.db, undefined, 4);
+      await publishPostgresFixture(store.db);
+      const reader = pgAccess(store.db), owner = pgAccess(store.db, "owner");
+      for (const key of ["late", "denied", "no-cancel", "unknown"]) {
+        await approvePostgresFixture(store.db, key);
+        const { row } = await preparePostgresDispatch(reader, key);
+        const intent = "private-" + key;
+        expect(await claimPostgresRead(reader, row, intent)).toBe(true);
+        if (key === "late") {
+          await cancelPostgresRead(owner, key);
+          await cancelPostgresRead(reader, key);
+          expect(await observePostgresRead(reader, key, intent, "succeeded")).toBe(true);
+        } else if (key === "unknown") {
+          expect(await observePostgresRead(reader, key, intent, "observation-required")).toBe(true);
+          await cancelPostgresRead(owner, key);
+        } else {
+          if (key === "denied") await cancelPostgresRead(reader, key);
+          expect(await recordPostgresFailure(reader, key, intent, row.statement_digest,
+            key === "denied" ? "42501" : "57014")).toBe(true);
+        }
+      }
+    } finally { store.close(); }
+    const db = new DatabaseSync(file("races"));
+    try { db.prepare("VACUUM INTO ?").run(file("races-copy")); } finally { db.close(); }
+    const before = await readFile(file("races-copy"));
+    const report = await usage("races-copy");
+    expect(report).toMatchObject({ requests: 4, unclaimed: 0, successes: 1, failures: 2, unresolved: 1,
+      retryAuthorized: false, servingAuthorized: false, providerVerified: false, pilotAcceptance: false });
+    expect(report.claimedByCancellation).toEqual({
+      notRequested: { ...emptyOutcomes, failed57014: 1 },
+      byRequester: { ...emptyOutcomes, failed42501: 1 },
+      byOwner: { ...emptyOutcomes, succeeded: 1, observationRequired: 1 }
+    });
+    expect((await readFile(file("races-copy"))).equals(before)).toBe(true);
+  });
   it("counts repeat weekly usage across UTC Mondays only with matching receipts", async () => {
     initializePostgresLocalFixture(file("weeks"));
     const store = openPostgresSqliteControl(file("weeks"));

@@ -352,12 +352,25 @@ def usage_metrics(path, tenant):
     history, counts = inventory(path, tenant, include_controls=True, include_catalog=True,
                                 include_requests=True, include_receipts=True)
     requests = history["requests"]
+    by_cancellation = {source: dict(awaitingObservation=0, observationRequired=0, succeeded=0,
+                                    failed57014=0, failed42501=0)
+                       for source in ("notRequested", "byRequester", "byOwner")}
     successes, failures = [], 0
     for key, (_, observation, failure) in history["claims"].items():
+        cancellation = history["cancellations"].get(key)
+        source = "notRequested"
+        if cancellation:
+            source = "byRequester" if cancellation[1] == requests[key][0] else "byOwner"
+        group = by_cancellation[source]
+        # A terminal failure supersedes uncertainty, but does not establish causation.
         if failure:
+            group["failed" + failure[0]] += 1
             failures += 1
         elif observation and observation[0] == "succeeded":
+            group["succeeded"] += 1
             successes.append((requests[key][0], timestamp(observation[1])))
+        else:
+            group["observationRequired" if observation else "awaitingObservation"] += 1
 
     elapsed = None
     if successes:
@@ -365,6 +378,7 @@ def usage_metrics(path, tenant):
         elapsed = (min(at for _, at in successes) - start) // timedelta(milliseconds=1)
     return dict(requests=len(requests), unclaimed=len(requests) - counts["attempts"],
                 unclaimedByApproval=unclaimed_by_approval(history),
+                claimedByCancellation=by_cancellation,
                 successes=len(successes), failures=failures, unresolved=counts["unresolved"],
                 firstSuccessMs=elapsed, **weekly_usage(successes),
                 providerVerified=False, pilotAcceptance=False, retryAuthorized=False, servingAuthorized=False)
