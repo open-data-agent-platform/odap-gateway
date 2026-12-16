@@ -9,9 +9,10 @@ import { approvePostgresFixture, approvePostgresRevisionFixture, pgAccess, pgAct
   publishPostgresFixture, seedPostgresControl } from "./fixtures/postgresql-control";
 import { approveSemanticRevision, proposeSemanticRevision, recordSemanticValidation } from "../lib/semantic-candidate-storage";
 import metric from "./fixtures/revenue-metric.json";
-import { claimPostgresRead, preparePostgresDispatch } from "../lib/postgresql-control";
+import { claimPostgresRead, postgresControlCommand, preparePostgresDispatch, proposePostgresRevision,
+  validatePostgresRevision } from "../lib/postgresql-control";
 import { approvePostgresAgentFixture } from "./fixtures/postgresql-agent";
-import { postgresBarrier } from "./fixtures/postgresql";
+import { postgresBarrier, postgresDefinition } from "./fixtures/postgresql";
 
 let dir: string;
 const db = () => jobTransactionalDatabase(() => join(dir, "control.db"));
@@ -35,6 +36,123 @@ describe("authenticated PostgreSQL REST/MCP host hook", { timeout: 30000 }, () =
     await seedPostgresControl(db()); await publishPostgresFixture(db());
   });
   afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  it.each([false, true])("lists pending PostgreSQL reviews without exposing closed or private decisions (MCP=%s)", async mcp => {
+    const database = db(), owner = pgAccess(database, "owner"), reviewer = pgAccess(database, "reviewer");
+    const queue = async (principal = "reviewer", tenant = "tenant-a") => {
+      const response = await call("review-queue", {}, principal, tenant, mcp);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      const body = await response.json();
+      expect(mcp ? body.result.isError : body.ok).toBe(!mcp);
+      expect(JSON.stringify(body)).not.toMatch(/private-|google:|sha256:|provenance|evidenceRef|definition_json|canRequest/);
+      return mcp ? JSON.parse(body.result.content[0].text) : body.result;
+    };
+    const empty = { revisions: [], nextAfterRevisionId: null };
+    expect(await queue()).toEqual(empty);
+    await proposeSemanticRevision(owner, { revisionId: "bq", ownerId: owner.principalId, provenanceRef: "private-bq",
+      definitionJson: JSON.stringify({ ...metric, tenantId: owner.tenantId }) });
+    const ids = await approvePostgresRevisionFixture(database, "c", "pending-approval");
+    const validated = await proposePostgresRevision(reviewer, { revisionId: "b", provenanceRef: "private-b",
+      definition: postgresDefinition });
+    await validatePostgresRevision(owner, { revisionId: "b", reviewedDigest: validated.definitionDigest, evidenceRef: "private-check" });
+    await proposePostgresRevision(reviewer, { revisionId: "a", provenanceRef: "private-a", definition: postgresDefinition });
+    const base = { metricId: "total", proposedAt: expect.any(String), sourceCurrent: true, ownedByMe: false };
+    const revisions = [
+      { ...base, revisionId: "a", state: "candidate", approvalId: null },
+      { ...base, revisionId: "b", state: "validated", approvalId: null },
+      { ...base, revisionId: "c", state: "approved", approvalId: "pending-approval" },
+    ];
+    const events = () => database.prepare("SELECT COUNT(*) n FROM control_object_events").bind().first();
+    const before = await events();
+    expect(await queue()).toEqual({ revisions, nextAfterRevisionId: null });
+    expect(await queue("owner", "tenant-b")).toEqual(empty);
+    expect(await queue("other-owner")).toEqual({ revisions, nextAfterRevisionId: null });
+    expect(await events()).toEqual(before);
+    expect((await call("retire", { releaseId: "release", reason: "private-retirement" }, "owner")).ok).toBe(true);
+    await pgRun(database, "UPDATE postgresql_source_heads SET active=0");
+    expect(await queue("owner")).toEqual({ revisions: revisions.map(row => ({ ...row, ownedByMe: true, sourceCurrent: false })),
+      nextAfterRevisionId: null });
+    expect((await call("withdraw-revision", { ...ids, reason: "private-correction" }, "owner")).ok).toBe(true);
+    expect(await queue()).toEqual({ revisions: revisions.slice(0, 2).map(row => ({ ...row, sourceCurrent: false })),
+      nextAfterRevisionId: null });
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it("rejects invalid review queue fields and rechecks roles even with an empty page", async () => {
+    const database = db(), owner = pgAccess(database, "owner");
+    for (const args of [null, [], { afterRevisionId: "" }, { afterRevisionId: null }, { afterRevisionId: "a/b" },
+      { afterRevisionId: "a".repeat(129) }, { afterRevisionId: 1 }, { limit: 100 }, { tenantId: "tenant-b" },
+      { afterRevisionId: "valid", principalId: "google:owner" }]) {
+      await expect(postgresControlCommand(owner, "review-queue", args)).rejects.toThrow();
+      expect((await call("review-queue", args, "owner")).ok).toBe(false);
+    }
+    expect((await call("review-queue", {}, "reader")).ok).toBe(false);
+    const page = { afterRevisionId: "zzz" };
+    expect((await call("review-queue", page, "owner")).ok).toBe(true);
+    await pgRun(database, "UPDATE control_memberships SET active=0 WHERE principal_id='google:owner'");
+    await expect(postgresControlCommand(owner, "review-queue", page)).rejects.toThrow();
+    expect((await call("review-queue", page, "owner")).ok).toBe(false);
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("inspects the PostgreSQL review lifecycle without disclosing decision inputs (MCP=%s)", async mcp => {
+    const revisionId = "next", approvalId = "reviewed", database = db();
+    const status = async (principal = "reviewer", id = revisionId) => {
+      const response = await call("inspect-revision", { revisionId: id }, principal, "tenant-a", mcp);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      const body = await response.json();
+      expect(mcp ? body.result.isError : body.ok).toBe(!mcp);
+      return mcp ? JSON.parse(body.result.content[0].text) : body.result;
+    };
+    const proposal = await call("propose", { revisionId, provenanceRef: "private-provenance", definition: postgresDefinition }, "reviewer");
+    const { definitionDigest } = (await proposal.json()).result;
+    const candidate = { tenantId: "tenant-a", revisionId, metricId: "total", definitionDigest, sourceRevision: "revision-1",
+      state: "candidate", approvalId: null, releaseId: null, validatedAt: null, approvedAt: null,
+      withdrawnAt: null, publishedAt: null, retiredAt: null };
+    expect(await status()).toEqual(candidate);
+    const basis = { revisionId, reviewedDigest: definitionDigest, evidenceRef: "private-evidence" };
+    expect((await call("validate", basis, "owner")).ok).toBe(true);
+    const validated = await status("owner");
+    expect(validated).toEqual({ ...candidate, state: "validated", validatedAt: expect.any(String) });
+    expect((await call("approve-revision", { ...basis, approvalId }, "owner")).ok).toBe(true);
+    const approved = await status();
+    expect(approved).toEqual({ ...validated, state: "approved", approvalId, approvedAt: expect.any(String) });
+    await pgRun(database, "UPDATE postgresql_source_heads SET active=0");
+    expect((await call("review", { revisionId }, "reviewer")).ok).toBe(false);
+    expect(await status()).toEqual(approved);
+    const decision = await call("withdraw-revision", { revisionId, approvalId, reason: "private-reason" }, "owner");
+    const withdrawnAt = (await decision.json()).result.withdrawnAt;
+    expect(await status()).toEqual({ ...approved, state: "withdrawn", withdrawnAt });
+    const published = await status("reviewer", "revision");
+    expect(published).toMatchObject({ state: "published", releaseId: "release", publishedAt: expect.any(String), withdrawnAt: null });
+    const retired = await call("retire", { releaseId: "release", reason: "private-retirement" }, "owner");
+    const events = () => database.prepare("SELECT COUNT(*) n FROM control_object_events").bind().first();
+    const before = await events();
+    expect(await status("owner", "revision")).toEqual({ ...published, state: "retired", retiredAt: (await retired.json()).result.retiredAt });
+    expect(await events()).toEqual(before);
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it("restricts revision status to current tenant reviewers and owners with exact inputs", async () => {
+    const ids = { revisionId: "revision" };
+    const denied = async (input: unknown, principal: string, tenant = "tenant-a") => {
+      const response = await call("inspect-revision", input, principal, tenant);
+      expect(response.ok).toBe(false);
+      expect(await response.text()).not.toMatch(/release|approval|google:|sha256:|published/);
+    };
+    await denied(ids, "reader");
+    await denied(ids, "owner", "tenant-b");
+    await denied({ ...ids, tenantId: "tenant-a" }, "owner");
+    await denied({ ...ids, principalId: "google:owner" }, "reviewer");
+    await denied({ revisionId: ["revision"] }, "reviewer");
+    await denied({ revisionId: "unknown" }, "reviewer");
+    expect((await call("inspect-revision", ids, "reviewer")).ok).toBe(true);
+    await pgRun(db(), "UPDATE control_memberships SET active=0 WHERE principal_id='google:reviewer'");
+    await denied(ids, "reviewer");
+    expect(resolver).not.toHaveBeenCalled();
+  });
 
   it.each([false, true])("withdraws only the approved PostgreSQL revision and preserves the first decision (MCP=%s)", async mcp => {
     const database = db(), ids = await approvePostgresRevisionFixture(database, "next", "reviewed");
@@ -98,6 +216,7 @@ describe("authenticated PostgreSQL REST/MCP host hook", { timeout: 30000 }, () =
     await recordSemanticValidation(owner, "bq", other.definitionDigest, "review");
     await approveSemanticRevision(owner, { revisionId: "bq", approvalId: "bq-ok", reviewedDigest: other.definitionDigest,
       evidenceRef: "review" });
+    expect((await call("inspect-revision", { revisionId: "bq" }, "owner")).status).toBe(409);
     expect((await call("withdraw-revision", { revisionId: "bq", approvalId: "bq-ok", reason: "wrong engine" }, "owner")).status)
       .toBe(409);
     expect(await database.prepare("SELECT count(*) n FROM semantic_approval_withdrawals").bind().first()).toEqual({ n: 0 });
@@ -224,7 +343,11 @@ describe("authenticated PostgreSQL REST/MCP host hook", { timeout: 30000 }, () =
       headers: { Origin: "https://gateway.test", "Content-Type": "application/json", Cookie: await cookie("reader") },
       body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }) }));
     const body = await response.json();
-    expect(body.result.tools).toHaveLength(19);
+    expect(body.result.tools).toHaveLength(21);
+    expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_review_queue").inputSchema)
+      .toEqual({ type: "object", properties: { afterRevisionId: { type: "string" } }, required: [], additionalProperties: false });
+    expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_inspect_revision").inputSchema)
+      .toEqual({ type: "object", properties: { revisionId: { type: "string" } }, required: ["revisionId"], additionalProperties: false });
     expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_withdraw_revision").inputSchema)
       .toEqual({ type: "object", properties: { approvalId: { type: "string" }, revisionId: { type: "string" }, reason: { type: "string" } },
         required: ["approvalId", "revisionId", "reason"], additionalProperties: false });

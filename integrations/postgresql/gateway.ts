@@ -10,6 +10,8 @@ import { postgresHostAdmission, PostgresHostBusy } from "./admission";
 
 const commandFields: Record<string, string[]> = {
   propose: ["revisionId", "provenanceRef", "definition"], review: ["revisionId"],
+  "inspect-revision": ["revisionId"],
+  "review-queue": ["afterRevisionId"],
   validate: ["revisionId", "reviewedDigest", "evidenceRef"],
   "approve-revision": ["approvalId", "revisionId", "reviewedDigest", "evidenceRef"],
   "withdraw-revision": ["approvalId", "revisionId", "reason"],
@@ -26,7 +28,8 @@ export const postgresSessionTools = () => Object.entries(commandFields).map(([na
   name: "postgresql_" + name.replaceAll("-", "_"),
   description: "Session-authenticated PostgreSQL control command: " + name + ". Agent execution requires separate scoped signatures. No monetary cost guarantee.",
   inputSchema: { type: "object" as const, properties: Object.fromEntries(keys.map(key =>
-    [key, { type: objectFields.has(key) ? "object" : "string" }])), required: keys, additionalProperties: false },
+    [key, { type: objectFields.has(key) ? "object" : "string" }])),
+    required: name === "review-queue" ? [] : keys, additionalProperties: false },
 }));
 const json = (body: unknown, status = 200) => Response.json(body, {
   status, headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
@@ -91,6 +94,7 @@ export function createPostgresGateway(options: {
       const body = await readBoundedRequestJson(request, 65536);
       if (!body.ok) return json({ ok: false, code: "invalid_body" }, body.reason === "too_large" ? 413 : 400);
       const call = async (name: string, args: unknown) => {
+        if (name === "review-queue") return postgresControlCommand(auth.access, name, args);
         if (!Object.hasOwn(commandFields, name) || !exactFields(args, commandFields[name])) throw new PostgresControlDenied();
         if (name === "delegate") return delegatePostgresRead(auth.access, origin, args as Parameters<typeof delegatePostgresRead>[2]);
         if (name === "revoke-delegation") return revokePostgresDelegation(auth.access, origin, args.delegationId as string);

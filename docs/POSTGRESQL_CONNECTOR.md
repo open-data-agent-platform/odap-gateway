@@ -704,6 +704,26 @@ inside a configuration resolver.
    That revision can no longer be published. Submit a new revision for review.
    If publication wins, the response is `already_promoted` with `releaseId`;
    use `retire` separately to prevent future claims on that release.
+   To confirm a decision without repeating it, current tenant reviewers
+   and owners can call `inspect-revision` (session MCP:
+   `postgresql_inspect_revision`) with only `revisionId`. It returns the
+   recorded state (`candidate`, `validated`, `approved`, `withdrawn`,
+   `published` or `retired`), identifiers, definition digest and decision
+   times, not reasons, evidence references or the definition. Unlike
+   `review`, this read remains available after the source head changes.
+   A historical `published` state does not imply that a read can run now.
+   To discover pending IDs, the same roles can call `review-queue` (session
+   MCP: `postgresql_review_queue`) with `{}`. Each page returns `revisions`
+   in ascending revision ID order (up to 25) and `nextAfterRevisionId`.
+   If non-null, pass that ID as `afterRevisionId` to continue, even if
+   the corresponding revision has since closed. Pages are live snapshots:
+   restart from the beginning to pick up earlier IDs added during paging.
+   Rows give `revisionId`, `metricId` (null above 256 UTF-16 code units),
+   `proposedAt`, `state` (candidate, validated or approved), `approvalId`
+   if approved (otherwise null), `ownedByMe` and `sourceCurrent`. Withdrawn,
+   published and retired revisions are excluded. A stale source is flagged,
+   not hidden, so the original approver can still find an approval to withdraw.
+   These flags do not grant permission. Use `review` for the current definition.
 2. `request` compiles the exact released action and persists its action/statement
    digests. `approve-read` requires the designated owner, a different requester,
    and the exact reviewed action, requester, release and source version. It creates

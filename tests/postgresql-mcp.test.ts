@@ -7,14 +7,15 @@ import { startPostgresHttpHost } from "../integrations/postgresql/server";
 import { openPostgresSqliteControl } from "../integrations/postgresql/sqlite-control";
 import { SESSION_COOKIE, signAuthPayload } from "../lib/auth";
 import { initializePostgresLocalFixture } from "./fixtures/postgresql-local-store";
-import { seedPostgresControl, publishPostgresFixture, approvePostgresFixture, pgAction, pgRun } from "./fixtures/postgresql-control";
+import { seedPostgresControl, publishPostgresFixture, approvePostgresFixture, approvePostgresRevisionFixture,
+  pgAccess, pgAction, pgRun } from "./fixtures/postgresql-control";
 import { approvePostgresAgentFixture } from "./fixtures/postgresql-agent";
 import { connectPostgresMcpFixture } from "./fixtures/postgresql-mcp";
 import { postgresHttpRequest } from "./fixtures/postgresql-http";
-import { postgresBarrier } from "./fixtures/postgresql";
+import { postgresBarrier, postgresDefinition } from "./fixtures/postgresql";
 import { revokePostgresDelegation } from "../lib/postgresql-agent";
-import { pgAccess } from "./fixtures/postgresql-control";
-import { claimPostgresRead, preparePostgresDispatch } from "../lib/postgresql-control";
+import { claimPostgresRead, preparePostgresDispatch, proposePostgresRevision,
+  withdrawPostgresRevision } from "../lib/postgresql-control";
 import { verifyPostgresEvidence } from "../lib/postgresql-evidence";
 import { verifyPostgresDenialEvidence } from "../lib/postgresql-denial-evidence";
 
@@ -88,6 +89,51 @@ it.each([false, true])("exports a current-owner snapshot through the official MC
   expect(result.isError).toBe(false); const bundle = JSON.parse(text(result));
   expect(await verifyPostgresEvidence(bundle.json, { tenantId: "tenant-a", requestId: "request", intentId: "intent" }, bundle.digest))
     .toMatchObject({ consistent: true, state: "observation-required", providerVerified: false });
+  expect(resolve).not.toHaveBeenCalled();
+});
+it.each([false, true])("pages the PostgreSQL review queue after its cursor closes (modern=%s)", async modern => {
+  const ownerCookie = SESSION_COOKIE + "=" + await signAuthPayload({ provider: "google", providerId: "owner",
+    email: "synthetic@example.test", name: "Synthetic", expiresAt: Date.now() + 600000 }, secret);
+  const owner = await client(false, modern, "tenant-a", { Origin: origin, Cookie: ownerCookie });
+  const queue = (args: Record<string, string>) => owner.client.callTool({ name: "postgresql_review_queue", arguments: args });
+  const page = async (args: Record<string, string>) => {
+    const response = await queue(args);
+    expect(response.isError).toBe(false);
+    return JSON.parse(text(response));
+  };
+  const ids = await approvePostgresRevisionFixture(store.db, "r24", "decision");
+  const revisionIds = Array.from({ length: 24 }, (_, i) => "r" + String(i).padStart(2, "0"));
+  for (const revisionId of [...revisionIds].reverse()) {
+    await proposePostgresRevision(pgAccess(store.db, "reviewer"), { revisionId, provenanceRef: "private",
+      definition: postgresDefinition });
+  }
+  expect((await page({})).nextAfterRevisionId).toBeNull();
+  await proposePostgresRevision(pgAccess(store.db, "reviewer"), { revisionId: "r25", provenanceRef: "private",
+    definition: { ...postgresDefinition, metricId: "x".repeat(257) } });
+  const first = await page({});
+  expect(first.revisions.map((row: { revisionId: string }) => row.revisionId)).toEqual([...revisionIds, "r24"]);
+  expect(first.nextAfterRevisionId).toBe("r24");
+  await withdrawPostgresRevision(pgAccess(store.db, "owner"), { ...ids, reason: "private" });
+  const next = { afterRevisionId: first.nextAfterRevisionId };
+  expect(await page(next)).toMatchObject({ revisions: [{ revisionId: "r25", metricId: null }], nextAfterRevisionId: null });
+  expect(await page({ afterRevisionId: "r25" })).toEqual({ revisions: [], nextAfterRevisionId: null });
+  await pgRun(store.db, "UPDATE control_memberships SET role='reader' WHERE principal_id='google:owner'");
+  expect((await queue(next)).isError).toBe(true);
+  expect(resolve).not.toHaveBeenCalled();
+});
+it.each([false, true])("reads historical revision state through the official reviewer client (modern=%s)", async modern => {
+  const reviewerCookie = SESSION_COOKIE + "=" + await signAuthPayload({ provider: "google", providerId: "reviewer",
+    email: "synthetic@example.test", name: "Synthetic", expiresAt: Date.now() + 600000 }, secret);
+  const reviewer = await client(false, modern, "tenant-a", { Origin: origin, Cookie: reviewerCookie });
+  const operation = { name: "postgresql_inspect_revision", arguments: { revisionId: "revision" } };
+  expect((await reviewer.client.listTools()).tools.some(tool => tool.name === operation.name)).toBe(true);
+  await pgRun(store.db, "UPDATE postgresql_source_heads SET active=0");
+  const result = await reviewer.client.callTool(operation);
+  expect(result.isError).toBe(false);
+  expect(JSON.parse(text(result))).toMatchObject({ state: "published", approvalId: "approval", releaseId: "release" });
+  expect(text(result)).not.toMatch(/synthetic:|google:|canRequest|canWithdraw|definition_json/);
+  await pgRun(store.db, "UPDATE control_memberships SET role='reader' WHERE principal_id='google:reviewer'");
+  expect((await reviewer.client.callTool(operation)).isError).toBe(true);
   expect(resolve).not.toHaveBeenCalled();
 });
 it.each([false, true])("initializes the official session client and shares current control authority (modern=%s)", async modern => {
