@@ -72,6 +72,8 @@ beforeAll(async () => {
     await seedPostgresControl(db);
     await publishPostgresFixture(db);
     snapshot("empty");
+    await approvePostgresFixture(db, "private-unclaimed");
+    snapshot("approved");
     await claim("private-first", "private-i");
     pending = await exportPostgresEvidence(operator, "private-first");
     snapshot("pending");
@@ -273,4 +275,97 @@ it("does not accept ambiguous option combinations", async () => {
     ["--allow-progress"], ["--retained", "one", "--retained", "two"]]) {
     await expect(check(...inputs, ...tail)).rejects.toMatchObject({ code: 2, stdout: "", stderr: expect.stringContaining("Usage:") });
   }
+});
+
+const coverage = "--require-owner-coverage";
+const none = (path: string, who = owner, scope = tenant) => [path, "--expect-no-claims", scope, who];
+
+it("detects an omitted failure even when every listed export matches exactly", async () => {
+  const inputs = await args("complete", [success]);
+  expect(await report(0, inputs)).not.toHaveProperty("coverage");
+  const partial = await report(1, [...inputs, coverage, "--require-terminal"]);
+  expect(partial).toMatchObject({ listed: 1, matched: 1, mismatchLines: [],
+    coverage: { recordedClaims: 2, unlistedClaims: 1 } });
+  expect(partial).not.toHaveProperty("outcomes");
+});
+
+it("counts retired source versions and supports retained progress across the full owner inventory", async () => {
+  const inputs = await args("retired", [uncertain, pending], true);
+  expect(await report(0, [...inputs, coverage, "--require-terminal"])).toMatchObject({
+    extendedLines: [1, 2], coverage: { recordedClaims: 2, unlistedClaims: 0 },
+    outcomes: { succeededLines: [2], failedLines: [1], pendingLines: [] } });
+  expect((await report(1, [...await args("retired", [failed]), coverage])).coverage.unlistedClaims).toBe(1);
+});
+
+it("keeps owner coverage independent of unconfirmed observations and cancellation requests", async () => {
+  const inputs = [...await args("uncertain", [success, uncertain]), coverage];
+  expect(await report(0, inputs)).toMatchObject({ coverage: { recordedClaims: 2, unlistedClaims: 0 },
+    outcomes: { pendingLines: [2], cancellationRequestLines: [2] } });
+  expect(await report(1, [...inputs, "--require-terminal"])).toMatchObject({ outcomes: { pendingLines: [2] } });
+});
+
+it("withholds owner totals when a listed binding is missing or changed", async () => {
+  for (const path of ["empty", "complete"]) {
+    const result = await report(1, [...await args(path, [pending, failed]), coverage]);
+    expect(result).not.toHaveProperty("coverage");
+    expect(result).not.toHaveProperty("outcomes");
+  }
+});
+
+it("checks an explicit no-claims expectation without counting approvals or fabricating an inventory", async () => {
+  for (const path of ["empty", "approved"]) {
+    expect(await report(0, none(path))).toMatchObject({ listed: 0, inventoryDigest: null, expectedNone: true,
+      coverage: { recordedClaims: 0, unlistedClaims: 0 } });
+  }
+  const first = await report(1, none("pending"));
+  expect(first.coverage).toEqual({ recordedClaims: 1, unlistedClaims: 1 });
+  expect(first).not.toHaveProperty("outcomes");
+});
+
+it("isolates other owners and tenants even with the same principal or retired sources", async () => {
+  expect((await report(1, none("retired"))).coverage.recordedClaims).toBe(2);
+  for (const inputs of [none("retired", "google:other-owner"), none("retired", owner, "tenant-b")]) {
+    expect((await report(0, inputs)).coverage).toEqual({ recordedClaims: 0, unlistedClaims: 0 });
+  }
+  for (const inputs of [none("withdrawn"), none("complete", "google:reader"), none("empty", owner, "missing")]) {
+    await expect(check(...inputs)).rejects.toMatchObject(invalid);
+  }
+});
+
+it("does not silently exclude unassignable claims from the owner denominator", async () => {
+  for (const sql of [
+    "DROP TRIGGER postgresql_request_no_update; UPDATE postgresql_read_requests SET source_id='missing' WHERE id='private-second'",
+    "DROP TRIGGER postgresql_approval_no_update; UPDATE postgresql_read_approvals SET approved_by='google:other-owner' WHERE request_id='private-second'",
+    "DROP TRIGGER postgresql_request_no_delete; DELETE FROM postgresql_read_requests WHERE id='private-second'"
+  ]) {
+    const path = await altered("PRAGMA foreign_keys=OFF; " + sql);
+    await expect(check(...await args(path, [success]), coverage)).rejects.toMatchObject(invalid);
+  }
+});
+
+it("does not certify zero claims in the presence of a surviving pending receipt", async () => {
+  const path = await altered("PRAGMA foreign_keys=OFF; DROP TRIGGER postgresql_claim_no_delete; DELETE FROM postgresql_read_claims", "pending");
+  await expect(check(...none(path))).rejects.toMatchObject(invalid);
+});
+
+it("rejects a lone receipt event when the claim and receipt were both lost", async () => {
+  const path = await altered("PRAGMA foreign_keys=OFF; DROP TRIGGER postgresql_claim_no_delete; " +
+    "DELETE FROM postgresql_read_claims; DROP TRIGGER receipt_immutable_delete; DELETE FROM evidence_receipts", "pending");
+  await expect(check(...none(path))).rejects.toMatchObject(invalid);
+  expect((await report(0, none(path, owner, "tenant-b"))).coverage.recordedClaims).toBe(0);
+});
+
+it("rejects observations that combine a request and intent from different claims", async () => {
+  const path = await altered("DROP TRIGGER postgresql_observation_no_update; " +
+    "UPDATE postgresql_read_observations SET intent_id='private-i' WHERE request_id='private-second'");
+  await expect(check(...await args(path, [success]), coverage)).rejects.toMatchObject(invalid);
+});
+
+it("keeps zero claims distinct from a missing inventory or incompatible options", async () => {
+  const inputs = await args("empty", [pending]);
+  for (const args of [[...none("empty"), coverage], [...none("empty"), "--require-terminal"],
+    [...none("empty"), "--retained", "earlier"], [...inputs, coverage, coverage], [...inputs, "--require-terminal", coverage]]) {
+    await expect(check(...args)).rejects.toMatchObject({ code: 2, stdout: "", stderr: expect.stringContaining("Usage:") });
+  }
+  await expect(check("empty", ...await manifest(""), tenant, owner, coverage)).rejects.toMatchObject(invalid);
 });

@@ -11,7 +11,9 @@ import { connectSnapshot } from "./evidence-snapshot";
 import { postgresHistory } from "./postgresql-history";
 import { readPin } from "./settled-inventory";
 
-const usage = "Usage: check-postgresql-snapshot SNAPSHOT PIN INVENTORY TENANT OWNER [--retained DIR] [--require-terminal]";
+const usage = "Usage: check-postgresql-snapshot SNAPSHOT PIN INVENTORY TENANT OWNER " +
+  "[--retained DIR] [--require-owner-coverage] [--require-terminal]\n" +
+  "   or: check-postgresql-snapshot SNAPSHOT --expect-no-claims TENANT OWNER";
 function invalid(): never { throw new Error("Invalid snapshot"); }
 
 async function inventory(pin: string, list: string) {
@@ -63,10 +65,45 @@ async function checkLinks({ db, tenantId }: ControlAccess, intentId: string, exp
   if (row?.events !== expected || row.linked !== expected) invalid();
 }
 
-type Inventory = Awaited<ReturnType<typeof inventory>>;
+// Start with claims, not successful exports or active source heads. Broken
+// links cannot be silently attributed to a different owner or counted as zero.
+async function ownerCoverage({ db, tenantId, principalId }: ControlAccess, listed: number) {
+  const row = await db.prepare(`SELECT
+      count(*) FILTER (WHERE s.owner_id=?) AS recorded,
+      count(*) FILTER (WHERE s.owner_id IS NULL OR s.owner_id='' OR a.approved_by IS NOT s.owner_id) AS unassigned
+    FROM postgresql_read_claims c
+    LEFT JOIN postgresql_read_requests q ON q.tenant_id=c.tenant_id AND q.id=c.request_id
+    LEFT JOIN postgresql_source_versions s ON s.tenant_id=q.tenant_id AND s.id=q.source_id
+    LEFT JOIN postgresql_read_approvals a ON a.tenant_id=c.tenant_id AND a.request_id=c.request_id
+    WHERE c.tenant_id=?`).bind(principalId, tenantId).first<{ recorded: number; unassigned: number }>();
+  if (!row || row.unassigned !== 0 || !Number.isSafeInteger(row.recorded) || row.recorded < listed) invalid();
+
+  // A lost claim may have surviving evidence. Such records no longer
+  // have a reliable source owner, so withhold the denominator entirely.
+  const orphan = await db.prepare(`WITH results AS (
+      SELECT tenant_id,request_id,intent_id FROM postgresql_read_observations
+      UNION ALL SELECT tenant_id,request_id,intent_id FROM postgresql_terminal_failures
+      UNION ALL SELECT tenant_id,request_id,intent_id FROM postgresql_cancellation_requests
+    ), receipts AS (
+      SELECT tenant_id,id FROM evidence_receipts
+      UNION ALL SELECT tenant_id,object_id FROM control_object_events WHERE object_kind='receipt'
+    ), prefixes(prefix) AS (
+      VALUES ('pg-pending-'),('pg-observed-'),('pg-failed-'),('pg-cancel-')
+    )
+    SELECT 1 FROM results r WHERE r.tenant_id=? AND NOT EXISTS (SELECT 1 FROM postgresql_read_claims c
+      WHERE c.tenant_id=r.tenant_id AND c.request_id=r.request_id AND c.intent_id=r.intent_id)
+    UNION ALL SELECT 1 FROM receipts r JOIN prefixes p ON r.id GLOB (p.prefix||'*')
+      WHERE r.tenant_id=? AND NOT EXISTS (SELECT 1 FROM postgresql_read_claims c
+        WHERE c.tenant_id=r.tenant_id AND c.intent_id=substr(r.id,length(p.prefix)+1))
+    LIMIT 1`).bind(tenantId, tenantId).first();
+  if (orphan) invalid();
+  return { recordedClaims: row.recorded, unlistedClaims: row.recorded - listed };
+}
+
+type Inventory = Awaited<ReturnType<typeof inventory>> | { entries: []; inventoryDigest: null };
 
 async function compare(access: ControlAccess, { entries, inventoryDigest }: Inventory, directory: string | undefined,
-  requireTerminal: boolean) {
+  requireTerminal: boolean, requireOwnerCoverage: boolean) {
   const exactLines: number[] = [], extendedLines: number[] = [], mismatchLines: number[] = [];
   const succeededLines: number[] = [], failedLines: number[] = [], pendingLines: number[] = [], cancellationRequestLines: number[] = [];
   const contracts = new Set<string>();
@@ -97,27 +134,37 @@ async function compare(access: ControlAccess, { entries, inventoryDigest }: Inve
     else if (data.observation?.outcome === "succeeded") succeededLines.push(line);
     else pendingLines.push(line);
   }
-  const requiresReview = mismatchLines.length > 0 || (requireTerminal && pendingLines.length > 0);
-  return { scope: "listed-postgresql-claims-only", inventoryDigest, listed: entries.length, matched: entries.length - mismatchLines.length,
+  const coverage = requireOwnerCoverage && !mismatchLines.length ? await ownerCoverage(access, entries.length) : undefined;
+  const incomplete = mismatchLines.length > 0 || (coverage?.unlistedClaims ?? 0) > 0;
+  const requiresReview = incomplete || (requireTerminal && pendingLines.length > 0);
+  return { scope: requireOwnerCoverage ? "snapshot-postgresql-owner-claims" : "listed-postgresql-claims-only",
+    inventoryDigest, ...(inventoryDigest === null && { expectedNone: true }), coverage,
+    listed: entries.length, matched: entries.length - mismatchLines.length,
     exactLines, extendedLines, mismatchLines, retainedBundles: !!directory, requireTerminal, requiresReview,
-    outcomes: mismatchLines.length ? undefined : { succeededLines, failedLines, pendingLines, cancellationRequestLines },
+    outcomes: incomplete ? undefined : { succeededLines, failedLines, pendingLines, cancellationRequestLines },
     monetaryCost: "unpriced", issuerAuthenticated: false, providerVerified: false, executionAuthorized: false,
     cancellationConfirmed: false, archiveCompletenessVerified: false };
 }
 
 async function main(args: string[]) {
-  const requireTerminal = args.at(-1) === "--require-terminal";
+  const [path, pin, list] = args;
+  const expectNone = pin === "--expect-no-claims";
+  const requireTerminal = !expectNone && args.at(-1) === "--require-terminal";
   if (requireTerminal) args = args.slice(0, -1);
-  if ((args.length !== 5 && !(args.length === 7 && args[5] === "--retained")) ||
-      args.some((arg, i) => i !== 5 && (!arg.trim() || arg.startsWith("--")))) {
+  const coverage = !expectNone && args.at(-1) === "--require-owner-coverage";
+  if (coverage) args = args.slice(0, -1);
+  const [tenant, owner, flag, directory] = args.slice(expectNone ? 2 : 3);
+  const fields = expectNone ? [path, tenant, owner] : [path, pin, list, tenant, owner];
+  const validOptions = expectNone ? args.length === 4 : args.length === 5 ||
+    (args.length === 7 && flag === "--retained" && !!directory.trim() && !directory.startsWith("--"));
+  if (!validOptions || fields.some(v => !v?.trim() || v.startsWith("--"))) {
     console.error(usage); process.exitCode = 2; return;
   }
-  const [path, pin, list, tenant, owner, , directory] = args;
   if (directory && !lstatSync(directory).isDirectory()) invalid();
-  const inputs = await inventory(pin, list);
+  const inputs: Inventory = expectNone ? { entries: [], inventoryDigest: null } : await inventory(pin, list);
   const snapshot = connectSnapshot(path, tenant, owner, db => checkScope(db, tenant, owner));
   let report;
-  try { report = await compare(snapshot.access, inputs, directory, requireTerminal); }
+  try { report = await compare(snapshot.access, inputs, directory, requireTerminal, coverage || expectNone); }
   finally { snapshot.close(); }
   console.log(JSON.stringify(report));
   if (report.requiresReview) process.exitCode = 1;

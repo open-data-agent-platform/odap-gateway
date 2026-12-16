@@ -954,9 +954,35 @@ for missing or changed records. Outcomes are withheld on any mismatch.
 `--require-terminal` also returns 1 for pending lines, including unconfirmed
 observations. A request to cancel is not a terminal result. Exit 2 means
 invalid inputs, unavailable authority or inconsistent evidence; no partial
-report is emitted. Unlisted claims are outside this check. Compare the
-full recorded inventories separately with `check-restore-postgresql.py
---include-receipts`. No check here contacts a provider or authorizes replay.
+report is emitted. By default, unlisted claims are outside this check.
+
+#### Check the owner's recorded claim count
+
+To reject an incomplete list even when every supplied pin matches, add
+`--require-owner-coverage` after any retained directory and before any
+terminal policy. For an explicit expectation of zero claims, use the
+second command instead of an empty inventory:
+
+```sh
+node dist/evidence/scripts/check-postgresql-snapshot.js restored.sqlite inventory.sha256 inventory.jsonl TENANT OWNER --require-owner-coverage --require-terminal
+node dist/evidence/scripts/check-postgresql-snapshot.js restored.sqlite --expect-no-claims TENANT OWNER
+```
+
+`coverage.recordedClaims` counts dispatch claims for the named owner in
+this tenant, including retired source versions and unresolved attempts.
+It excludes other owners and requests approved but not claimed.
+`coverage.unlistedClaims` counts omissions. A nonzero omission count
+returns 1 and withholds outcomes. A listed mismatch also withholds
+coverage. Unassignable claims or orphan PostgreSQL results, receipts or
+receipt events in this tenant invalidate the count (exit 2). The zero
+expectation requires an active owner and cannot be combined with other
+options. It has no inventory digest and is not a retained export.
+
+This is a count of records in one copy, not proof that the archive is
+complete. Owners with more than 100 claims cannot establish full coverage
+by checking separate subsets. Compare recorded inventories separately
+with `check-restore-postgresql.py --include-receipts`. No check here
+contacts a provider or authorizes replay.
 
 ## Verification and remaining work
 
