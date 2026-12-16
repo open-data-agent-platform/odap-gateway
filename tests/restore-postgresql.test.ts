@@ -81,6 +81,19 @@ describe("offline PostgreSQL accounting restore", () => {
       await stopPostgresRead(access, "third");
       snapshot("early-stop", 0);
     } finally { store.close(); }
+    // Simulate a backup that lost both the attempt and its receipt while
+    // preserving the original creation event and the earlier approval.
+    await copyFile(file("claimed"), file("event-only"));
+    const damaged = new DatabaseSync(file("event-only"));
+    try {
+      damaged.exec(`PRAGMA foreign_keys=OFF;
+        DROP TRIGGER postgresql_claim_no_delete;
+        DROP TRIGGER receipt_immutable_delete;
+        DELETE FROM postgresql_read_claims WHERE intent_id='private-intent';
+        DELETE FROM evidence_receipts WHERE id='pg-pending-private-intent'`);
+      expect(damaged.prepare("SELECT count(*) n FROM control_object_events WHERE object_id='pg-pending-private-intent'").get()?.n).toBe(1);
+    } finally { damaged.close(); }
+    await copyFile(file("event-only"), file("event-only-copy"));
   }, 30000);
   afterAll(async () => { if (dir) await rm(dir, { recursive: true, force: true }); });
   async function usage(name: string, tenant = "tenant-a") {
@@ -190,7 +203,33 @@ describe("offline PostgreSQL accounting restore", () => {
     const db = new DatabaseSync(file("summary-gap"));
     try { db.exec("DROP TABLE postgresql_source_heads"); } finally { db.close(); }
     expect(await summary("summary-gap", 2)).toMatchObject({ postgresql: "unavailable", objects: "different" });
+    expect(await summary("event-only", 2)).toMatchObject({ postgresql: "unavailable", objects: "unavailable" });
   }, 60000);
+  it("rejects shared claim and receipt loss when only the creation event survives", async () => {
+    const before = await readFile(file("event-only"));
+    await compare("event-only", "event-only-copy", 0, "tenant-a", true, true, true);
+    await compare("event-only", "event-only-copy", 2, "tenant-a", false, false, false, true);
+    await compare("before", "event-only", 2, "tenant-a", false, false, false, true);
+    await compare("before", "event-only", 0, "tenant-b", false, false, false, true);
+    expect((await readFile(file("event-only"))).equals(before)).toBe(true);
+  });
+  it("withholds usage metrics instead of reporting a lost attempt as an unused approval", async () => {
+    await expect(usage("event-only")).rejects.toMatchObject({ code: 2, stdout: "",
+      stderr: expect.stringMatching(/^No comparison: unusable PostgreSQL accounting snapshots or tenant\.\r?\n$/) });
+    expect(await usage("event-only", "tenant-b")).toMatchObject({ requests: 0, successes: 0, unresolved: 0 });
+  });
+  it("counts a changed execution receipt sequence even when its payload and clock match", async () => {
+    await copyFile(file("done"), file("resequenced"));
+    const db = new DatabaseSync(file("resequenced"));
+    try {
+      db.exec(`DROP TRIGGER control_event_no_update;
+        UPDATE control_object_events SET sequence=sequence+100 WHERE object_kind='receipt' AND object_id='pg-failed-private-intent'`);
+      expect(db.prepare("SELECT changes() n").get()?.n).toBe(1);
+    } finally { db.close(); }
+    const report = await compare("done", "resequenced", 1, "tenant-a", false, false, false, true);
+    expect(report.differences.receipts).toEqual({ referenceOnly: 0, restoredOnly: 0, changed: 1 });
+    expect(await usage("resequenced")).toMatchObject({ failures: 1, successes: 1 });
+  });
   it("reconciles claim, cancellation, uncertain, failure and success receipts", async () => {
     expect(await compare("claimed", "done", 1, "tenant-a", false, false, false, true)).toMatchObject({
       scope: "postgresql-attempt-accounting-and-controls-and-requests-and-receipts",
@@ -200,6 +239,11 @@ describe("offline PostgreSQL accounting restore", () => {
   });
   it.each([
     ["lost", "DROP TRIGGER receipt_immutable_delete; DELETE FROM evidence_receipts WHERE id='pg-failed-private-intent'"],
+    ["sequence", "DROP TRIGGER control_event_no_update; UPDATE control_object_events SET sequence=0 WHERE object_id='pg-pending-private-second'"],
+    ...["cancel", "observed", "failed"].map(kind => ["orphan-" + kind, `DROP TRIGGER control_event_append_guard;
+      INSERT INTO control_object_events(tenant_id,object_kind,object_id,actor,recorded_at)
+      SELECT tenant_id,object_kind,'pg-${kind}-private-missing',actor,recorded_at FROM control_object_events
+      WHERE object_kind='receipt' AND object_id='pg-pending-private-second'`]),
     ["event", "DROP TRIGGER control_event_no_delete; DELETE FROM control_object_events WHERE object_kind='receipt' AND object_id='pg-cancel-private-intent'"],
     ["duplicate", `DROP TRIGGER control_event_append_guard;
       INSERT INTO control_object_events(tenant_id,object_kind,object_id,actor,recorded_at)

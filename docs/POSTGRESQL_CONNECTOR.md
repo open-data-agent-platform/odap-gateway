@@ -200,10 +200,15 @@ Use `--include-receipts` (includes controls and requests) to reconcile the
 original PostgreSQL claim, cancellation, observation and terminal failure
 receipts with their history and unique creation events. The four execution
 ID prefixes (`pg-pending-`, `pg-cancel-`, `pg-observed-`, `pg-failed-`) are
-checked within the selected tenant. Missing or inconsistent receipts prevent
-comparison even if both snapshots share the defect. Receipt counts exclude
-denials and later reason corrections. Add `--include-catalog` separately for
-source head comparison.
+checked within the selected tenant. The verifier reads the event log
+independently of the receipts. An orphan event, a missing or duplicate
+event, a nonpositive event sequence, or a receipt inconsistent with its
+history prevents comparison and usage reporting, even if both copies
+share the defect. If only the positive creation sequence changed between
+copies, the comparison counts the receipt as changed. Sequence gaps are
+normal because other objects and tenants share the log. Receipt counts
+exclude denials and later reason corrections. Add `--include-catalog`
+separately for source head comparison.
 
 No mode authenticates backups or establishes provider
 state. Reconcile discrepancies against retained evidence;

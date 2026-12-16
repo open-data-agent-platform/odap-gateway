@@ -231,21 +231,31 @@ def receipt_history(db, tenant, claims, observations, failures, controls):
                            reason=reason, recordedAt=at)
             expected[key] = (release, contract, creator, at, payload)
 
-    # One creation event per receipt. A second join row must not overwrite the first.
-    found = {}
-    for key, release, contract, creator, at, raw, actor, recorded in db.execute("""
-        SELECT r.id,r.release_id,r.contract_id,r.created_by,r.created_at,r.payload,e.actor,e.recorded_at
-        FROM main.evidence_receipts r LEFT JOIN main.control_object_events e
-          ON e.tenant_id=r.tenant_id AND e.object_kind='receipt' AND e.object_id=r.id
-        WHERE r.tenant_id=? COLLATE BINARY AND (r.id GLOB 'pg-pending-*' OR r.id GLOB 'pg-observed-*'
-          OR r.id GLOB 'pg-failed-*' OR r.id GLOB 'pg-cancel-*') LIMIT 40001
+    # Start from the audit log independently: a receipt-led join misses the
+    # surviving event when both a claim and its receipt have been lost.
+    events = {}
+    for key, actor, recorded, sequence in db.execute("""
+        SELECT object_id,actor,recorded_at,sequence FROM main.control_object_events
+        WHERE tenant_id=? COLLATE BINARY AND object_kind='receipt' COLLATE BINARY
+          AND (object_id GLOB 'pg-pending-*' OR object_id GLOB 'pg-observed-*'
+            OR object_id GLOB 'pg-failed-*' OR object_id GLOB 'pg-cancel-*') LIMIT 40001
     """, (tenant,)):
-        require(key in expected and key not in found and (actor, recorded) == (creator, at))
+        require(key in expected and key not in events and type(sequence) is int and sequence > 0)
+        events[key] = (actor, recorded, sequence)
+
+    found = {}
+    for key, release, contract, creator, at, raw in db.execute("""
+        SELECT id,release_id,contract_id,created_by,created_at,payload FROM main.evidence_receipts
+        WHERE tenant_id=? COLLATE BINARY AND (id GLOB 'pg-pending-*' OR id GLOB 'pg-observed-*'
+          OR id GLOB 'pg-failed-*' OR id GLOB 'pg-cancel-*') LIMIT 40001
+    """, (tenant,)):
+        event = events.pop(key, None)
+        require(event is not None and event[:2] == (creator, at))
         require(isinstance(raw, str) and len(raw) <= 65536)
         payload = json.loads(raw, object_pairs_hook=unique_fields)
         require((release, contract, creator, at, payload) == expected[key])
-        found[key] = expected[key]
-    require(found.keys() == expected.keys())
+        found[key] = (expected[key], event[2])
+    require(not events and found.keys() == expected.keys())
     return found
 
 
