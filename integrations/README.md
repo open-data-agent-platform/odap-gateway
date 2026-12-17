@@ -10,6 +10,7 @@ Gateway login, authorize a query, or complete a pilot.
 | [OpenLineage](openlineage/README.md) | Export pinned settled evidence as retrospective attempt events | Offline schema/client checks; no collector acceptance or physical table lineage |
 | [NVIDIA Auto Ontology](nvidia/README.md) | Stage pinned SQL attribute context and explicit local mapping for candidate review | Synthetic pinned-source checks; no live import or automatic approval |
 | [Snowflake](snowflake/README.md) | Reconcile pinned view revisions and request traces with query outcomes and active roles | Offline, normalized metadata only; no cloud query, approval or cost verification |
+| [Trino](trino/README.md) | Correlate fixed read probes with pinned Trino 483 completion projections and resource counters | Offline host callback and redacted observations; no cluster connection or execution authority |
 | [Cube](cube/README.md) | Stage a selected REST metadata measure plus explicit local definition for candidate review | Offline selected-envelope, pin, CLI and local admission checks; no Cube query or live import |
 | [dbt](dbt/README.md) | Stage a selected manifest v12 metric plus explicit local definition for candidate review | Offline selected-envelope, pin, CLI and local admission checks; no dbt invocation or MetricFlow translation |
 | [DataHub](datahub/README.md) | Stage official SDK proposals for a pinned historical evidence snapshot | SDK wire roundtrips; no receiver write, dataset lineage or authenticated issuer |
