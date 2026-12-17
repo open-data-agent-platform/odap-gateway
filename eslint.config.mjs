@@ -18,6 +18,7 @@ const eslintConfig = [
       "coverage/**",
       "out/**",
       "dist/evidence/**",
+      "dist/evidence-verifier/**",
       "dist/adapters/**",
       "dist/postgresql/**",
       "dist/nvidia-import/**",

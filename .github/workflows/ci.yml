@@ -117,6 +117,22 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Package offline evidence verifier
+        if: github.event_name == 'push'
+        run: npm run evidence:bundle
+
+      - name: Preserve offline evidence verifier
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: odap-evidence-verifier
+          path: |
+            dist/evidence-verifier/odap-evidence.cjs
+            dist/evidence-verifier/odap-evidence.cjs.sha256
+            dist/evidence-verifier/LICENSE
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Preserve non-native results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

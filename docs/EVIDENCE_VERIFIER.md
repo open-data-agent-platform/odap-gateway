@@ -1,0 +1,63 @@
+# Portable evidence verifier
+
+Check a Gateway export on a machine with Node.js 22 or later. The recipient
+needs one runtime file, `odap-evidence.cjs`, plus the evidence, expected scope
+and independently retained evidence checksum. No npm install, Gateway, database,
+service credentials or provider connection is needed on that machine.
+
+## Obtain the tool
+
+Use the `odap-evidence-verifier` artifact of a successful **main** push in
+[Gateway CI](https://github.com/open-data-agent-platform/odap-gateway/actions/workflows/ci.yml?query=branch%3Amain).
+Check the repository and commit before downloading. Artifacts expire after 14
+days. Alternatively, on a build machine at a reviewed commit with the locked
+development dependencies installed (`npm ci`), run:
+
+```sh
+npm run evidence:bundle
+cd dist/evidence-verifier
+sha256sum -c odap-evidence.cjs.sha256
+```
+
+The same checksum command works in the extracted artifact directory. On
+Windows use `Get-FileHash .\odap-evidence.cjs -Algorithm SHA256`. Compare
+the digest against a trusted build before running the tool. An adjacent
+checksum alone detects transfer damage, not substitution of both files.
+Keep the included Apache-2.0 license when redistributing the tool.
+
+## Run offline
+
+For a smoke test, place copies of [settled-job.json](../tests/fixtures/settled-job.json)
+and [settled-job.sha256](../tests/pins/settled-job.sha256) next to the tool.
+Preserve the original bytes. These files are synthetic, not independent trust anchors.
+
+```sh
+node odap-evidence.cjs --help
+node odap-evidence.cjs verify-settled-evidence settled-job.json t i settled-job.sha256
+node odap-evidence.cjs verify-settled-evidence settled-job.json other i settled-job.sha256
+```
+
+The first check reports `consistent: true`, `issuerAuthenticated: false` and
+`outcome: "cancelled"`. The second check must exit 1 with a scope mismatch and
+empty stdout. Run `node odap-evidence.cjs <command> --help` for all options,
+including the existing inventory and history modes where supported.
+
+| Command | Arguments for one export, in order | What is being checked |
+| --- | --- | --- |
+| `verify-settled-evidence` | file tenant intent pin [--audience audience] | [Recorded BigQuery settlement](SETTLED_EVIDENCE.md#verify-a-file) |
+| `verify-auxiliary-cost-evidence` | file tenant intent pin | Attributed auxiliary charges, not total workflow cost |
+| `verify-cancellation-evidence` | file tenant intent audience pin | Recorded cancellation request, not confirmation |
+| `verify-postgresql-evidence` | file tenant request intent pin | PostgreSQL evidence, not provider authentication or pricing |
+| `verify-postgresql-denial` | file tenant attempt pin | Recorded denial, not proof of non-execution |
+
+Use a supported **export bundle**, not an isolated receipt row. Supply the
+expected identifiers and pin from outside the export. A pin here is a file
+containing `sha256:` followed by 64 lowercase hex digits for the evidence
+bytes, not the tool checksum above. Never generate the expected pin from
+the file under review. For delegated evidence require the expected audience.
+
+For verification, require normal exit 0 **and** the expected JSON report.
+Help exits 0 with text only. Exit 1 indicates rejected input or verification
+failure; exit 2 indicates invalid usage. An interrupted process is not a pass.
+Consistency does not authenticate the issuer, prove provider behavior, grant
+access, or certify protocol conformance.

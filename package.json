@@ -18,6 +18,7 @@
     "adapters:build": "tsc -p scripts/tsconfig.adapters.json",
     "adapters:inspect": "node dist/adapters/scripts/inspect-database-adapter.js",
     "evidence:build": "tsc -p scripts/tsconfig.evidence.json",
+    "evidence:bundle": "node scripts/build-evidence-verifier.mjs",
     "evidence:verify": "node dist/evidence/scripts/verify-settled-evidence.js",
     "evidence:verify-costs": "node dist/evidence/scripts/verify-auxiliary-cost-evidence.js",
     "evidence:verify-postgresql": "node dist/evidence/scripts/verify-postgresql-evidence.js",
