@@ -269,6 +269,37 @@ export async function listPostgresApprovalQueue(access: ControlAccess, origin: s
   return { requests, nextAfterRequestId: rows.length > queuePageSize ? requests[queuePageSize - 1].requestId : null };
 }
 
+async function listUnresolvedPostgresClaims(access: ControlAccess, input: unknown) {
+  const after = queueCursor(input, "afterRequestId");
+  // The cancellation view tracks nonterminal claims even after a cancellation request.
+  // It binds the original source owner without requiring a live source or requester.
+  const result = await access.db.prepare(`WITH viewer AS (
+    SELECT tenant_id,principal_id FROM control_memberships
+    WHERE tenant_id=? AND principal_id=? AND active=1 AND role='owner'
+  ), pending AS (
+    SELECT c.request_id AS requestId,c.intent_id AS intentId,c.claimed_at AS claimedAt,
+      o.observed_at AS uncertaintyRecordedAt,k.requested_at AS cancellationRequestedAt
+    FROM viewer m JOIN postgresql_cancellable_reads u ON u.tenant_id=m.tenant_id AND u.owner_id=m.principal_id
+    JOIN postgresql_read_claims c ON c.tenant_id=u.tenant_id AND c.request_id=u.request_id AND c.intent_id=u.intent_id
+    LEFT JOIN postgresql_read_observations o ON o.tenant_id=c.tenant_id AND o.request_id=c.request_id
+      AND o.intent_id=c.intent_id AND o.outcome='observation-required'
+    LEFT JOIN postgresql_cancellation_requests k ON k.tenant_id=c.tenant_id AND k.request_id=c.request_id AND k.intent_id=c.intent_id
+    WHERE c.request_id>? ORDER BY c.request_id LIMIT ?
+  )
+  SELECT pending.* FROM viewer LEFT JOIN pending ON 1 ORDER BY pending.requestId`)
+    .bind(access.tenantId, access.principalId, after, queuePageSize + 1)
+    .all<{ requestId: string | null; intentId: string; claimedAt: string;
+      uncertaintyRecordedAt: string | null; cancellationRequestedAt: string | null }>();
+  const rows = queueRows(result, "requestId");
+  const claims = rows.slice(0, queuePageSize).map(row => {
+    postgresControlId(row.requestId);
+    postgresControlId(row.intentId);
+    return { requestId: row.requestId, intentId: row.intentId, claimedAt: row.claimedAt,
+      uncertaintyRecordedAt: row.uncertaintyRecordedAt, cancellationRequestedAt: row.cancellationRequestedAt };
+  });
+  return { claims, nextAfterRequestId: rows.length > queuePageSize ? claims[queuePageSize - 1].requestId : null };
+}
+
 // This read remains available for recovery after expiry, stop, retirement or source drift.
 export async function inspectPostgresRead(access: ControlAccess, requestId: string) {
   postgresControlId(requestId);
@@ -430,6 +461,7 @@ export async function postgresControlCommand(access: ControlAccess, command: str
     case "request": { const d = fields(["requestId", "releaseId", "action"]); return requestPostgresRead(access, d as Parameters<typeof requestPostgresRead>[1]); }
     case "approve-read": { const d = fields(["requestId", "releaseId", "sourceId", "requesterId", "reviewedAction"]); return approvePostgresRead(access, d as Parameters<typeof approvePostgresRead>[1]); }
     case "inspect": return inspectPostgresRead(access, fields(["requestId"]).requestId as string);
+    case "unresolved-claims": return listUnresolvedPostgresClaims(access, input);
     case "export-evidence": return exportPostgresEvidence(access, fields(["requestId"]).requestId as string);
     case "export-denial": return exportPostgresDenialEvidence(access, fields(["attemptId"]).attemptId as string);
     case "stop": return stopPostgresRead(access, fields(["requestId"]).requestId as string);

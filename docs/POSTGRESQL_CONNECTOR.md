@@ -973,6 +973,18 @@ Inspection returns the authoritative persisted state even if its write response
 was lost. It never recovers or stores query values. Terminal recording is an
 internal provider-observation API, not a REST/MCP command or caller assertion.
 
+After a restart, the original source owner with a current tenant owner role
+can call `unresolved-claims` (session MCP: `postgresql_unresolved_claims`)
+with `{}` to locate claims without a confirmed terminal outcome. This includes
+in-flight reads, not just crashes. Each live page returns up to 25 `claims`
+in ascending request ID order. Pass a non-null `nextAfterRequestId` as
+`afterRequestId` to continue; restart to catch earlier IDs added during paging.
+Use `requestId` and `intentId` to correlate `inspect` and `export-evidence`.
+The other fields are `claimedAt`, `uncertaintyRecordedAt` (null unless an
+explicit uncertain observation was stored) and `cancellationRequestedAt`
+(null if not requested). Retirement, requester deactivation and cancellation
+requests do not close a claim. Listing does not retry, settle or reclaim it.
+
 Statement and lock timeouts are server controls; the connection deadline bounds
 driver work. These are **not** billed-cost, scanned-row, memory or whole-transaction
 resource guarantees. A one-row aggregate can scan many rows. No optimizer-cost-to-

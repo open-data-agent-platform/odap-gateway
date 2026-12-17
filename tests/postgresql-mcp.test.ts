@@ -14,7 +14,7 @@ import { connectPostgresMcpFixture } from "./fixtures/postgresql-mcp";
 import { postgresHttpRequest } from "./fixtures/postgresql-http";
 import { postgresBarrier, postgresDefinition } from "./fixtures/postgresql";
 import { revokePostgresDelegation } from "../lib/postgresql-agent";
-import { claimPostgresRead, preparePostgresDispatch, proposePostgresRevision, requestPostgresRead,
+import { claimPostgresRead, observePostgresRead, preparePostgresDispatch, proposePostgresRevision, requestPostgresRead,
   withdrawPostgresRevision } from "../lib/postgresql-control";
 import { verifyPostgresEvidence } from "../lib/postgresql-evidence";
 import { verifyPostgresDenialEvidence } from "../lib/postgresql-denial-evidence";
@@ -89,6 +89,44 @@ it.each([false, true])("exports a current-owner snapshot through the official MC
   expect(result.isError).toBe(false); const bundle = JSON.parse(text(result));
   expect(await verifyPostgresEvidence(bundle.json, { tenantId: "tenant-a", requestId: "request", intentId: "intent" }, bundle.digest))
     .toMatchObject({ consistent: true, state: "observation-required", providerVerified: false });
+  expect(resolve).not.toHaveBeenCalled();
+});
+it.each([false, true])("recovers paged PostgreSQL claims and exports evidence after reopening the ledger (modern=%s)", async modern => {
+  const file = join(directory, "recovery.db");
+  initializePostgresLocalFixture(file);
+  const original = openPostgresSqliteControl(file);
+  const ids = Array.from({ length: 26 }, (_, i) => "q" + String(i).padStart(2, "0"));
+  try {
+    await seedPostgresControl(original.db, undefined, ids.length);
+    await publishPostgresFixture(original.db);
+    const access = pgAccess(original.db);
+    for (const id of [...ids].reverse()) {
+      await approvePostgresFixture(original.db, id);
+      const { row } = await preparePostgresDispatch(access, id);
+      expect(await claimPostgresRead(access, row, "intent-" + id)).toBe(true);
+    }
+  } finally { original.close(); }
+  await host.close(); store.close();
+  store = openPostgresSqliteControl(file);
+  host = await startPostgresHttpHost({ origin, port: 0, env: { DB: store.db, AUTH_COOKIE_SECRET: secret }, resolve });
+  const ownerCookie = SESSION_COOKIE + "=" + await signAuthPayload({ provider: "google", providerId: "owner",
+    email: "synthetic@example.test", name: "Synthetic", expiresAt: Date.now() + 600000 }, secret);
+  const owner = (await client(false, modern, "tenant-a", { Origin: origin, Cookie: ownerCookie })).client;
+  const queue = (args: Record<string, string>) => owner.callTool({ name: "postgresql_unresolved_claims", arguments: args });
+  const first = JSON.parse(text(await queue({})));
+  expect(first.claims.map((c: { requestId: string }) => c.requestId)).toEqual(ids.slice(0, 25));
+  expect(first.nextAfterRequestId).toBe("q24");
+  await observePostgresRead(pgAccess(store.db), "q24", "intent-q24", "succeeded");
+  const next = { afterRequestId: first.nextAfterRequestId };
+  const last = JSON.parse(text(await queue(next)));
+  expect(last).toMatchObject({ claims: [{ requestId: "q25", intentId: "intent-q25" }], nextAfterRequestId: null });
+  const { requestId, intentId } = last.claims[0];
+  const result = await owner.callTool({ name: "postgresql_export_evidence", arguments: { requestId } });
+  const bundle = JSON.parse(text(result));
+  expect(await verifyPostgresEvidence(bundle.json, { tenantId: "tenant-a", requestId, intentId }, bundle.digest))
+    .toMatchObject({ consistent: true, state: "observation-required", providerVerified: false });
+  await pgRun(store.db, "UPDATE control_memberships SET role='reader' WHERE principal_id='google:owner'");
+  expect((await queue(next)).isError).toBe(true);
   expect(resolve).not.toHaveBeenCalled();
 });
 it.each([false, true])("discovers and approves pending reads through the official owner client (modern=%s)", async modern => {

@@ -9,8 +9,9 @@ import { approvePostgresFixture, approvePostgresRevisionFixture, pgAccess, pgAct
   publishPostgresFixture, seedPostgresControl } from "./fixtures/postgresql-control";
 import { approveSemanticRevision, proposeSemanticRevision, recordSemanticValidation } from "../lib/semantic-candidate-storage";
 import metric from "./fixtures/revenue-metric.json";
-import { claimPostgresRead, postgresControlCommand, preparePostgresDispatch, proposePostgresRevision,
+import { claimPostgresRead, observePostgresRead, postgresControlCommand, preparePostgresDispatch, proposePostgresRevision,
   validatePostgresRevision } from "../lib/postgresql-control";
+import { recordPostgresFailure } from "../lib/postgresql-terminal";
 import { approvePostgresAgentFixture, enrollPostgresAgent } from "./fixtures/postgresql-agent";
 import { delegatePostgresRead, revokePostgresDelegation } from "../lib/postgresql-agent";
 import { postgresBarrier, postgresDefinition } from "./fixtures/postgresql";
@@ -37,6 +38,67 @@ describe("authenticated PostgreSQL REST/MCP host hook", { timeout: 30000 }, () =
     await seedPostgresControl(db()); await publishPostgresFixture(db());
   });
   afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  it.each([false, true])("finds unresolved PostgreSQL claims after retirement without replaying them (MCP=%s)", async mcp => {
+    const database = db(), access = pgAccess(database);
+    const queue = async (principal = "owner", tenant = "tenant-a") => {
+      const response = await call("unresolved-claims", {}, principal, tenant, mcp);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      const body = await response.json();
+      expect(mcp ? body.result.isError : body.ok).toBe(!mcp);
+      return mcp ? JSON.parse(body.result.content[0].text) : body.result;
+    };
+    const empty = { claims: [], nextAfterRequestId: null };
+    await approvePostgresFixture(database, "unknown");
+    expect(await queue()).toEqual(empty);
+    for (const requestId of ["unknown", "interrupted"]) {
+      if (requestId === "interrupted") await approvePostgresFixture(database, requestId);
+      const { row } = await preparePostgresDispatch(access, requestId);
+      expect(await claimPostgresRead(access, row, "intent-" + requestId)).toBe(true);
+    }
+    expect(await observePostgresRead(access, "unknown", "intent-unknown", "observation-required")).toBe(true);
+    expect((await call("cancel", { requestId: "unknown" })).ok).toBe(true);
+    expect((await call("retire", { releaseId: "release", reason: "private" }, "owner")).ok).toBe(true);
+    await pgRun(database, "UPDATE postgresql_source_heads SET active=0");
+    await pgRun(database, "UPDATE control_memberships SET active=0 WHERE principal_id='google:reader'");
+    const usage = () => database.prepare(`SELECT unresolved_claims,(SELECT count(*) FROM control_object_events) AS events
+      FROM postgresql_resource_usage`).bind().first();
+    const before = await usage();
+    expect(before).toMatchObject({ unresolved_claims: 2 });
+    expect(await queue()).toEqual({ claims: [
+      { requestId: "interrupted", intentId: "intent-interrupted", claimedAt: expect.any(String),
+        uncertaintyRecordedAt: null, cancellationRequestedAt: null },
+      { requestId: "unknown", intentId: "intent-unknown", claimedAt: expect.any(String),
+        uncertaintyRecordedAt: expect.any(String), cancellationRequestedAt: expect.any(String) },
+    ], nextAfterRequestId: null });
+    expect(await queue("other-owner")).toEqual(empty);
+    expect(await queue("owner", "tenant-b")).toEqual(empty);
+    expect(await usage()).toEqual(before);
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it("removes only confirmed terminal PostgreSQL claims and denies caller status or scope", async () => {
+    const database = db(), access = pgAccess(database), owner = pgAccess(database, "owner");
+    const pending = (input: unknown) => postgresControlCommand(owner, "unresolved-claims", input);
+    for (const requestId of ["failed", "succeeded"]) {
+      await approvePostgresFixture(database, requestId);
+      const { row } = await preparePostgresDispatch(access, requestId);
+      await claimPostgresRead(access, row, requestId);
+      if (requestId === "failed") await recordPostgresFailure(access, requestId, requestId, row.statement_digest, "57014");
+      else await observePostgresRead(access, requestId, requestId, "succeeded");
+    }
+    expect(await pending({})).toEqual({ claims: [], nextAfterRequestId: null });
+    for (const args of [{ afterRequestId: "" }, { afterRequestId: "a/b" }, { ownerId: "google:owner" },
+      { afterRequestId: "a", outcome: "succeeded" }, { tenantId: "tenant-b" }]) {
+      await expect(pending(args)).rejects.toThrow();
+      expect((await call("unresolved-claims", args, "owner")).ok).toBe(false);
+    }
+    for (const user of ["reader", "reviewer"]) expect((await call("unresolved-claims", {}, user)).ok).toBe(false);
+    await pgRun(database, "UPDATE control_memberships SET active=0 WHERE principal_id='google:owner'");
+    await expect(pending({ afterRequestId: "z" })).rejects.toThrow();
+    expect(resolver).not.toHaveBeenCalled();
+  });
 
   it.each([false, true])("limits the read approval queue to the designated PostgreSQL owner (MCP=%s)", async mcp => {
     const database = db();
@@ -405,7 +467,9 @@ describe("authenticated PostgreSQL REST/MCP host hook", { timeout: 30000 }, () =
       headers: { Origin: "https://gateway.test", "Content-Type": "application/json", Cookie: await cookie("reader") },
       body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }) }));
     const body = await response.json();
-    expect(body.result.tools).toHaveLength(22);
+    expect(body.result.tools).toHaveLength(23);
+    expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_unresolved_claims").inputSchema)
+      .toEqual({ type: "object", properties: { afterRequestId: { type: "string" } }, required: [], additionalProperties: false });
     expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_approval_queue").inputSchema)
       .toEqual({ type: "object", properties: { afterRequestId: { type: "string" } }, required: [], additionalProperties: false });
     expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_review_queue").inputSchema)
