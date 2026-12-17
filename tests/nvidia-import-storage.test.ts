@@ -6,7 +6,7 @@ import { prepareNvidiaSemanticImport, recordNvidiaSemanticProposal } from "../li
 import { readSemanticReview } from "../lib/semantic-review";
 import { approveSemanticRevision, promoteSemanticRevision } from "../lib/semantic-candidate-storage";
 import { jobDatabase, jobSqlite } from "./fixtures/job-sqlite";
-import { nvidiaMapping } from "./fixtures/nvidia-import";
+import { nvidiaMapping, nvidiaReviewMapping } from "./fixtures/nvidia-import";
 import source from "./fixtures/nvidia-sql-attribute.json";
 
 let dir: string;
@@ -40,6 +40,30 @@ describe("NVIDIA import uses existing tenant candidate admission", () => {
       reviewedDigest: "sha256:" + "0".repeat(64), evidenceRef: staged.proposal.provenanceRef })).rejects.toThrow();
     await expect(promoteSemanticRevision(owner, { approvalId: "cannot-skip-review", revisionId: staged.proposal.revisionId,
       releaseId: "cannot-auto-release" })).rejects.toThrow();
+  });
+
+  it("keeps incompatible evidence available for inspection but blocks candidate insertion", async () => {
+    const data = { ...source.data, review_status: "incompatible", certified: false };
+    const staged = await prepareNvidiaSemanticImport(JSON.stringify({ data }), JSON.stringify(nvidiaReviewMapping()));
+    const trapped = { ...reviewer, db: { ...db, prepare() { throw new Error("Unexpected storage access"); } } };
+    await expect(recordNvidiaSemanticProposal(trapped, JSON.stringify(staged), staged.evidenceDigest))
+      .rejects.toThrow("Incompatible upstream review");
+  });
+
+  it("requires a fresh local revision when a certified untracked attribute becomes current", async () => {
+    const stage = (review_status: string, revisionId: string) => prepareNvidiaSemanticImport(
+      JSON.stringify({ data: { ...source.data, review_status } }), JSON.stringify({ ...nvidiaReviewMapping(), revisionId }));
+    const record = (item: Awaited<ReturnType<typeof stage>>) =>
+      recordNvidiaSemanticProposal(reviewer, JSON.stringify(item), item.evidenceDigest);
+    const first = await stage("untracked", "first");
+    await record(first);
+    await expect(record(await stage("current", "first"))).rejects.toThrow();
+    await record(await stage("current", "second"));
+    for (const revision of ["first", "second"]) {
+      expect(await readSemanticReview(reviewer, revision)).toMatchObject({ state: "candidate", releaseId: null, approvalId: null });
+    }
+    expect(await sqlite("readonly-first", "SELECT provenance_ref FROM semantic_candidate_revisions WHERE tenant_id='t' AND id='first'"))
+      .toEqual({ provenance_ref: first.proposal.provenanceRef });
   });
 
   it("does not map an upstream owner or zone to a local permission", async () => {

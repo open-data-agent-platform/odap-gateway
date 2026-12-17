@@ -2,12 +2,55 @@ import { describe, expect, it, vi } from "vitest";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
 import { NVIDIA_IMPORT_LIMIT, prepareNvidiaSemanticImport, verifyNvidiaSemanticImport } from "../lib/nvidia-semantic-import";
 import source from "./fixtures/nvidia-sql-attribute.json";
-import { nvidiaMapping } from "./fixtures/nvidia-import";
+import { nvidiaMapping, nvidiaReviewMapping } from "./fixtures/nvidia-import";
 
 const stage = (response: unknown = source, mapping: unknown = nvidiaMapping()) =>
   prepareNvidiaSemanticImport(JSON.stringify(response), JSON.stringify(mapping));
 
 describe("version-pinned NVIDIA context import", () => {
+  it("preserves the legacy evidence digest and keeps the two detail shapes separate", async () => {
+    const legacy = await stage();
+    expect(legacy.evidenceDigest).toBe("sha256:c272727c73a57f435f7e338b40652b2c490af66f611586ec7a0dacc4bf2115dc");
+    expect(legacy.evidence).not.toHaveProperty("reviewStatus");
+    await expect(stage({ data: { ...source.data, review_status: "current" } })).rejects.toThrow();
+    await expect(stage(source, nvidiaReviewMapping())).rejects.toThrow("review status");
+  });
+
+  it.each([
+    ["current", true], ["untracked", true], ["pending", false], ["incompatible", false],
+  ] as const)("requires exact certification for review status %s", async (review_status, expected) => {
+    const importWith = (certified: unknown) => stage({ data: { ...source.data, review_status, certified } }, nvidiaReviewMapping());
+    const bundle = await importWith(expected);
+    expect(bundle.evidence).toMatchObject({ upstreamCommit: "8bb47f29a3d15696350af9fe6db515999c7e1366",
+      reviewStatus: review_status, certification: expected ? "upstream-certified" : "upstream-uncertified",
+      gatewayState: "candidate", authenticity: "operator-supplied-unverified" });
+    expect(await verifyNvidiaSemanticImport(JSON.stringify(bundle), bundle.evidenceDigest)).toEqual(bundle);
+    for (const invalid of [!expected, null, undefined, String(expected), Number(expected)]) {
+      await expect(importWith(invalid)).rejects.toThrow("certification");
+    }
+  });
+
+  it("rejects unknown review states and fields, even when certification looks valid", async () => {
+    for (const review_status of [null, true, "Current", "current ", "approved", ["current"], {}]) {
+      await expect(stage({ data: { ...source.data, review_status } }, nvidiaReviewMapping())).rejects.toThrow();
+    }
+    await expect(stage({ data: { ...source.data, review_status: "current", approved: true } }, nvidiaReviewMapping()))
+      .rejects.toThrow();
+  });
+
+  it("binds the upstream review and source even when certification and SQL are unchanged", async () => {
+    const data = { ...source.data, review_status: "untracked" };
+    const original = await stage({ data }, nvidiaReviewMapping());
+    for (const change of [{ review_status: "current" }, { source: null }]) {
+      const changed = await stage({ data: { ...data, ...change } }, nvidiaReviewMapping());
+      expect(changed.evidence.certification).toBe(original.evidence.certification);
+      expect(changed.proposal.provenanceRef).not.toBe(original.proposal.provenanceRef);
+      await expect(verifyNvidiaSemanticImport(JSON.stringify(changed), original.evidenceDigest)).rejects.toThrow("mismatch");
+    }
+    const forged = { ...original, evidence: { ...original.evidence, reviewStatus: "current" } };
+    await expect(verifyNvidiaSemanticImport(JSON.stringify(forged), original.evidenceDigest)).rejects.toThrow("mismatch");
+  });
+
   it.each([true, false, null, undefined])("maps upstream certification %s only to unverified candidate context", async certified => {
     const response = { data: { ...source.data, certified } };
     const bundle = await stage(response);

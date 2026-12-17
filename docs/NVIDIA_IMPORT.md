@@ -7,23 +7,49 @@ There is no public import endpoint or production import UI in this delivery.
 
 ## Pinned Upstream Boundary
 
-The supported source is the JSON response from `GET /sql-attributes/{attr_id}`
-at NVIDIA Auto Ontology commit
-`c447003f72a822301e927196a4ecb5b597c308d5`. Other commit values are rejected;
-upgrades require compatibility review and new fixtures, not a moving `main` pin.
+Use the JSON response from `GET /sql-attributes/{attr_id}`. The mapping's
+`upstreamCommit` selects one of two exact revisions. There is no version
+inference, fallback to an older schema, or support for a moving `main` pin.
 
-Primary references at that commit:
+### Stored certification: `c447003f72a822301e927196a4ecb5b597c308d5`
 
 - [SQL attribute model](https://github.com/NVIDIA/auto-ontology/blob/c447003f72a822301e927196a4ecb5b597c308d5/auto_ontology/server/models.py)
 - [Read and edit endpoints](https://github.com/NVIDIA/auto-ontology/blob/c447003f72a822301e927196a4ecb5b597c308d5/auto_ontology/server/sql_attributes/router.py)
 - [Persistence and certification fields](https://github.com/NVIDIA/auto-ontology/blob/c447003f72a822301e927196a4ecb5b597c308d5/auto_ontology/dal/sql_attributes.py)
 - [Model interchange schema](https://github.com/NVIDIA/auto-ontology/blob/c447003f72a822301e927196a4ecb5b597c308d5/auto_ontology/server/model_interchange/schemas.py)
 
-The YAML model interchange does not carry SQL attribute certification. This
-adapter deliberately uses the detail-response envelope instead. A `certified`
-boolean maps to `upstream-certified` or `upstream-uncertified`; null or absent
-maps to `upstream-unknown`. Strings and numbers are not coerced to booleans.
-All three states remain **unverified upstream claims**, never Gateway approval.
+The original 19 fields include a nullable `source` label and the stored
+`certified` flag. True and false map to `upstream-certified` and
+`upstream-uncertified`; null or absent maps to `upstream-unknown`. This
+revision rejects `review_status`. Old bundles retain their evidence digest.
+
+### Review-aware detail: `8bb47f29a3d15696350af9fe6db515999c7e1366`
+
+The [route](https://github.com/NVIDIA/auto-ontology/blob/8bb47f29a3d15696350af9fe6db515999c7e1366/auto_ontology/server/sql_attributes/router.py#L73-L82)
+still wraps one object in `data`. The [model](https://github.com/NVIDIA/auto-ontology/blob/8bb47f29a3d15696350af9fe6db515999c7e1366/auto_ontology/server/models.py#L741-L769)
+adds one field, `review_status`. The [detail query](https://github.com/NVIDIA/auto-ontology/blob/8bb47f29a3d15696350af9fe6db515999c7e1366/auto_ontology/dal/sql_attributes.py#L198-L201)
+derives the certification flag from the [review state](https://github.com/NVIDIA/auto-ontology/blob/8bb47f29a3d15696350af9fe6db515999c7e1366/auto_ontology/dal/sql_attribute_reviews.py#L306-L327).
+In particular, **true does not establish that a review exists**.
+
+| `review_status` | Required `certified` | Interpretation of the upstream claim |
+| --- | --- | --- |
+| `current` | true | Review matches the expression. |
+| `untracked` | true | No review record. |
+| `pending` | false | Not certified or the expression changed. |
+| `incompatible` | false | Matching review flagged incompatibility. |
+
+Although the shared model permits nulls, this adapter accepts only complete
+detail pairs from the table. Missing, mistyped, unknown or contradictory
+values fail before staging. The bundle retains `evidence.reviewStatus`
+separately from certification. An incompatible export can be staged for
+inspection, but `recordNvidiaSemanticProposal` refuses to insert it.
+All other states are **unverified context**, never Gateway approval.
+
+Both revisions preserve the nullable [source label](https://github.com/NVIDIA/auto-ontology/blob/8bb47f29a3d15696350af9fe6db515999c7e1366/auto_ontology/dal/sql_attributes.py#L137-L146)
+in the original text. It is not the operator's `sourceInstance` or proof of
+origin. Neither [YAML interchange](https://github.com/NVIDIA/auto-ontology/blob/8bb47f29a3d15696350af9fe6db515999c7e1366/auto_ontology/server/model_interchange/schemas.py#L164-L177)
+nor a list response is a substitute: source grouping alone cannot recover
+the detail certification and review state.
 
 The compatibility fixture in `tests/fixtures/nvidia-sql-attribute.json` was
 authored synthetically against these fields. It is not a real upstream export,
@@ -76,6 +102,9 @@ metadata, owner, zones, tags and timestamps) and its SHA-256 digest. A second
 digest binds that source, the certification mapping and the entire local
 mapping. The proposal's `provenanceRef` refers to this complete evidence digest.
 Changing any of these requires a new pin and a new candidate revision.
+For example, when moving from `untracked` to `current`, capture a fresh
+response and update the mapping's capture time and revision ID. Do not
+reuse an earlier approval just because the SQL and certification match.
 
 The explicit metric definition is **not inferred from upstream SQL**. Staging
 only checks its envelope and tenant binding, not SQL equivalence, catalog

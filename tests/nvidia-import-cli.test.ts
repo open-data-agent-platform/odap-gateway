@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { NVIDIA_IMPORT_LIMIT, verifyNvidiaSemanticImport } from "../lib/nvidia-semantic-import";
-import { nvidiaMapping } from "./fixtures/nvidia-import";
+import { nvidiaMapping, nvidiaReviewMapping } from "./fixtures/nvidia-import";
 
 const exec = promisify(execFile);
 const source = resolve("tests/fixtures/nvidia-sql-attribute.json");
@@ -29,6 +29,22 @@ describe("offline NVIDIA import command", () => {
     expect(report).toEqual({ status: "staged-only", evidenceDigest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/) });
     const bundle = await verifyNvidiaSemanticImport(await readFile(output, "utf8"), report.evidenceDigest);
     expect(bundle.evidence.sourceJson).toBe(await readFile(source, "utf8"));
+  });
+
+  it("stages review-aware input only with its matching pin and consistent status", async () => {
+    const input = join(dir, "review.json"), config = join(dir, "review-map.json"), output = join(dir, "review-bundle.json");
+    const { data } = JSON.parse(await readFile(source, "utf8"));
+    await writeFile(config, JSON.stringify(nvidiaReviewMapping()));
+    await writeFile(input, JSON.stringify({ data: { ...data, review_status: "pending" } }));
+    await expect(invoke(input, config, output)).rejects.toMatchObject({ code: 1, stdout: "" });
+    await writeFile(input, JSON.stringify({ data: { ...data, review_status: "untracked" } }));
+    await expect(invoke(input, mapping, output)).rejects.toMatchObject({ code: 1, stdout: "" });
+    await expect(readFile(output)).rejects.toMatchObject({ code: "ENOENT" });
+    const { stdout } = await invoke(input, config, output);
+    const report = JSON.parse(stdout);
+    expect(report).toEqual({ status: "staged-only", evidenceDigest: expect.any(String) });
+    const bundle = await verifyNvidiaSemanticImport(await readFile(output, "utf8"), report.evidenceDigest);
+    expect(bundle.evidence.reviewStatus).toBe("untracked");
   });
 
   it("never overwrites an existing output or an input file", async () => {
