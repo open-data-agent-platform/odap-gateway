@@ -2,7 +2,8 @@ import type { AuthEnv } from "../../lib/auth";
 import type { AdminStorageEnv } from "../../lib/admin-store";
 import { authorizeControlRequest } from "../../lib/control-storage";
 import { commandRequestError, exactFields, routeId } from "../../lib/control-command-request";
-import { approvePostgresAgentRead, listPostgresApprovalQueue, postgresControlCommand, PostgresControlDenied } from "../../lib/postgresql-control";
+import { approvePostgresAgentRead, listPostgresApprovalQueue, listUnclaimedPostgresGrants,
+  postgresControlCommand, PostgresControlDenied } from "../../lib/postgresql-control";
 import { readBoundedRequestJson } from "../../lib/request-json";
 import { executeGovernedPostgresRead, postgresAgentOperation, type PostgresConnectionResolver } from "./control";
 import { delegatePostgresRead, postgresAgentAudience, postgresAgentChallenges, revokePostgresDelegation } from "../../lib/postgresql-agent";
@@ -11,6 +12,7 @@ import { postgresHostAdmission, PostgresHostBusy } from "./admission";
 const queueFields = {
   "review-queue": ["afterRevisionId"],
   "approval-queue": ["afterRequestId"],
+  "unclaimed-grants": ["afterRequestId"],
   "unresolved-claims": ["afterRequestId"],
   "terminal-claims": ["afterRequestId"],
   "denial-history": ["beforeAttemptId"],
@@ -106,6 +108,7 @@ export function createPostgresGateway(options: {
           throw new PostgresControlDenied();
         }
         if (name === "approval-queue") return listPostgresApprovalQueue(auth.access, origin, args);
+        if (name === "unclaimed-grants") return listUnclaimedPostgresGrants(auth.access, origin, args);
         if (name === "delegate") return delegatePostgresRead(auth.access, origin, args as Parameters<typeof delegatePostgresRead>[2]);
         if (name === "revoke-delegation") return revokePostgresDelegation(auth.access, origin, args.delegationId as string);
         if (name === "agent-challenges") return postgresAgentChallenges(auth.access, origin, args.delegationId as string);

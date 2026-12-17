@@ -740,6 +740,22 @@ inside a configuration resolver.
    Use `inspect` with the returned request ID to review the exact action,
    requester and any delegation before `approve-read` or `approve-agent-read`.
    The queue neither grants approval nor reserves capacity.
+
+   After approval, the same owner can find outstanding grants with
+   `unclaimed-grants` (session MCP: `postgresql_unclaimed_grants`). Start
+   with `{}` and use the same live request ID pagination as above. Each
+   `grants` entry contains just `requestId`, `contractId`, `mode` (session or
+   agent) and `expiresAt` (the earlier of approval and delegation expiry).
+   Claimed, stopped, expired or revoked grants and retired releases are
+   excluded. Delegations must match this host and retain an active key.
+
+   A temporarily inactive requester or source and unavailable quota do not
+   hide a grant from its owner. **Listing is not execution authorization.**
+   Use `inspect` to confirm the request and contract before calling `stop`
+   with the request ID. A claim can win between listing and stopping. Check
+   `inspect` again: only `stopped-before-claim` confirms a pre-dispatch stop.
+   If a claim already exists, follow the recovery path below; do not retry.
+
 3. `execute` resolves the bound host, preflights PostgreSQL, then atomically checks
    current tenant membership, source, owner, release, expiry, stop markers, contract
    state and quota. One unique claim consumes the contract and one read attempt,

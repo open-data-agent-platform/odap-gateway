@@ -101,7 +101,7 @@ it.each([false, true])("exports a current-owner snapshot through the official MC
     .toMatchObject({ consistent: true, state: "observation-required", providerVerified: false });
   expect(resolve).not.toHaveBeenCalled();
 });
-async function reopenClaims(modern: boolean, terminal: boolean) {
+async function reopenReads(modern: boolean, stage: "approved" | "claimed" | "terminal") {
   const file = join(directory, "recovery.db");
   initializePostgresLocalFixture(file);
   const original = openPostgresSqliteControl(file);
@@ -112,10 +112,11 @@ async function reopenClaims(modern: boolean, terminal: boolean) {
     const access = pgAccess(original.db);
     for (const id of [...ids].reverse()) {
       await approvePostgresFixture(original.db, id);
+      if (stage === "approved") continue;
       const { row } = await preparePostgresDispatch(access, id);
       const intent = "intent-" + id;
       expect(await claimPostgresRead(access, row, intent)).toBe(true);
-      if (!terminal) continue;
+      if (stage !== "terminal") continue;
       if (id === "q25") expect(await recordPostgresFailure(access, id, intent, row.statement_digest, "57014")).toBe(true);
       else expect(await observePostgresRead(access, id, intent, "succeeded")).toBe(true);
     }
@@ -128,8 +129,32 @@ async function reopenClaims(modern: boolean, terminal: boolean) {
   const owner = (await client(false, modern, "tenant-a", { Origin: origin, Cookie: ownerCookie })).client;
   return { owner, ids };
 }
+it.each([false, true])("finds and stops paged unclaimed grants after restart through official MCP (modern=%s)", async modern => {
+  const { owner, ids } = await reopenReads(modern, "approved");
+  const page = (args: Record<string, string>) => owner.callTool({ name: "postgresql_unclaimed_grants", arguments: args });
+  const result = await page({});
+  expect(result.isError).toBe(false);
+  const first = JSON.parse(text(result));
+  expect(first.grants.map((g: { requestId: string }) => g.requestId)).toEqual(ids.slice(0, 25));
+  expect(first.nextAfterRequestId).toBe("q24");
+  const { requestId, contractId, expiresAt } = first.grants[24];
+  const inspect = async () => JSON.parse(text(await owner.callTool({ name: "postgresql_inspect", arguments: { requestId } })));
+  expect(await inspect()).toMatchObject({ state: "not-submitted", contract_id: contractId, expires_at: expiresAt });
+  const access = pgAccess(store.db), { row } = await preparePostgresDispatch(access, requestId);
+  const stop = await owner.callTool({ name: "postgresql_stop", arguments: { requestId } });
+  expect(JSON.parse(text(stop))).toMatchObject({ status: "future-claim-blocked", cancellationConfirmed: false });
+  expect(await claimPostgresRead(access, row, "late-attempt")).toBe(false);
+  expect(await inspect()).toMatchObject({ state: "stopped-before-claim", used_attempts: 0, receiptIds: [] });
+  const next = { afterRequestId: first.nextAfterRequestId };
+  expect(JSON.parse(text(await page(next)))).toMatchObject({ grants: [{ requestId: "q25" }], nextAfterRequestId: null });
+  const remaining = JSON.parse(text(await page({})));
+  expect(remaining.grants.map((g: { requestId: string }) => g.requestId)).toEqual(ids.filter(id => id !== requestId));
+  await pgRun(store.db, "UPDATE control_memberships SET role='reviewer' WHERE principal_id='google:owner'");
+  expect((await page(next)).isError).toBe(true);
+  expect(resolve).not.toHaveBeenCalled();
+});
 it.each([false, true])("recovers paged PostgreSQL claims and exports evidence after reopening the ledger (modern=%s)", async modern => {
-  const { owner, ids } = await reopenClaims(modern, false);
+  const { owner, ids } = await reopenReads(modern, "claimed");
   const queue = (args: Record<string, string>) => owner.callTool({ name: "postgresql_unresolved_claims", arguments: args });
   const first = JSON.parse(text(await queue({})));
   expect(first.claims.map((c: { requestId: string }) => c.requestId)).toEqual(ids.slice(0, 25));
@@ -148,7 +173,7 @@ it.each([false, true])("recovers paged PostgreSQL claims and exports evidence af
   expect(resolve).not.toHaveBeenCalled();
 });
 it.each([false, true])("discovers paged terminal claims and verifies both outcomes through official MCP (modern=%s)", async modern => {
-  const { owner, ids } = await reopenClaims(modern, true);
+  const { owner, ids } = await reopenReads(modern, "terminal");
   const page = (args: Record<string, string>) => owner.callTool({ name: "postgresql_terminal_claims", arguments: args });
   const first = JSON.parse(text(await page({})));
   expect(first.claims.map((c: { requestId: string }) => c.requestId)).toEqual(ids.slice(0, 25));

@@ -2,7 +2,7 @@ import { expect, it, vi } from "vitest";
 import type { D1Database } from "../../lib/d1";
 import { canonicalControlJson, isApprovalContract } from "../../lib/control-objects";
 import { approvePostgresAgentRead, approvePostgresRead, claimPostgresRead, inspectPostgresRead, observePostgresRead,
-  preparePostgresDispatch, requestPostgresRead, stopPostgresRead } from "../../lib/postgresql-control";
+  listUnclaimedPostgresGrants, preparePostgresDispatch, requestPostgresRead, stopPostgresRead } from "../../lib/postgresql-control";
 import { delegatePostgresRead, inspectPostgresAgent, postgresAgentChallenges, revokePostgresDelegation,
   verifyPostgresAgent, type PostgresAgentProof } from "../../lib/postgresql-agent";
 import { retireSemanticRelease } from "../../lib/semantic-candidate-storage";
@@ -20,6 +20,15 @@ export function postgresAgentCases(getDb: () => D1Database) {
     expect(value).toMatchObject({ principalId: "google:reader", agentId: "agent-one", expiresAt: a.challenges.expiresAt });
     const approval = await db.prepare("SELECT expires_at FROM postgresql_read_approvals WHERE tenant_id='tenant-a' AND request_id='agent-request'").bind().first<{ expires_at: string }>();
     expect(approval!.expires_at > a.challenges.expiresAt).toBe(true);
+    const owner = pgAccess(db, "owner"), empty = { grants: [], nextAfterRequestId: null };
+    expect(await listUnclaimedPostgresGrants(owner, pgAgentOrigin, {})).toEqual({ grants: [
+      { requestId: "agent-request", contractId: a.contractId, mode: "agent", expiresAt: a.challenges.expiresAt },
+    ], nextAfterRequestId: null });
+    expect(await listUnclaimedPostgresGrants(owner, "https://other.test", {})).toEqual(empty);
+    // The delegation expires before the approval and must end discovery first.
+    const atExpiry = { prepare: (sql: string) => db.prepare(sql.replaceAll("'now'",
+      "(SELECT expires_at FROM postgresql_agent_delegations WHERE tenant_id='tenant-a' AND request_id='agent-request')")) };
+    expect(await listUnclaimedPostgresGrants(pgAccess(atExpiry, "owner"), pgAgentOrigin, {})).toEqual(empty);
     expect(await inspectPostgresRead(pgAccess(db), "agent-request")).toMatchObject({ expires_at: a.challenges.expiresAt });
     const v = await verify(db, a), { row } = await preparePostgresDispatch(v.access, "agent-request", v.proof);
     expect(await claimPostgresRead(v.access, row, "attempt", v.proof)).toBe(true);
@@ -60,6 +69,11 @@ export function postgresAgentCases(getDb: () => D1Database) {
     else if (change === "stop") await stopPostgresRead(pgAccess(db), "agent-request");
     else if (change === "retire") await retireSemanticRelease(pgAccess(db, "owner"), "release", "synthetic");
     else await pgRun(db, "UPDATE contract_lifecycle SET state='revoked' WHERE tenant_id='tenant-a' AND contract_id=?", [a.contractId]);
+    const grants = listUnclaimedPostgresGrants(pgAccess(db, "owner"), pgAgentOrigin, {});
+    if (change === "owner") await expect(grants).rejects.toThrow();
+    else if (change === "requester" || change === "source") {
+      expect((await grants).grants.map(g => g.requestId)).toEqual(["agent-request"]);
+    } else expect(await grants).toEqual({ grants: [], nextAfterRequestId: null });
     expect(await claimPostgresRead(v.access, row, "attempt", v.proof)).toBe(false);
     expect(await db.prepare("SELECT count(*) AS n FROM postgresql_read_claims").bind().first()).toEqual({ n: 0 });
   });

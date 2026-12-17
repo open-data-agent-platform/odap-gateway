@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import type { D1Database } from "../../lib/d1";
 import { isApprovalContract, isEvidenceReceipt } from "../../lib/control-objects";
-import { approvePostgresRead, claimPostgresRead, inspectPostgresRead, observePostgresRead, preparePostgresDispatch,
+import { approvePostgresRead, claimPostgresRead, inspectPostgresRead, listUnclaimedPostgresGrants, observePostgresRead, preparePostgresDispatch,
   proposePostgresRevision, requestPostgresRead, stopPostgresRead } from "../../lib/postgresql-control";
 import { retireSemanticRelease } from "../../lib/semantic-candidate-storage";
 import { pgAccess, pgAction, pgRun, publishPostgresFixture, approvePostgresFixture } from "./postgresql-control";
@@ -12,13 +12,21 @@ export function postgresControlCases(getDb: () => D1Database) {
   const count = (table: string) => db().prepare(`SELECT count(*) AS n FROM ${table}`).bind().first<{ n: number }>();
   const prepared = () => preparePostgresDispatch(pgAccess(db()), "request");
   const start = async () => { await publishPostgresFixture(db()); await approvePostgresFixture(db()); };
+  const grants = (database = db()) => listUnclaimedPostgresGrants(pgAccess(database, "owner"), "https://gateway.test", {});
 
   it("publishes only reviewed semantics, issues a bound contract and records an immutable receipt chain", async () => {
     await start();
     const { row } = await prepared();
     const contract = await db().prepare("SELECT payload FROM approval_contracts WHERE id=?").bind(row.contract_id).first<{ payload: string }>();
     expect(isApprovalContract(JSON.parse(contract!.payload))).toBe(true);
+    expect(await grants()).toEqual({ grants: [{ requestId: "request", contractId: row.contract_id, mode: "session",
+      expiresAt: row.expires_at }], nextAfterRequestId: null });
+    // Freeze only the read clock at this fixture's exact approval expiry.
+    const atExpiry = { prepare: (sql: string) => db().prepare(sql.replaceAll("'now'",
+      "(SELECT expires_at FROM postgresql_read_approvals WHERE tenant_id='tenant-a' AND request_id='request')")) };
+    expect(await grants(atExpiry)).toEqual({ grants: [], nextAfterRequestId: null });
     expect(await claimPostgresRead(pgAccess(db()), row, "attempt")).toBe(true);
+    expect(await grants()).toEqual({ grants: [], nextAfterRequestId: null });
     expect(await observePostgresRead(pgAccess(db()), "request", "attempt", "succeeded")).toBe(true);
     const history = await inspectPostgresRead(pgAccess(db()), "request");
     expect(history).toMatchObject({ state: "succeeded", used_attempts: 1, budgetUnit: "read-attempt", monetaryCost: "unpriced" });
@@ -70,6 +78,10 @@ export function postgresControlCases(getDb: () => D1Database) {
     else if (change === "retired") await retireSemanticRelease(pgAccess(db(), "owner"), "release", "synthetic stop");
     else if (change === "stop") await stopPostgresRead(pgAccess(db()), "request");
     else await pgRun(db(), "UPDATE contract_lifecycle SET state='revoked' WHERE tenant_id='tenant-a'");
+    if (change === "owner") await expect(grants()).rejects.toThrow();
+    else if (change === "reader" || change === "head") {
+      expect((await grants()).grants.map(g => g.requestId)).toEqual(["request"]);
+    } else expect(await grants()).toEqual({ grants: [], nextAfterRequestId: null });
     expect(await claimPostgresRead(pgAccess(db()), row, "attempt")).toBe(false);
     expect(await count("postgresql_read_claims")).toEqual({ n: 0 });
     expect(await count("postgresql_read_observations")).toEqual({ n: 0 });
@@ -93,6 +105,7 @@ export function postgresControlCases(getDb: () => D1Database) {
       await observePostgresRead(pgAccess(db()), requestId, "attempt-" + requestId, "observation-required");
     }
     await approvePostgresFixture(db(), "request-3");
+    expect((await grants()).grants.map(g => g.requestId)).toEqual(["request-3"]);
     await expect(preparePostgresDispatch(pgAccess(db()), "request-3")).rejects.toThrow();
     expect(await inspectPostgresRead(pgAccess(db()), "request-3")).toMatchObject({ used_attempts: 2, limit_attempts: 2 });
   });

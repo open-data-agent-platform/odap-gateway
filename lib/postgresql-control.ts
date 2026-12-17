@@ -270,6 +270,45 @@ export async function listPostgresApprovalQueue(access: ControlAccess, origin: s
   return { requests, nextAfterRequestId: rows.length > queuePageSize ? requests[queuePageSize - 1].requestId : null };
 }
 
+export async function listUnclaimedPostgresGrants(access: ControlAccess, origin: string, input: unknown) {
+  const after = queueCursor(input, "afterRequestId");
+  // An owner can stop an outstanding grant even when the requester or source
+  // is temporarily inactive. Do not use the dispatch view or reserve capacity.
+  const result = await access.db.prepare(`WITH viewer AS (
+    SELECT tenant_id,principal_id FROM control_memberships
+    WHERE tenant_id=? AND principal_id=? AND active=1 AND role='owner'
+  ), outstanding AS (
+    SELECT a.request_id AS requestId,a.contract_id AS contractId,
+      CASE WHEN a.delegation_id IS NULL THEN 'session' ELSE 'agent' END AS mode,
+      CASE WHEN a.delegation_id IS NULL THEN a.expires_at ELSE min(a.expires_at,d.expires_at) END AS expiresAt
+    FROM viewer m JOIN postgresql_read_approvals a ON a.tenant_id=m.tenant_id AND a.approved_by=m.principal_id
+    JOIN postgresql_read_requests q ON q.tenant_id=a.tenant_id AND q.id=a.request_id
+    JOIN postgresql_source_versions s ON s.tenant_id=q.tenant_id AND s.id=q.source_id AND s.owner_id=m.principal_id
+    JOIN contract_lifecycle l ON l.tenant_id=a.tenant_id AND l.contract_id=a.contract_id AND l.state='authorized'
+    LEFT JOIN postgresql_agent_delegations d ON d.tenant_id=q.tenant_id AND d.request_id=q.id
+    WHERE a.request_id>? AND julianday(a.expires_at)>julianday('now')
+      AND NOT EXISTS(SELECT 1 FROM postgresql_read_claims c WHERE c.tenant_id=q.tenant_id AND c.request_id=q.id)
+      AND NOT EXISTS(SELECT 1 FROM postgresql_read_stops b WHERE b.tenant_id=q.tenant_id AND b.request_id=q.id)
+      AND NOT EXISTS(SELECT 1 FROM dispatch_retired_releases r WHERE r.tenant_id=q.tenant_id AND r.release_id=q.release_id)
+      AND ((a.delegation_id IS NULL AND d.id IS NULL) OR (d.id=a.delegation_id AND d.requester_id=q.requester_id
+        AND d.audience=? AND d.revoked_at IS NULL AND julianday(d.expires_at)>julianday('now')
+        AND EXISTS(SELECT 1 FROM agent_verification_keys k WHERE k.tenant_id=d.tenant_id
+          AND k.agent_id=d.agent_id AND k.key_id=d.key_id AND k.active=1)))
+    ORDER BY a.request_id LIMIT ?
+  )
+  SELECT outstanding.* FROM viewer LEFT JOIN outstanding ON 1 ORDER BY outstanding.requestId`)
+    .bind(access.tenantId, access.principalId, after, origin, queuePageSize + 1)
+    .all<{ requestId: string | null; contractId: string; mode: "session" | "agent"; expiresAt: string }>();
+  const rows = queueRows(result, "requestId");
+  const grants = rows.slice(0, queuePageSize).map(({ requestId, contractId, mode, expiresAt }) => {
+    postgresControlId(requestId);
+    postgresControlId(contractId);
+    if (!isControlTimestamp(expiresAt)) throw new PostgresControlDenied();
+    return { requestId, contractId, mode, expiresAt };
+  });
+  return { grants, nextAfterRequestId: rows.length > queuePageSize ? grants[queuePageSize - 1].requestId : null };
+}
+
 async function listPostgresDenials(access: ControlAccess, input: unknown) {
   const before = queueCursor(input, "beforeAttemptId");
   if (before && !postgresDenialAttempt.test(before)) throw new PostgresControlDenied();

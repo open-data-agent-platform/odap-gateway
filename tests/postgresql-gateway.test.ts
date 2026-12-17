@@ -39,6 +39,56 @@ describe("authenticated PostgreSQL REST/MCP host hook", { timeout: 30000 }, () =
   });
   afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
 
+  it.each([false, true])("locates unclaimed grants only for the PostgreSQL source owner (MCP=%s)", async mcp => {
+    const database = db(), access = pgAccess(database);
+    const page = async (principal = "owner", tenant = "tenant-a") => {
+      const response = await call("unclaimed-grants", {}, principal, tenant, mcp);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      const body = await response.json();
+      expect(mcp ? body.result.isError : body.ok).toBe(!mcp);
+      return mcp ? JSON.parse(body.result.content[0].text) : body.result;
+    };
+    const empty = { grants: [], nextAfterRequestId: null };
+    expect((await call("request", { requestId: "pending", releaseId: "release", action: pgAction })).ok).toBe(true);
+    expect(await page()).toEqual(empty);
+    const { contractId } = await approvePostgresFixture(database, "approved");
+    const { row } = await preparePostgresDispatch(access, "approved");
+    const counts = () => database.prepare(`SELECT (SELECT count(*) FROM control_object_events) AS events,
+      (SELECT count(*) FROM postgresql_read_claims) AS claims,(SELECT count(*) FROM postgresql_read_stops) AS stops`).bind().first();
+    const before = await counts();
+    expect(await page()).toEqual({ grants: [{ requestId: "approved", contractId, expiresAt: row.expires_at, mode: "session" }],
+      nextAfterRequestId: null });
+    expect(await page("other-owner")).toEqual(empty);
+    expect(await page("owner", "tenant-b")).toEqual(empty);
+    expect(await counts()).toEqual(before);
+    // A claim can win after listing. Stopping future claims does not undo it.
+    expect(await claimPostgresRead(access, row, "won")).toBe(true);
+    expect(await page()).toEqual(empty);
+    const stop = await call("stop", { requestId: "approved" }, "owner", "tenant-a", mcp);
+    const body = await stop.json();
+    expect(mcp ? JSON.parse(body.result.content[0].text) : body.result).toMatchObject({ cancellationConfirmed: false });
+    expect((await (await call("inspect", { requestId: "approved" }, "owner")).json()).result)
+      .toMatchObject({ state: "observation-required", intent_id: "won", used_attempts: 1 });
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it("rejects caller scope, invalid grant cursors and non-owner access", async () => {
+    for (const args of [{ afterRequestId: "" }, { afterRequestId: "a/b" }, { afterRequestId: null },
+      { afterRequestId: "a", limit: 200 }, { ownerId: "google:owner" }, { tenantId: "tenant-b" },
+      { audience: "https://other.test" }, { contractId: "private" }]) {
+      expect((await call("unclaimed-grants", args, "owner")).ok).toBe(false);
+    }
+    for (const user of ["reader", "reviewer"]) expect((await call("unclaimed-grants", {}, user)).ok).toBe(false);
+    const agent = await approvePostgresAgentFixture(db());
+    const page = async () => (await (await call("unclaimed-grants", {}, "owner")).json()).result;
+    expect(await page()).toEqual({ grants: [{ requestId: "agent-request", contractId: agent.contractId,
+      expiresAt: agent.expiresAt, mode: "agent" }], nextAfterRequestId: null });
+    await revokePostgresDelegation(pgAccess(db()), "https://gateway.test", agent.delegationId);
+    expect(await page()).toEqual({ grants: [], nextAfterRequestId: null });
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("finds unresolved PostgreSQL claims after retirement without replaying them (MCP=%s)", async mcp => {
     const database = db(), access = pgAccess(database);
     const queue = async (principal = "owner", tenant = "tenant-a") => {
@@ -543,7 +593,9 @@ describe("authenticated PostgreSQL REST/MCP host hook", { timeout: 30000 }, () =
       headers: { Origin: "https://gateway.test", "Content-Type": "application/json", Cookie: await cookie("reader") },
       body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }) }));
     const body = await response.json();
-    expect(body.result.tools).toHaveLength(25);
+    expect(body.result.tools).toHaveLength(26);
+    expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_unclaimed_grants").inputSchema)
+      .toEqual({ type: "object", properties: { afterRequestId: { type: "string" } }, required: [], additionalProperties: false });
     expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_terminal_claims").inputSchema)
       .toEqual({ type: "object", properties: { afterRequestId: { type: "string" } }, required: [], additionalProperties: false });
     expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_denial_history").inputSchema)
