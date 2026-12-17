@@ -1,12 +1,11 @@
 import { createHash } from "node:crypto";
-import { copyFile, mkdir, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const directory = resolve("dist/evidence-verifier");
-const output = join(directory, "odap-evidence.cjs");
 const { outputFiles, metafile } = await build({
   absWorkingDir: root,
   entryPoints: ["scripts/evidence-verifier.mjs"],
@@ -27,10 +26,18 @@ if (outputFiles.length !== 1 || Object.values(metafile.outputs).some(
 )) {
   throw new Error("Expected a single offline verifier with only filesystem and path imports");
 }
-const bytes = outputFiles[0].contents;
-const digest = createHash("sha256").update(bytes).digest("hex");
+async function writeTool(file, bytes) {
+  const output = join(directory, file);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  await writeFile(output, bytes);
+  await writeFile(output + ".sha256", sha256 + "  " + file + "\n");
+  return { file, bytes: bytes.length, sha256 };
+}
+
+const pythonName = "verify-postgresql-denial.py";
+const source = await readFile(join(root, "scripts", pythonName), "utf8");
 await mkdir(directory, { recursive: true });
 await copyFile(join(root, "LICENSE"), join(directory, "LICENSE"));
-await writeFile(output, bytes);
-await writeFile(output + ".sha256", digest + "  odap-evidence.cjs\n");
-console.log(JSON.stringify({ file: "odap-evidence.cjs", bytes: bytes.length, sha256: digest }));
+const node = await writeTool("odap-evidence.cjs", outputFiles[0].contents);
+const python = await writeTool(pythonName, Buffer.from(source.replaceAll("\r\n", "\n")));
+console.log(JSON.stringify({ ...node, python }));
