@@ -8,6 +8,7 @@ really ran, or that another entry point was blocked.
 | Component | Scope |
 | --- | --- |
 | Probe | Fixed `SELECT 1`, host-supplied callback; no user SQL, HTTP client, login or Gateway execution route |
+| Optional host ledger | Local SQLite 3.37+ (STRICT tables), Python 3.11+ standard library, `odap-trino-ledger/v1`; one trusted host and one tenant/cluster per file |
 | Listener | Selected [QueryCompletedEvent](https://github.com/trinodb/trino/blob/50b0b50b75abd47f830b7805ee1b51716eb4065e/core/trino-spi/src/main/java/io/trino/spi/eventlistener/QueryCompletedEvent.java) fields, Trino 483 only |
 | Reader | Python 3.11+ standard library, tested on 3.12; `odap-trino-probe/v1` |
 | Validation | Synthetic callback and local files only; no isolated cluster, Starburst compatibility, delivery guarantee or independent reproduction established |
@@ -18,7 +19,7 @@ really ran, or that another entry point was blocked.
 [observe.py](observe.py) returns one attempt. The **trusted host** must make
 the admission decision independently, assign a unique opaque trace per intent,
 and enforce durable single use. Never pass through an untrusted caller's
-decision. There is no persistent lock or retry across invocations.
+decision. The bare function has no persistent lock or retry across invocations.
 
 - `denied`: no callback. Unknown decisions are rejected before dispatch.
 - `admitted`: invoke `submit(sql, headers)` once with the fixed read and
@@ -27,6 +28,60 @@ decision. There is no persistent lock or retry across invocations.
   `id` is retained. The callback owns transport and completion of the client
   protocol. A missing ID or transport `OSError` leaves the ID unknown. Other
   callback exceptions propagate. Never infer that a retry is safe.
+
+### Durable single-host option
+
+Use [ProbeLedger](ledger.py) **instead of** calling `record_probe` directly
+when concurrent processes share a trusted local disk. Create a new file once
+in a private directory. Keep the absolute path, tenant, cluster and generated
+`ledger_id` independently. Reopen with those four values, never by creating
+a replacement on error. Assign every intent to exactly one ledger, including
+after restarts. Never rotate an old intent into a new file.
+
+```python
+from pathlib import Path
+from integrations.trino.ledger import ProbeLedger
+
+ledger = ProbeLedger.create(Path("cohort.db"), "tenant-a", "cluster-a")
+saved = (ledger.path, ledger.tenant_id, ledger.cluster_id, ledger.ledger_id)
+
+# Synthetic only. The real host supplies its own decision and transport.
+def deny(tenant, cluster, intent, trace, user):
+    return "denied"
+
+def never_send(sql, headers):
+    raise AssertionError("denied probes must not send")
+
+status = ProbeLedger(*saved).probe_once("intent-1", "trace-1", "actor-1", deny, never_send)
+assert status.state == "denied" and not status.replayed
+client_bytes = ledger.client_bytes()
+```
+
+For a new intent, a short synchronous `decide` callback runs under the
+SQLite writer lock. It must return `denied` or `admitted` from trusted local
+state; do not do network I/O or reenter the ledger there. The claim commits
+before invoking `submit` outside the lock. An exact replay returns the stored
+state with `replayed=True` without either callback. A changed trace or user,
+or a trace already bound to another intent, is rejected. Denials are sticky.
+At 4,096 intents no new decisions are taken. Storage or callback errors
+propagate; never fall back to the bare probe.
+
+| State | What the ledger knows |
+| --- | --- |
+| `denied` | No sender call. |
+| `unresolved` | Claim only. The sender may be running or the process may have stopped before or after the call. No automatic retry or expiry. |
+| `missing-id` | One callback, no usable ID. The observer cannot infer one from an event. |
+| `recorded` | One callback returned a usable ID. This is not a query outcome. |
+
+`client_bytes()` returns the whole client projection in intent-ID order.
+An empty ledger or any unresolved claim raises `IncompleteLedger` rather than
+dropping a row or guessing a call count. Repeated query IDs remain visible
+for conflict detection. Pin the exact bytes separately as described below.
+No results, statement text or exception messages are stored by this ledger.
+It cannot detect rollback to a prior copy, defend against an untrusted writer,
+make an external policy decision atomic with dispatch, or prevent a transport
+from retrying internally. Do not use network filesystems or multiple ledgers
+as a distributed lock. No cluster credentials are needed for the tests.
 
 ## Inputs
 
@@ -81,6 +136,7 @@ of zero callback calls without a corresponding event in the supplied slice.
 | 3 | `unsupported` | Invalid files, fields, version, counter or nonterminal event. |
 
 From a checkout with test dependencies installed, run
-`npx vitest run tests/trino-observation.test.ts`. Set `ODAP_TEST_PYTHON` to
+`npx vitest run tests/trino-observation.test.ts tests/trino-ledger.test.ts`.
+Set `ODAP_TEST_PYTHON` to
 override the interpreter. Tests run the standalone script in an isolated
 directory and never submit to an external service.
