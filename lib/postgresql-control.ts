@@ -1,4 +1,4 @@
-import { canonicalControlJson, isControlTimestamp, isSemanticRelease, sha256Text } from "./control-objects";
+import { canonicalControlJson, isControlTimestamp, isSemanticRelease, sha256Text, type ApprovalContract } from "./control-objects";
 import type { ControlAccess } from "./control-storage";
 import type { D1Result } from "./d1";
 import { compilePostgresMetric, type PostgresSource } from "./postgresql-metric-compiler";
@@ -433,6 +433,7 @@ export async function inspectPostgresRead(access: ControlAccess, requestId: stri
   postgresControlId(requestId);
   const row = required(await access.db.prepare(`SELECT q.id,q.requester_id,q.release_id,q.source_id,q.action_json,q.action_digest,
     a.contract_id,CASE WHEN d.id IS NULL THEN a.expires_at ELSE min(a.expires_at,d.expires_at) END AS expires_at,
+    l.state AS contractState,r.release_id IS NOT NULL AS releaseRetired,
     c.intent_id,c.claimed_at,o.outcome,s.stopped_at,
     t.sql_state AS terminal_sql_state,u.limit_in_flight,u.unresolved_claims,k.requested_at AS cancellation_requested_at,
     d.id AS delegation_id,d.agent_id,d.key_id,d.audience,d.expires_at AS delegation_expires_at,d.revoked_at AS delegation_revoked_at,
@@ -443,6 +444,8 @@ export async function inspectPostgresRead(access: ControlAccess, requestId: stri
     JOIN control_memberships m ON m.tenant_id=q.tenant_id AND m.principal_id=? AND m.active=1
       AND (m.principal_id=q.requester_id OR (m.principal_id=v.owner_id AND m.role='owner'))
     LEFT JOIN postgresql_read_approvals a ON a.tenant_id=q.tenant_id AND a.request_id=q.id
+    LEFT JOIN contract_lifecycle l ON l.tenant_id=a.tenant_id AND l.contract_id=a.contract_id
+    LEFT JOIN dispatch_retired_releases r ON r.tenant_id=q.tenant_id AND r.release_id=q.release_id
     LEFT JOIN postgresql_read_claims c ON c.tenant_id=q.tenant_id AND c.request_id=q.id
     LEFT JOIN postgresql_read_observations o ON o.tenant_id=q.tenant_id AND o.request_id=q.id
     LEFT JOIN postgresql_read_stops s ON s.tenant_id=q.tenant_id AND s.request_id=q.id
@@ -452,11 +455,13 @@ export async function inspectPostgresRead(access: ControlAccess, requestId: stri
     WHERE q.tenant_id=? AND q.id=?`).bind(access.principalId, access.tenantId, requestId)
     .first<{ id: string; requester_id: string; release_id: string; source_id: string; action_json: string; action_digest: string;
       contract_id: string | null; expires_at: string | null; intent_id: string | null; claimed_at: string | null;
+      contractState: ApprovalContract["state"] | null; releaseRetired: 0 | 1;
       delegation_id: string | null; agent_id: string | null; key_id: string | null; audience: string | null;
       delegation_expires_at: string | null; delegation_revoked_at: string | null;
       terminal_sql_state: string | null; limit_in_flight: number | null; unresolved_claims: number; cancellation_requested_at: string | null;
       outcome: string | null; stopped_at: string | null; limit_attempts: number; used_attempts: number }>());
-  return { ...row, budgetUnit: "read-attempt" as const, resourceUnit: "unresolved-read-claim" as const, monetaryCost: "unpriced" as const,
+  return { ...row, releaseRetired: row.releaseRetired === 1,
+    budgetUnit: "read-attempt" as const, resourceUnit: "unresolved-read-claim" as const, monetaryCost: "unpriced" as const,
     receiptIds: row.intent_id ? ["pg-pending-" + row.intent_id, ...(row.outcome ? ["pg-observed-" + row.intent_id] : []),
       ...(row.terminal_sql_state ? ["pg-failed-" + row.intent_id] : []),
       ...(row.cancellation_requested_at ? ["pg-cancel-" + row.intent_id] : [])] : [],

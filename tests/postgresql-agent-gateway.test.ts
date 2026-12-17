@@ -54,7 +54,8 @@ describe("signed PostgreSQL Agent REST/MCP", { timeout: 30000 }, () => {
     const args = { delegationId: a.delegationId, signature: a.inspectSignature };
     const response = await agent("inspect", args, mcp); expect(response.status).toBe(200);
     const body = await response.json(); const result = mcp ? JSON.parse(body.result.content[0].text) : body.result;
-    expect(result).toMatchObject({ state: "not-submitted", agentId: "agent-one" });
+    expect(result).toMatchObject({ state: "not-submitted", agentId: "agent-one",
+      contractState: "authorized", releaseRetired: false, expiresAt: a.challenges.expiresAt });
     for (const invalid of [{ ...args, signature: a.signature }, { ...args, agentId: "other" }, { ...args, principalId: "google:owner" },
       { ...args, signature: "0".repeat(128) }, { ...args, outcome: "succeeded" }])
       expect((await agent("inspect", invalid, mcp)).status).toBe(403);

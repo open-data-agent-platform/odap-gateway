@@ -756,6 +756,16 @@ inside a configuration resolver.
    `inspect` again: only `stopped-before-claim` confirms a pre-dispatch stop.
    If a claim already exists, follow the recovery path below; do not retry.
 
+   Inspect execution and approval separately. Both session and signed Agent
+   inspection return `state` for the query, `contractState` for the recorded
+   contract lifecycle (`authorized`, `revoked`, `consumed`, or null before
+   approval), and `releaseRetired` for the bound release. For example, a
+   revoked, unused contract still has query state `not-submitted`. The
+   effective expiry is `expires_at` for sessions and `expiresAt` for Agents.
+   Expiry, stops and retirement do not rewrite the recorded contract state.
+   Even `authorized` is not permission to dispatch. Signed recovery still
+   requires a current delegation, key, membership and unexpired scope.
+
 3. `execute` resolves the bound host, preflights PostgreSQL, then atomically checks
    current tenant membership, source, owner, release, expiry, stop markers, contract
    state and quota. One unique claim consumes the contract and one read attempt,

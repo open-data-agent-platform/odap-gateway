@@ -29,7 +29,8 @@ export function postgresControlCases(getDb: () => D1Database) {
     expect(await grants()).toEqual({ grants: [], nextAfterRequestId: null });
     expect(await observePostgresRead(pgAccess(db()), "request", "attempt", "succeeded")).toBe(true);
     const history = await inspectPostgresRead(pgAccess(db()), "request");
-    expect(history).toMatchObject({ state: "succeeded", used_attempts: 1, budgetUnit: "read-attempt", monetaryCost: "unpriced" });
+    expect(history).toMatchObject({ state: "succeeded", contractState: "consumed", releaseRetired: false,
+      used_attempts: 1, budgetUnit: "read-attempt", monetaryCost: "unpriced" });
     for (const id of history.receiptIds) {
       const receipt = await db().prepare("SELECT payload FROM evidence_receipts WHERE tenant_id='tenant-a' AND id=?")
         .bind(id).first<{ payload: string }>();
@@ -37,6 +38,29 @@ export function postgresControlCases(getDb: () => D1Database) {
     }
     expect(history.receiptIds).toHaveLength(2);
     expect(await db().prepare("PRAGMA foreign_key_check").bind().first()).toBeNull();
+  });
+
+  it("distinguishes a revoked contract from a pending review and release retirement during recovery", async () => {
+    const database = db(), reader = pgAccess(database), owner = pgAccess(database, "owner");
+    await publishPostgresFixture(database);
+    await requestPostgresRead(reader, { requestId: "pending", releaseId: "release", action: pgAction });
+    const revoked = await approvePostgresFixture(database, "revoked");
+    const open = await approvePostgresFixture(database, "open");
+    await pgRun(database, "UPDATE contract_lifecycle SET state='revoked' WHERE tenant_id='tenant-a' AND contract_id=?", [revoked.contractId]);
+    for (const viewer of [reader, owner]) {
+      expect(await inspectPostgresRead(viewer, "pending")).toMatchObject({ state: "not-submitted", contractState: null,
+        contract_id: null, expires_at: null, releaseRetired: false });
+      const snapshot = await inspectPostgresRead(viewer, "revoked");
+      expect(snapshot).toMatchObject({ state: "not-submitted", contractState: "revoked", contract_id: revoked.contractId,
+        releaseRetired: false, used_attempts: 0, receiptIds: [] });
+      expect(snapshot).not.toHaveProperty("reason");
+      expect(snapshot).not.toHaveProperty("changed_by");
+    }
+    await retireSemanticRelease(owner, "release", "synthetic retirement");
+    expect(await inspectPostgresRead(reader, "open")).toMatchObject({ state: "not-submitted", contractState: "authorized",
+      contract_id: open.contractId, releaseRetired: true, used_attempts: 0 });
+    await expect(preparePostgresDispatch(reader, "open")).rejects.toThrow();
+    expect(await count("postgresql_read_claims")).toEqual({ n: 0 });
   });
 
   it.each(["reader", "other-owner"])("refuses %s publishing as the resource owner", async actor => {
@@ -115,7 +139,8 @@ export function postgresControlCases(getDb: () => D1Database) {
     await claimPostgresRead(pgAccess(db()), row, "attempt");
     await retireSemanticRelease(pgAccess(db(), "owner"), "release", "synthetic");
     expect(await stopPostgresRead(pgAccess(db()), "request")).toMatchObject({ cancellationConfirmed: false });
-    expect(await inspectPostgresRead(pgAccess(db()), "request")).toMatchObject({ state: "observation-required" });
+    expect(await inspectPostgresRead(pgAccess(db()), "request")).toMatchObject({ state: "observation-required",
+      contractState: "consumed", releaseRetired: true });
     expect(await observePostgresRead(pgAccess(db()), "request", "attempt", "succeeded")).toBe(true);
     await expect(observePostgresRead(pgAccess(db()), "request", "attempt", "succeeded")).rejects.toThrow();
   });

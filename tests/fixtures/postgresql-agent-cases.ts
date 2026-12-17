@@ -34,9 +34,27 @@ export function postgresAgentCases(getDb: () => D1Database) {
     expect(await claimPostgresRead(v.access, row, "attempt", v.proof)).toBe(true);
     await observePostgresRead(v.access, "agent-request", "attempt", "succeeded");
     const inspected = await verifyPostgresAgent(db, pgAgentOrigin, "tenant-a", a.delegationId, a.inspectSignature, "inspect");
-    expect(await inspectPostgresAgent(inspected.access, inspected.proof)).toMatchObject({ state: "succeeded", agentId: "agent-one" });
+    expect(await inspectPostgresAgent(inspected.access, inspected.proof)).toMatchObject({ state: "succeeded", agentId: "agent-one",
+      contractState: "consumed", releaseRetired: false, expiresAt: a.challenges.expiresAt });
     expect(await db.prepare("PRAGMA foreign_key_check").bind().first()).toBeNull();
     await expect(verify(db, a)).rejects.toThrow();
+  });
+  it("refreshes contract state under the signed inspection scope without restoring execution authority", async () => {
+    const { db, a } = await start();
+    const { access, proof } = await verifyPostgresAgent(db, pgAgentOrigin, "tenant-a", a.delegationId, a.inspectSignature, "inspect");
+    const inspect = () => inspectPostgresAgent(access, proof);
+    expect(await inspect()).toMatchObject({ state: "not-submitted", contractState: "authorized", releaseRetired: false,
+      expiresAt: a.challenges.expiresAt });
+    await pgRun(db, "UPDATE contract_lifecycle SET state='revoked' WHERE tenant_id='tenant-a' AND contract_id=?", [a.contractId]);
+    expect(await inspect()).toMatchObject({ state: "not-submitted", contractState: "revoked", releaseRetired: false });
+    await expect(verify(db, a)).rejects.toThrow();
+    await retireSemanticRelease(pgAccess(db, "owner"), "release", "synthetic retirement");
+    const snapshot = await inspect();
+    expect(snapshot).toMatchObject({ state: "not-submitted", contractState: "revoked", releaseRetired: true, receiptIds: [] });
+    expect(snapshot).not.toHaveProperty("reason");
+    expect(snapshot).not.toHaveProperty("changed_by");
+    await revokePostgresDelegation(pgAccess(db), pgAgentOrigin, a.delegationId);
+    await expect(inspect()).rejects.toThrow();
   });
   it("refuses session execution, forged proof objects and an inspect signature used to execute", async () => {
     const { db, a } = await start();

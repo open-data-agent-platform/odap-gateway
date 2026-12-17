@@ -555,6 +555,7 @@ describe("authenticated PostgreSQL REST/MCP host hook", { timeout: 30000 }, () =
     const inspect = await (await call("inspect", { requestId: "request" }, "reader", "tenant-a", mcp)).json();
     const result = mcp ? JSON.parse(inspect.result.content[0].text) : inspect.result;
     expect(result.requester_id).toBe("google:reader"); expect(result.contract_id).toBeTruthy();
+    expect(result).toMatchObject({ state: "not-submitted", contractState: "authorized", releaseRetired: false });
     expect(resolver).not.toHaveBeenCalled();
   });
 

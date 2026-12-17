@@ -146,7 +146,8 @@ it.each([false, true])("finds and stops paged unclaimed grants after restart thr
   const repeat = () => owner.callTool({ name: "postgresql_stop", arguments: { requestId } });
   expect(text(await repeat())).toEqual(text(stop));
   expect(await claimPostgresRead(access, row, "late-attempt")).toBe(false);
-  expect(await inspect()).toMatchObject({ state: "stopped-before-claim", used_attempts: 0, receiptIds: [] });
+  expect(await inspect()).toMatchObject({ state: "stopped-before-claim", contractState: "authorized",
+    releaseRetired: false, used_attempts: 0, receiptIds: [] });
   const next = { afterRequestId: first.nextAfterRequestId };
   expect(JSON.parse(text(await page(next)))).toMatchObject({ grants: [{ requestId: "q25" }], nextAfterRequestId: null });
   const remaining = JSON.parse(text(await page({})));
@@ -290,7 +291,9 @@ it.each([false, true])("offers only static Agent discovery and requires a scoped
   expect(tools.tools.map(t => t.name)).toEqual(["postgresql_agent_execute", "postgresql_agent_inspect"]);
   const valid = await connection.client.callTool({ name: "postgresql_agent_inspect",
     arguments: { delegationId: a.delegationId, signature: a.inspectSignature } });
-  expect(valid.isError).toBe(false); expect(JSON.parse(text(valid))).toMatchObject({ state: "not-submitted", unresolvedClaims: 0 });
+  expect(valid.isError).toBe(false);
+  expect(JSON.parse(text(valid))).toMatchObject({ state: "not-submitted", unresolvedClaims: 0,
+    contractState: "authorized", releaseRetired: false, expiresAt: a.challenges.expiresAt });
   const refused = await connection.client.callTool({ name: "postgresql_agent_execute", arguments: {} });
   expect(refused.isError).toBe(true); expect(resolve).not.toHaveBeenCalled();
 });
