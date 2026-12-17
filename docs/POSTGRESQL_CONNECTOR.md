@@ -1011,12 +1011,20 @@ receipt IDs are not exposed as an existence probe. A concurrent publication or a
 failed/lost audit acknowledgement still refuses the request without automatic
 execution or retry. This is a bounded missing-release audit path, not a claim that
 all malformed, unauthenticated or other policy refusals have durable receipts.
-The claim export below does not include these pre-approval attempts. A separate
-human REST command `export-denial` with `{ "attemptId": "pg-missing-..." }`, or
-the standard MCP tool `postgresql_export_denial`, exports one stored missing-release
-denial. Use the server-assigned attempt ID from the authorized tenant ledger,
-not the caller's request ID. This command does not list or discover attempts and
-does not change the indistinguishable request-error response described above.
+The claim export below does not include these pre-approval attempts. To find
+them without database access, a current tenant owner can call `denial-history`
+(session MCP: `postgresql_denial_history`) with `{}`. The response has up to
+25 `denials`, each with just `attemptId` and `recordedAt`, newest receipt
+event first. Pass a non-null `nextBeforeAttemptId` as `beforeAttemptId` to
+read older entries. Restart at the first page for new events. The cursor must
+identify an entry in the same tenant's PostgreSQL history.
+
+Use that server-assigned ID, not the caller's request ID, with `export-denial`
+(`{ "attemptId": "pg-missing-..." }`, session MCP: `postgresql_export_denial`).
+Discovery requires a unique matching receipt creation event. It is neither a
+completeness check on a restored ledger nor verification of the evidence.
+Export checks the individual record separately. Neither command changes the
+indistinguishable request-error response described above.
 
 Any currently active owner of that tenant may export this denial: there is no
 source owner for a release that did not exist. Readers, reviewers, inactive or

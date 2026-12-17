@@ -51,18 +51,27 @@ it.each([false, true])("verifies owner denial export through the official MCP cl
   const reader = (await client(false, modern)).client;
   expect((await reader.callTool({ name: "postgresql_request", arguments: {
     requestId: "denied-request", releaseId: "missing", action: pgAction } })).isError).toBe(true);
-  const attemptId = await store.db.prepare("SELECT attempt_id FROM missing_release_denials").first<string>("attempt_id");
-  expect((await reader.callTool({ name: "postgresql_export_denial", arguments: { attemptId } })).isError).toBe(true);
+  const list = { name: "postgresql_denial_history", arguments: {} };
+  expect((await reader.callTool(list)).isError).toBe(true);
   const ownerCookie = SESSION_COOKIE + "=" + await signAuthPayload({ provider: "google", providerId: "owner",
     email: "synthetic@example.test", name: "Synthetic", expiresAt: Date.now() + 600000 }, secret);
   const owner = (await client(false, modern, "tenant-a", { Origin: origin, Cookie: ownerCookie })).client;
+  const listing = await owner.callTool(list);
+  expect(listing.isError).toBe(false);
+  const page = JSON.parse(text(listing));
+  expect(page).toEqual({ denials: [{ attemptId: expect.stringMatching(/^pg-missing-/), recordedAt: expect.any(String) }],
+    nextBeforeAttemptId: null });
+  const { attemptId } = page.denials[0];
+  expect((await reader.callTool({ name: "postgresql_export_denial", arguments: { attemptId } })).isError).toBe(true);
   const result = await owner.callTool({ name: "postgresql_export_denial", arguments: { attemptId } });
   expect(result.isError).toBe(false); const bundle = JSON.parse(text(result));
-  expect(await verifyPostgresDenialEvidence(bundle.json, { tenantId: "tenant-a", attemptId: attemptId! }, bundle.digest))
+  expect(await verifyPostgresDenialEvidence(bundle.json, { tenantId: "tenant-a", attemptId }, bundle.digest))
     .toMatchObject({ consistent: true, recordedDecision: "denied", issuerAuthenticated: false, executionVerified: false });
   const agent = (await client(true, modern)).client;
+  expect((await agent.callTool(list)).isError).toBe(true);
   expect((await agent.callTool({ name: "postgresql_export_denial", arguments: { attemptId } })).isError).toBe(true);
   await pgRun(store.db, "UPDATE control_memberships SET role='reader' WHERE tenant_id='tenant-a' AND principal_id='google:owner'");
+  expect((await owner.callTool({ name: list.name, arguments: { beforeAttemptId: attemptId } })).isError).toBe(true);
   expect((await owner.callTool({ name: "postgresql_export_denial", arguments: { attemptId } })).isError).toBe(true);
   expect(resolve).not.toHaveBeenCalled();
 });

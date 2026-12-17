@@ -1,4 +1,4 @@
-import { canonicalControlJson, isSemanticRelease, sha256Text } from "./control-objects";
+import { canonicalControlJson, isControlTimestamp, isSemanticRelease, sha256Text } from "./control-objects";
 import type { ControlAccess } from "./control-storage";
 import type { D1Result } from "./d1";
 import { compilePostgresMetric, type PostgresSource } from "./postgresql-metric-compiler";
@@ -8,6 +8,7 @@ import { readSemanticReview } from "./semantic-review";
 import { postgresAgentAudience, postgresAgentBinding, type PostgresAgentProof } from "./postgresql-agent";
 import { exportPostgresEvidence } from "./postgresql-evidence-export";
 import { exportPostgresDenialEvidence } from "./postgresql-denial-evidence-export";
+import { postgresDenialAttempt } from "./postgresql-denial-evidence";
 import { recordPostgresMissingRelease } from "./postgresql-preapproval-denial";
 
 export class PostgresControlDenied extends Error {
@@ -131,7 +132,7 @@ export async function inspectPostgresRevision(access: ControlAccess, revisionId:
 }
 
 const queuePageSize = 25;
-function queueCursor(input: unknown, key: "afterRevisionId" | "afterRequestId") {
+function queueCursor(input: unknown, key: "afterRevisionId" | "afterRequestId" | "beforeAttemptId") {
   if (exactFields(input, [])) return "";
   if (!exactFields(input, [key])) throw new PostgresControlDenied();
   const after = input[key];
@@ -267,6 +268,49 @@ export async function listPostgresApprovalQueue(access: ControlAccess, origin: s
       requestedAt: row.requestedAt, mode: row.mode, delegationExpiresAt: row.delegationExpiresAt };
   });
   return { requests, nextAfterRequestId: rows.length > queuePageSize ? requests[queuePageSize - 1].requestId : null };
+}
+
+async function listPostgresDenials(access: ControlAccess, input: unknown) {
+  const before = queueCursor(input, "beforeAttemptId");
+  if (before && !postgresDenialAttempt.test(before)) throw new PostgresControlDenied();
+  // Keep the global event sequence inside SQLite. Resolve the opaque cursor in
+  // the same tenant and engine as the page, even if the requester has left.
+  // CROSS JOIN keeps the tenant event index first so LIMIT can stop the scan.
+  const result = await access.db.prepare(`WITH entries AS NOT MATERIALIZED (
+    SELECT e.tenant_id,e.sequence,e.object_id,d.attempt_id,d.recorded_at
+    FROM control_object_events e CROSS JOIN missing_release_denials d
+      ON d.tenant_id=e.tenant_id AND d.attempt_id=substr(e.object_id,length('denied_preapproval_')+1)
+      AND d.receipt_id=e.object_id AND d.principal_id=e.actor AND d.recorded_at=e.recorded_at
+    WHERE e.object_kind='receipt' AND e.object_id GLOB 'denied_preapproval_pg-missing-*'
+      AND d.agent_id='postgresql-session'
+      -- Split the UUID shape and alphabet checks to stay within D1's GLOB limit.
+      AND d.attempt_id GLOB 'pg-missing-????????-????-4???-????-????????????'
+      AND substr(d.attempt_id,31,1) IN ('8','9','a','b')
+      AND length(replace(substr(d.attempt_id,12),'-',''))=32
+      AND substr(d.attempt_id,12) NOT GLOB '*[^0-9a-f-]*'
+      AND (SELECT count(*) FROM control_object_events x WHERE x.tenant_id=e.tenant_id
+        AND x.object_kind='receipt' AND x.object_id=e.object_id)=1
+  ), viewer AS MATERIALIZED (
+    SELECT m.tenant_id,CASE WHEN ?='' THEN
+      coalesce((SELECT max(sequence) FROM control_object_events WHERE tenant_id=m.tenant_id),0)
+      ELSE (SELECT sequence-1 FROM entries b WHERE b.tenant_id=m.tenant_id AND b.object_id='denied_preapproval_'||?)
+      END AS lastSeq
+    FROM control_memberships m WHERE m.tenant_id=? AND m.principal_id=? AND m.active=1 AND m.role='owner'
+  ), page AS (
+    SELECT d.sequence,d.attempt_id,d.recorded_at FROM entries d
+    WHERE d.tenant_id=(SELECT tenant_id FROM viewer) AND d.sequence<=(SELECT lastSeq FROM viewer)
+    ORDER BY d.sequence DESC LIMIT ?
+  )
+  SELECT page.attempt_id AS attemptId,page.recorded_at AS recordedAt
+    FROM viewer LEFT JOIN page ON 1 WHERE viewer.lastSeq IS NOT NULL ORDER BY page.sequence DESC`)
+    .bind(before, before, access.tenantId, access.principalId, queuePageSize + 1)
+    .all<{ attemptId: string | null; recordedAt: string }>();
+  const rows = queueRows(result, "attemptId");
+  const denials = rows.slice(0, queuePageSize).map(({ attemptId, recordedAt }) => {
+    if (!attemptId || !postgresDenialAttempt.test(attemptId) || !isControlTimestamp(recordedAt)) throw new PostgresControlDenied();
+    return { attemptId, recordedAt };
+  });
+  return { denials, nextBeforeAttemptId: rows.length > queuePageSize ? denials[queuePageSize - 1].attemptId : null };
 }
 
 async function listUnresolvedPostgresClaims(access: ControlAccess, input: unknown) {
@@ -462,6 +506,7 @@ export async function postgresControlCommand(access: ControlAccess, command: str
     case "approve-read": { const d = fields(["requestId", "releaseId", "sourceId", "requesterId", "reviewedAction"]); return approvePostgresRead(access, d as Parameters<typeof approvePostgresRead>[1]); }
     case "inspect": return inspectPostgresRead(access, fields(["requestId"]).requestId as string);
     case "unresolved-claims": return listUnresolvedPostgresClaims(access, input);
+    case "denial-history": return listPostgresDenials(access, input);
     case "export-evidence": return exportPostgresEvidence(access, fields(["requestId"]).requestId as string);
     case "export-denial": return exportPostgresDenialEvidence(access, fields(["attemptId"]).attemptId as string);
     case "stop": return stopPostgresRead(access, fields(["requestId"]).requestId as string);

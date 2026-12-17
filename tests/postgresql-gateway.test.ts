@@ -348,14 +348,35 @@ describe("authenticated PostgreSQL REST/MCP host hook", { timeout: 30000 }, () =
     expect(resolver).not.toHaveBeenCalled();
   });
 
+  it("refuses invalid denial history cursors and caller-supplied scope", async () => {
+    for (const args of [null, [], { beforeAttemptId: null }, { beforeAttemptId: "" }, { beforeAttemptId: "request" },
+      { tenantId: "tenant-b" }, { limit: 50 }, { beforeAttemptId: "x", principalId: "google:owner" }]) {
+      await expect(postgresControlCommand(pgAccess(db(), "owner"), "denial-history", args)).rejects.toThrow();
+      expect((await call("denial-history", args, "owner")).ok).toBe(false);
+    }
+    expect((await call("denial-history", {}, "owner")).ok).toBe(true);
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("exports missing-release denial only to a current tenant owner (MCP=%s)", async mcp => {
-    await call("request", { requestId: "missing-request", releaseId: "missing", action: pgAction });
-    const attemptId = (await db().prepare("SELECT attempt_id FROM missing_release_denials").first<{ attempt_id: string }>())!.attempt_id;
+    const request = await call("request", { requestId: "missing-request", releaseId: "missing", action: pgAction }, "reader", "tenant-a", mcp);
+    expect(await request.text()).not.toContain("pg-missing-");
+    const listing = await call("denial-history", {}, "owner", "tenant-a", mcp);
+    expect(listing.status).toBe(200);
+    expect(listing.headers.get("Cache-Control")).toBe("no-store");
+    const history = await listing.json();
+    const page = mcp ? JSON.parse(history.result.content[0].text) : history.result;
+    expect(page).toEqual({ denials: [{ attemptId: expect.stringMatching(/^pg-missing-/), recordedAt: expect.any(String) }],
+      nextBeforeAttemptId: null });
+    const { attemptId } = page.denials[0];
     const response = await call("export-denial", { attemptId }, "owner", "tenant-a", mcp), body = await response.json();
     expect(response.status).toBe(200); expect(response.headers.get("Cache-Control")).toBe("no-store");
     const bundle = mcp ? JSON.parse(body.result.content[0].text) : body.result;
     expect(JSON.parse(bundle.json).receipt).toMatchObject({ outcome: "denied", contractId: null, semanticReleaseId: null });
     for (const [principal, tenant] of [["reader", "tenant-a"], ["reviewer", "tenant-a"], ["owner", "tenant-b"]]) {
+      const denied = await (await call("denial-history", {}, principal, tenant, mcp)).json();
+      expect(JSON.stringify(denied)).not.toContain(attemptId);
+      if (tenant === "tenant-a") expect(mcp ? denied.result.isError : denied.ok).toBe(mcp);
       const refused = await (await call("export-denial", { attemptId }, principal, tenant, mcp)).json();
       expect(mcp ? refused.result.isError : refused.ok).toBe(mcp);
       expect(JSON.stringify(refused)).not.toContain(attemptId);
@@ -467,7 +488,9 @@ describe("authenticated PostgreSQL REST/MCP host hook", { timeout: 30000 }, () =
       headers: { Origin: "https://gateway.test", "Content-Type": "application/json", Cookie: await cookie("reader") },
       body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }) }));
     const body = await response.json();
-    expect(body.result.tools).toHaveLength(23);
+    expect(body.result.tools).toHaveLength(24);
+    expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_denial_history").inputSchema)
+      .toEqual({ type: "object", properties: { beforeAttemptId: { type: "string" } }, required: [], additionalProperties: false });
     expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_unresolved_claims").inputSchema)
       .toEqual({ type: "object", properties: { afterRequestId: { type: "string" } }, required: [], additionalProperties: false });
     expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_approval_queue").inputSchema)

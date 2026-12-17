@@ -12,6 +12,7 @@ const queueFields = {
   "review-queue": ["afterRevisionId"],
   "approval-queue": ["afterRequestId"],
   "unresolved-claims": ["afterRequestId"],
+  "denial-history": ["beforeAttemptId"],
 };
 const commandFields: Record<string, string[]> = {
   ...queueFields,
