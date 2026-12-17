@@ -344,6 +344,51 @@ async function listUnresolvedPostgresClaims(access: ControlAccess, input: unknow
   return { claims, nextAfterRequestId: rows.length > queuePageSize ? claims[queuePageSize - 1].requestId : null };
 }
 
+async function listTerminalPostgresClaims(access: ControlAccess, input: unknown) {
+  const after = queueCursor(input, "afterRequestId");
+  // Match the historical source owner and the terminal receipt in one snapshot.
+  // An uncertain observation may precede a failure, but success and failure conflict.
+  const result = await access.db.prepare(`WITH viewer AS (
+    SELECT tenant_id,principal_id FROM control_memberships
+    WHERE tenant_id=? AND principal_id=? AND active=1 AND role='owner'
+  ), terminal AS (
+    SELECT c.tenant_id,c.claimed_by,c.request_id AS requestId,c.intent_id AS intentId,
+      CASE WHEN f.intent_id IS NULL THEN 'succeeded' ELSE 'failed' END AS state,
+      coalesce(f.recorded_at,o.observed_at) AS recordedAt,
+      CASE WHEN f.intent_id IS NULL THEN 'pg-observed-' ELSE 'pg-failed-' END || c.intent_id AS receiptId
+    FROM viewer m JOIN postgresql_read_claims c ON c.tenant_id=m.tenant_id
+    JOIN postgresql_read_requests q ON q.tenant_id=c.tenant_id AND q.id=c.request_id
+      AND q.requester_id=c.claimed_by AND q.statement_digest=c.statement_digest
+    JOIN postgresql_source_versions s ON s.tenant_id=q.tenant_id AND s.id=q.source_id AND s.owner_id=m.principal_id
+    LEFT JOIN postgresql_read_observations o ON o.tenant_id=c.tenant_id AND o.request_id=c.request_id
+    LEFT JOIN postgresql_terminal_failures f ON f.tenant_id=c.tenant_id AND f.request_id=c.request_id
+    WHERE c.request_id>? AND (o.intent_id IS NULL OR o.intent_id=c.intent_id)
+      AND ((o.outcome='succeeded' AND f.intent_id IS NULL)
+        OR (f.intent_id=c.intent_id AND f.statement_digest=c.statement_digest
+          AND (o.intent_id IS NULL OR o.outcome='observation-required')))
+  ), page AS (
+    SELECT t.requestId,t.intentId,t.state,t.recordedAt FROM terminal t
+    JOIN evidence_receipts e ON e.tenant_id=t.tenant_id AND e.id=t.receiptId
+      AND e.created_by=t.claimed_by AND e.created_at=t.recordedAt
+      AND json_extract(e.payload,'$.intentId')=t.intentId AND json_extract(e.payload,'$.outcome')=t.state
+      AND json_extract(e.payload,'$.recordedAt')=t.recordedAt
+      AND (SELECT CASE WHEN count(*)=1 THEN max(x.actor=e.created_by AND x.recorded_at=e.created_at) ELSE 0 END
+        FROM control_object_events x WHERE x.tenant_id=e.tenant_id AND x.object_kind='receipt' AND x.object_id=e.id)=1
+    ORDER BY t.requestId LIMIT ?
+  )
+  SELECT page.* FROM viewer LEFT JOIN page ON 1 ORDER BY page.requestId`)
+    .bind(access.tenantId, access.principalId, after, queuePageSize + 1)
+    .all<{ requestId: string | null; intentId: string; state: "succeeded" | "failed"; recordedAt: string }>();
+  const rows = queueRows(result, "requestId");
+  const claims = rows.slice(0, queuePageSize).map(({ requestId, intentId, state, recordedAt }) => {
+    postgresControlId(requestId);
+    postgresControlId(intentId);
+    if (!isControlTimestamp(recordedAt)) throw new PostgresControlDenied();
+    return { requestId, intentId, state, recordedAt };
+  });
+  return { claims, nextAfterRequestId: rows.length > queuePageSize ? claims[queuePageSize - 1].requestId : null };
+}
+
 // This read remains available for recovery after expiry, stop, retirement or source drift.
 export async function inspectPostgresRead(access: ControlAccess, requestId: string) {
   postgresControlId(requestId);
@@ -506,6 +551,7 @@ export async function postgresControlCommand(access: ControlAccess, command: str
     case "approve-read": { const d = fields(["requestId", "releaseId", "sourceId", "requesterId", "reviewedAction"]); return approvePostgresRead(access, d as Parameters<typeof approvePostgresRead>[1]); }
     case "inspect": return inspectPostgresRead(access, fields(["requestId"]).requestId as string);
     case "unresolved-claims": return listUnresolvedPostgresClaims(access, input);
+    case "terminal-claims": return listTerminalPostgresClaims(access, input);
     case "denial-history": return listPostgresDenials(access, input);
     case "export-evidence": return exportPostgresEvidence(access, fields(["requestId"]).requestId as string);
     case "export-denial": return exportPostgresDenialEvidence(access, fields(["attemptId"]).attemptId as string);

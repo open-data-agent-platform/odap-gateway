@@ -2,12 +2,14 @@ import { expect, it } from "vitest";
 import type { D1Database } from "../../lib/d1";
 import { exportPostgresEvidence } from "../../lib/postgresql-evidence-export";
 import { verifyPostgresEvidence } from "../../lib/postgresql-evidence";
-import { cancelPostgresRead, claimPostgresRead, observePostgresRead, preparePostgresDispatch } from "../../lib/postgresql-control";
+import { cancelPostgresRead, claimPostgresRead, observePostgresRead, postgresControlCommand, preparePostgresDispatch } from "../../lib/postgresql-control";
 import { recordPostgresFailure } from "../../lib/postgresql-terminal";
 import { approvePostgresFixture, pgAccess, pgRun, publishPostgresFixture } from "./postgresql-control";
 
 export function postgresEvidenceCases(database: () => D1Database) {
   const scope = { tenantId: "tenant-a", requestId: "request", intentId: "intent" };
+  const terminal = () => postgresControlCommand(pgAccess(database(), "owner"), "terminal-claims", {});
+  const empty = { claims: [], nextAfterRequestId: null };
   const claimed = async () => {
     const db = database(); await publishPostgresFixture(db); await approvePostgresFixture(db);
     const access = pgAccess(db), { row } = await preparePostgresDispatch(access, "request");
@@ -28,6 +30,9 @@ export function postgresEvidenceCases(database: () => D1Database) {
   it.each(["succeeded", "observation-required"] as const)("exports the %s observation and original pending history", async outcome => {
     const { access } = await claimed(); expect(await observePostgresRead(access, "request", "intent", outcome)).toBe(true);
     const bundle = await exported(); expect(bundle.verification.state).toBe(outcome);
+    expect(await terminal()).toEqual(outcome === "succeeded" ? { claims: [
+      { requestId: "request", intentId: "intent", state: outcome, recordedAt: JSON.parse(bundle.json).observation.recordedAt },
+    ], nextAfterRequestId: null } : empty);
     expect(JSON.parse(bundle.json).receipts).toHaveLength(2);
   });
   it.each(["57014", "42501"] as const)("exports acknowledged failure %s without a cancellation or billing claim", async code => {
@@ -39,8 +44,12 @@ export function postgresEvidenceCases(database: () => D1Database) {
     const { access, row } = await claimed();
     await cancelPostgresRead(access, "request"); await observePostgresRead(access, "request", "intent", "observation-required");
     expect((await exported()).verification.state).toBe("observation-required");
+    expect(await terminal()).toEqual(empty);
     await recordPostgresFailure(access, "request", "intent", row.statement_digest, "57014");
     const result = await exported(); expect(result.verification.state).toBe("failed");
+    expect(await terminal()).toEqual({ claims: [
+      { requestId: "request", intentId: "intent", state: "failed", recordedAt: JSON.parse(result.json).failure.recordedAt },
+    ], nextAfterRequestId: null });
     expect(JSON.parse(result.json).receipts).toHaveLength(4);
   });
   it("permits historical export after source retirement without reauthorizing execution", async () => {
@@ -165,6 +174,7 @@ export function postgresEvidenceCases(database: () => D1Database) {
       await pgRun(db, `UPDATE control_object_events SET ${column}=? WHERE tenant_id='tenant-a' AND object_kind='receipt' AND object_id=?`, [value, id]);
     }
     await expect(exported()).rejects.toThrow();
+    if (kind === "observed" || kind === "failed") expect(await terminal()).toEqual(empty);
   });
   const timeCases = ["pending", "observed", "failed", "cancel"].flatMap(kind =>
     ["earlier", "later", "invalid"].map(change => ({ kind, change })));
@@ -186,5 +196,6 @@ export function postgresEvidenceCases(database: () => D1Database) {
     expect(await db.prepare("SELECT created_at FROM evidence_receipts WHERE tenant_id='tenant-a' AND id=?")
       .bind(id).first("created_at")).toBe(replacement);
     await expect(exported()).rejects.toThrow();
+    if (kind === "observed" || kind === "failed") expect(await terminal()).toEqual(empty);
   });
 }

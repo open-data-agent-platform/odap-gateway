@@ -78,6 +78,61 @@ describe("authenticated PostgreSQL REST/MCP host hook", { timeout: 30000 }, () =
     expect(resolver).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])("locates terminal PostgreSQL evidence only for the historical source owner (MCP=%s)", async mcp => {
+    const database = db(), access = pgAccess(database);
+    const page = async (args = {}, user = "owner", tenant = "tenant-a") => {
+      const response = await call("terminal-claims", args, user, tenant, mcp);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      const body = await response.json();
+      expect(mcp ? body.result.isError : body.ok).toBe(!mcp);
+      return mcp ? JSON.parse(body.result.content[0].text) : body.result;
+    };
+    const empty = { claims: [], nextAfterRequestId: null };
+    const claim = async (id: string) => {
+      await approvePostgresFixture(database, id);
+      const { row } = await preparePostgresDispatch(access, id);
+      expect(await claimPostgresRead(access, row, "intent-" + id)).toBe(true);
+      return row.statement_digest;
+    };
+    const digest = await claim("b");
+    await claim("a");
+    await observePostgresRead(access, "b", "intent-b", "observation-required");
+    expect((await call("cancel", { requestId: "b" })).ok).toBe(true);
+    expect(await page()).toEqual(empty);
+    expect(await recordPostgresFailure(access, "b", "intent-b", digest, "42501")).toBe(true);
+    expect(await observePostgresRead(access, "a", "intent-a", "succeeded")).toBe(true);
+    expect((await call("retire", { releaseId: "release", reason: "private" }, "owner")).ok).toBe(true);
+    await pgRun(database, "UPDATE postgresql_source_heads SET active=0");
+    await pgRun(database, "UPDATE control_memberships SET active=0 WHERE principal_id='google:reader'");
+    const counts = () => database.prepare(`SELECT unresolved_claims,(SELECT count(*) FROM control_object_events) AS events
+      FROM postgresql_resource_usage`).bind().first();
+    const before = await counts();
+    const failed = { requestId: "b", intentId: "intent-b", state: "failed", recordedAt: expect.any(String) };
+    expect(await page()).toEqual({ claims: [
+      { requestId: "a", intentId: "intent-a", state: "succeeded", recordedAt: expect.any(String) }, failed,
+    ], nextAfterRequestId: null });
+    expect(await page({ afterRequestId: "a" })).toEqual({ claims: [failed], nextAfterRequestId: null });
+    expect(await page({}, "other-owner")).toEqual(empty);
+    expect(await page({}, "owner", "tenant-b")).toEqual(empty);
+    expect(await counts()).toEqual(before);
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it("refuses terminal claim scope overrides, invalid cursors and stale owner access", async () => {
+    const database = db(), owner = pgAccess(database, "owner");
+    const page = (args: unknown) => postgresControlCommand(owner, "terminal-claims", args);
+    for (const args of [{ afterRequestId: "" }, { afterRequestId: "a/b" }, { state: "succeeded" },
+      { tenantId: "tenant-b" }, { afterRequestId: "a", ownerId: "google:owner" }]) {
+      await expect(page(args)).rejects.toThrow();
+      expect((await call("terminal-claims", args, "owner")).ok).toBe(false);
+    }
+    for (const user of ["reader", "reviewer"]) expect((await call("terminal-claims", {}, user)).ok).toBe(false);
+    await pgRun(database, "UPDATE control_memberships SET active=0 WHERE principal_id='google:owner'");
+    await expect(page({ afterRequestId: "z" })).rejects.toThrow();
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
   it("removes only confirmed terminal PostgreSQL claims and denies caller status or scope", async () => {
     const database = db(), access = pgAccess(database), owner = pgAccess(database, "owner");
     const pending = (input: unknown) => postgresControlCommand(owner, "unresolved-claims", input);
@@ -488,7 +543,9 @@ describe("authenticated PostgreSQL REST/MCP host hook", { timeout: 30000 }, () =
       headers: { Origin: "https://gateway.test", "Content-Type": "application/json", Cookie: await cookie("reader") },
       body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }) }));
     const body = await response.json();
-    expect(body.result.tools).toHaveLength(24);
+    expect(body.result.tools).toHaveLength(25);
+    expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_terminal_claims").inputSchema)
+      .toEqual({ type: "object", properties: { afterRequestId: { type: "string" } }, required: [], additionalProperties: false });
     expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_denial_history").inputSchema)
       .toEqual({ type: "object", properties: { beforeAttemptId: { type: "string" } }, required: [], additionalProperties: false });
     expect(body.result.tools.find((t: { name: string }) => t.name === "postgresql_unresolved_claims").inputSchema)

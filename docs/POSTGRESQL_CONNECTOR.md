@@ -1054,6 +1054,20 @@ does not authenticate an issuer, verify omitted action values, prove actual
 non-execution, grant authority or establish completeness of all denied requests.
 It is not a full audit export, custody policy or independent acceptance.
 
+To find completed reads without a saved request ID, the source's named owner
+with a current tenant owner role can call `terminal-claims` (session MCP:
+`postgresql_terminal_claims`) with `{}`. Each page contains up to 25 `claims`
+in ascending request ID order. Each entry has `requestId`, `intentId`, `state`
+(`succeeded` or `failed`) and the terminal receipt time `recordedAt`. Pass a
+non-null `nextAfterRequestId` as `afterRequestId` to continue. This is a live
+list: restart from the first page to see earlier IDs that finished later.
+
+A cancellation request or uncertain observation alone never qualifies. A
+later acknowledged failure can qualify. The list requires a matching terminal
+receipt and a single matching creation event. It does not verify the entire
+history or establish completeness. Use the returned IDs for export and
+detached verification; absence from the list is not permission to retry.
+
 The source's named, currently active owner can call the human REST command
 `export-evidence` with `{ "requestId": "..." }` or the standard MCP tool
 `postgresql_export_evidence`. The response is `{ "json": "...", "digest": "sha256:..." }`.
