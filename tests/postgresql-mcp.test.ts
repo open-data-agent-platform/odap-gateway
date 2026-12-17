@@ -143,6 +143,8 @@ it.each([false, true])("finds and stops paged unclaimed grants after restart thr
   const access = pgAccess(store.db), { row } = await preparePostgresDispatch(access, requestId);
   const stop = await owner.callTool({ name: "postgresql_stop", arguments: { requestId } });
   expect(JSON.parse(text(stop))).toMatchObject({ status: "future-claim-blocked", cancellationConfirmed: false });
+  const repeat = () => owner.callTool({ name: "postgresql_stop", arguments: { requestId } });
+  expect(text(await repeat())).toEqual(text(stop));
   expect(await claimPostgresRead(access, row, "late-attempt")).toBe(false);
   expect(await inspect()).toMatchObject({ state: "stopped-before-claim", used_attempts: 0, receiptIds: [] });
   const next = { afterRequestId: first.nextAfterRequestId };
@@ -151,6 +153,7 @@ it.each([false, true])("finds and stops paged unclaimed grants after restart thr
   expect(remaining.grants.map((g: { requestId: string }) => g.requestId)).toEqual(ids.filter(id => id !== requestId));
   await pgRun(store.db, "UPDATE control_memberships SET role='reviewer' WHERE principal_id='google:owner'");
   expect((await page(next)).isError).toBe(true);
+  expect((await repeat()).isError).toBe(true);
   expect(resolve).not.toHaveBeenCalled();
 });
 it.each([false, true])("recovers paged PostgreSQL claims and exports evidence after reopening the ledger (modern=%s)", async modern => {

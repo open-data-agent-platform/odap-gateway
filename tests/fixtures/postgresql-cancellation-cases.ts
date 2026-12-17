@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import type { D1Database } from "../../lib/d1";
+import type { D1Database, D1Value } from "../../lib/d1";
 import { cancelPostgresRead, claimPostgresRead, inspectPostgresRead, observePostgresRead, postgresCancellationRequested,
   postgresControlCommand, preparePostgresDispatch, stopPostgresRead } from "../../lib/postgresql-control";
 import { recordPostgresFailure } from "../../lib/postgresql-terminal";
@@ -58,6 +58,52 @@ export function postgresCancellationCases(getDb: () => D1Database) {
       expect(await postgresCancellationRequested(pgAccess(db, who, tenant), request, intent)).toBe(false);
     await pgRun(db, "UPDATE control_memberships SET active=0 WHERE principal_id='google:reader'");
     expect(await postgresCancellationRequested(pgAccess(db), "request", "one")).toBe(true);
+  });
+  it("recovers a lost stop acknowledgement only for a currently authorized requester or source owner", async () => {
+    const { db, row } = await prepare(false);
+    let writes = 0;
+    const lost = { prepare(sql: string) {
+      if (!sql.includes("INSERT INTO postgresql_read_stops")) return db.prepare(sql);
+      return { bind(...args: D1Value[]) {
+        return { first: async () => {
+          writes++;
+          await db.prepare(sql).bind(...args).first();
+          throw new Error("Synthetic lost stop acknowledgement");
+        } };
+      } };
+    } } as D1Database;
+    await expect(stopPostgresRead(pgAccess(lost, "owner"), "request")).rejects.toThrow("Synthetic lost stop acknowledgement");
+    expect(writes).toBe(1);
+    const original = () => db.prepare("SELECT * FROM postgresql_read_stops").bind().first();
+    const before = await original();
+    expect(before).toMatchObject({ stopped_by: "google:owner", stopped_at: expect.any(String) });
+    const reply = { requestId: "request", status: "future-claim-blocked", cancellationConfirmed: false };
+    for (const user of ["owner", "reader"]) expect(await stopPostgresRead(pgAccess(db, user), "request")).toEqual(reply);
+    expect(await claimPostgresRead(pgAccess(db), row, "late")).toBe(false);
+    for (const user of ["reviewer", "other-reader", "other-owner"]) {
+      await expect(stopPostgresRead(pgAccess(db, user), "request")).rejects.toThrow();
+    }
+    await expect(stopPostgresRead(pgAccess(db, "owner", "tenant-b"), "request")).rejects.toThrow();
+    await pgRun(db, "UPDATE control_memberships SET role='reader' WHERE principal_id='google:owner'");
+    await pgRun(db, "UPDATE control_memberships SET active=0 WHERE principal_id='google:reader'");
+    for (const user of ["owner", "reader"]) await expect(stopPostgresRead(pgAccess(db, user), "request")).rejects.toThrow();
+    expect(await original()).toEqual(before);
+  });
+  it("preserves the first stop when requester and owner race after a claim", async () => {
+    const { db } = await prepare();
+    const stop = (user: string) => stopPostgresRead(pgAccess(db, user), "request");
+    const results = await Promise.all([stop("reader"), stop("owner")]);
+    expect(results[0]).toEqual({ requestId: "request", status: "future-claim-blocked", cancellationConfirmed: false });
+    expect(results[1]).toEqual(results[0]);
+    const stops = () => db.prepare("SELECT * FROM postgresql_read_stops").bind().all();
+    const before = await stops();
+    expect(before.results).toHaveLength(1);
+    expect(["google:reader", "google:owner"]).toContain(before.results![0].stopped_by);
+    await postgresControlCommand(pgAccess(db, "owner"), "retire", { releaseId: "release", reason: "synthetic" });
+    expect(await stop("reader")).toEqual(results[0]);
+    expect((await stops()).results).toEqual(before.results);
+    expect(await inspectPostgresRead(pgAccess(db), "request")).toMatchObject({ state: "observation-required",
+      unresolved_claims: 1, used_attempts: 1, cancellation_requested_at: null, receiptIds: ["pg-pending-one"] });
   });
   it("keeps stop future-only and accepts cleanup intent after pending observation or retirement", async () => {
     const { db } = await prepare(); await stopPostgresRead(pgAccess(db), "request");

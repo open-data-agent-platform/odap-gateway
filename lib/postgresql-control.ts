@@ -495,12 +495,17 @@ async function approveRead(access: ControlAccess, input: PostgresApprovalInput,
 
 export async function stopPostgresRead(access: ControlAccess, requestId: string) {
   postgresControlId(requestId);
-  required(await access.db.prepare(`INSERT INTO postgresql_read_stops(tenant_id,request_id,stopped_by)
+  const inserted = await access.db.prepare(`INSERT INTO postgresql_read_stops(tenant_id,request_id,stopped_by)
     SELECT q.tenant_id,q.id,m.principal_id FROM postgresql_read_requests q
     JOIN postgresql_source_versions s ON s.tenant_id=q.tenant_id AND s.id=q.source_id
     JOIN control_memberships m ON m.tenant_id=q.tenant_id AND m.active=1 AND m.principal_id=?
       AND (m.principal_id=q.requester_id OR (m.principal_id=s.owner_id AND m.role='owner'))
-    WHERE q.tenant_id=? AND q.id=? RETURNING request_id`).bind(access.principalId, access.tenantId, requestId).first());
+    WHERE q.tenant_id=? AND q.id=? AND NOT EXISTS(
+      SELECT 1 FROM postgresql_read_stops b WHERE b.tenant_id=q.tenant_id AND b.request_id=q.id)
+    RETURNING request_id`).bind(access.principalId, access.tenantId, requestId).first();
+  // A no-op can mean either an earlier stop or lost authority. Confirm both
+  // current access and the durable marker before acknowledging a repeat.
+  if (!inserted && !(await inspectPostgresRead(access, requestId)).stopped_at) throw new PostgresControlDenied();
   return { requestId, status: "future-claim-blocked" as const, cancellationConfirmed: false };
 }
 

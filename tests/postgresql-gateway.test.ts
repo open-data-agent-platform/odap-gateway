@@ -67,7 +67,10 @@ describe("authenticated PostgreSQL REST/MCP host hook", { timeout: 30000 }, () =
     expect(await page()).toEqual(empty);
     const stop = await call("stop", { requestId: "approved" }, "owner", "tenant-a", mcp);
     const body = await stop.json();
-    expect(mcp ? JSON.parse(body.result.content[0].text) : body.result).toMatchObject({ cancellationConfirmed: false });
+    const expected = { requestId: "approved", status: "future-claim-blocked", cancellationConfirmed: false };
+    expect(mcp ? JSON.parse(body.result.content[0].text) : body.result).toEqual(expected);
+    const repeated = await (await call("stop", { requestId: "approved" }, "reader", "tenant-a", !mcp)).json();
+    expect(mcp ? repeated.result : JSON.parse(repeated.result.content[0].text)).toEqual(expected);
     expect((await (await call("inspect", { requestId: "approved" }, "owner")).json()).result)
       .toMatchObject({ state: "observation-required", intent_id: "won", used_attempts: 1 });
     expect(resolver).not.toHaveBeenCalled();

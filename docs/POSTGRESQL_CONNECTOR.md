@@ -768,7 +768,12 @@ inside a configuration resolver.
    state without resubmitting. A bounded acknowledged provider failure appends a
    separate failed receipt. Pending and observed receipts are never overwritten.
 5. `stop` blocks future claims; it does not prove cancellation of an already-claimed
-   query. `cancel` requests delivery to an already-claimed query without asserting
+   query. If the acknowledgement is lost, inspect the request. The original
+   requester or designated source owner can repeat `stop` while authorized.
+   Repeats preserve the first actor and timestamp. A successful response
+   confirms only that future claims are blocked, not who stopped the request
+   or whether a claim already exists. Never repeat `execute` to recover a stop.
+   `cancel` requests delivery to an already-claimed query without asserting
    a terminal result. `retire` blocks new claims for a release. Uncertain claims are never rearmed
    or automatically refunded. There is no distributed exactly-once claim.
 
