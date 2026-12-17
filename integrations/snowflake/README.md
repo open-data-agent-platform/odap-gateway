@@ -1,0 +1,84 @@
+# Snowflake request correlation (offline)
+
+Use this when a receiver already has an expected ODAP intent per SQL turn
+and an authorized operator can supply a sanitized metadata export. It checks
+whether the two records agree, **not** whether a query was approved or whether
+the source is genuine. It is not a Snowflake execution connector.
+
+| Surface | Supported | Outside this check |
+| --- | --- | --- |
+| Reader | Python 3.11+ standard library, tested on 3.12 | No Gateway installation, SDK, credential or network access |
+| Input | `odap-snowflake-correlation/v1`, operator-normalized, one tenant and account per pair | No native event dump, DDL, SQL, result data or credentials |
+| Correlation | One expected request and SQL span per trace, one query per span | No inferred joins, fan-out, role inheritance, secondary-role checks or completeness proof |
+
+## Prepare the pair
+
+Retain a receiver manifest independently of the export. Do not derive the
+expected role from the query being checked. Both files are UTF-8 JSON objects
+(maximum 4 MiB each, exact keys, no duplicate keys). Use these common fields:
+
+- `profile`: the literal version above.
+- `tenantId`, `accountId`: stable opaque aliases. Isolate each scope **before**
+  aliasing, use the same mapping on both sides, and do not mix accounts.
+- `cutoffAt`: shared observation horizon. All times use UTC, exactly
+  `YYYY-MM-DDTHH:mm:ss.sssZ`. Later arrivals need a new pair and new pins.
+
+Add these arrays to the indicated file. Every listed field is required.
+IDs are case-sensitive pseudonyms, 1–128 ASCII letters, digits, underscores
+or hyphens, starting with a letter or digit. Never send names or free text.
+
+| File / array | Record fields |
+| --- | --- |
+| Receiver / `requests` | `intentId`, `requestId`, `agentId`, `threadId`, `traceId`, `principalId`, `roleId`, `viewId`, `definitionDigest`, `issuedAt`, `dueAt` |
+| Export / `views` | `viewId`, `definitionDigest`, `observedAt` |
+| Export / `spans` | `requestId`, `agentId`, `threadId`, `traceId`, `viewId`, `definitionDigest`, `spanId`, `queryId`, `observedAt` |
+| Export / `queries` | `queryId`, `principalId`, `roleId`, `endedAt`, `outcome`, `observedAt` |
+
+Use unique intent, request and trace IDs in the nonempty receiver set.
+`dueAt` is the receiver's observation deadline, not an authorization expiry.
+`observedAt` is the first capture time of the specific projection, not a replay time.
+
+1. Bind the view alias to a specific [semantic view](https://docs.snowflake.com/en/user-guide/views-semantic/sql).
+   Use lowercase SHA-256 of the exact privately retained definition bytes
+   for `definitionDigest` (for example an authorized [GET_DDL](https://docs.snowflake.com/en/sql-reference/functions/get_ddl)
+   snapshot encoded as UTF-8). Keep extraction settings stable. A byte match
+   does not prove semantic equivalence or which revision actually ran.
+2. Use [Cortex Agent monitoring](https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-monitor)
+   for turn and span context. Require explicit mappings from the request
+   to the trace, SQL span, view revision and query ID. These are **not**
+   guaranteed native fields. Never substitute a thread ID or nearest timestamp.
+3. From [Account Usage query history](https://docs.snowflake.com/en/sql-reference/account-usage/query_history)
+   map query ID, user, active role, end time and execution status
+   (`success`, `fail`, `incident`). The reader's role is not the query role.
+   Exclude unrelated history. Omit unavailable observations rather than inventing
+   IDs or outcomes. If there is no independent expectation, do not claim a match.
+
+## Run and interpret
+
+Supply previously retained, lowercase SHA-256 pins of both exact files.
+Hashing untrusted files upon arrival is not an independent integrity check.
+
+```sh
+python3 -I -B -S integrations/snowflake/reconcile.py requests.json observations.json \
+  --requests-sha256 "$REQUESTS_SHA256" --observations-sha256 "$OBSERVATIONS_SHA256"
+```
+
+Read the **batch** status and process exit code before using any row.
+The one-line JSON report uses zero-based receiver indexes, not source identifiers.
+
+| Exit | Status | Meaning |
+| --- | --- | --- |
+| 0 | `matched` | All observations correlate. Check `recordedOutcome` separately; even a failed query can match. `late` means some evidence arrived after the deadline. |
+| 1 | `conflict` | Pin, scope, cutoff, binding, chronology or uniqueness conflict; also covers unexpected requests and view revisions. Takes precedence over incomplete observations. |
+| 2 | `insufficient` | Missing view, span or query, or unlinked history. `overdue` means the cutoff has passed the deadline, not that a query failed. |
+| 3 | `unsupported` | Unreadable or malformed input, unknown version, future observation or invalid receiver set. |
+
+Identical rows count once, even with reordered keys. Different captures
+under one identity are not silently merged. No cost is inferred from a
+duplicate or absent event; credits, currency and hard budget enforcement
+are outside this profile. This report is not a signed receipt.
+
+To reproduce the synthetic checks from a checkout with test dependencies
+installed, run `npx vitest run tests/snowflake-reconciliation.test.ts`.
+The suite runs the script alone in a temporary directory with isolated
+Python. Set `ODAP_TEST_PYTHON` to override the interpreter.
