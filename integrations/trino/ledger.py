@@ -1,7 +1,9 @@
 """Optional single-host ledger for the fixed Trino probe, not an admission API."""
 
+import hashlib
 import json
 import os
+import re
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
@@ -13,6 +15,8 @@ from .observe import LIMIT, PROFILE, alias, record_probe, require
 
 _VERSION = "odap-trino-ledger/v1"
 _MAX_ATTEMPTS = 4096
+_UNCHECKED = object()
+_Row = tuple[str, str, str, str, str | None, str | None]
 _TABLES = (
     """CREATE TABLE scope (
         version TEXT NOT NULL, ledger TEXT PRIMARY KEY, tenant TEXT NOT NULL,
@@ -30,6 +34,10 @@ _TABLES = (
 
 class IncompleteLedger(Exception):
     """An empty ledger or an unknown callback count cannot form a v1 batch."""
+
+
+class StaleCheckpoint(Exception):
+    """The independently retained checkpoint does not match this snapshot."""
 
 
 @dataclass(frozen=True)
@@ -84,6 +92,35 @@ class ProbeLedger:
             yield db
             db.commit()
 
+    def _digest(self, rows: list[_Row]) -> str:
+        # Include the reply key: a missing row and a returned NULL ID differ.
+        snapshot = ["odap-trino-checkpoint/v1", self._scope(), rows]
+        raw = json.dumps(snapshot, separators=(",", ":")).encode("ascii")
+        return hashlib.sha256(raw).hexdigest()
+
+    def _rows(self, db: sqlite3.Connection, expected: object) -> list[_Row]:
+        if expected is not _UNCHECKED:
+            require(type(expected) is str and re.fullmatch("[0-9a-f]{64}", expected))
+        rows = db.execute(
+            """SELECT c.intent,c.trace,c.subject,c.decision,r.intent,r.query_id
+               FROM claims c LEFT JOIN replies r ON r.intent=c.intent
+               ORDER BY c.intent LIMIT ?""",
+            (_MAX_ATTEMPTS + 1,),
+        ).fetchall()
+        require(len(rows) <= _MAX_ATTEMPTS)
+        require(db.execute("PRAGMA foreign_key_check(replies)").fetchone() is None)
+        for intent, trace, user, decision, returned, query_id in rows:
+            require(all(alias(x) for x in (intent, trace, user)))
+            _state(decision, returned, query_id)
+        if expected is not _UNCHECKED and expected != self._digest(rows):
+            raise StaleCheckpoint()
+        return rows
+
+    def checkpoint_sha256(self) -> str:
+        """Fingerprint even an empty or unresolved ledger for external retention."""
+        with self._transaction(write=False) as db:
+            return self._digest(self._rows(db, _UNCHECKED))
+
     def probe_once(
         self,
         intent_id: str,
@@ -91,11 +128,15 @@ class ProbeLedger:
         user: str,
         decide: Callable[[str, str, str, str, str], str],
         submit: Callable[[str, dict[str, str]], object],
+        *,
+        expected_checkpoint: object = _UNCHECKED,
     ) -> ProbeStatus:
         """Claim once, commit, then invoke the trusted sender outside the lock."""
         require(all(alias(x) for x in (intent_id, trace_token, user)))
         require(callable(decide) and callable(submit))
         with self._transaction() as db:
+            if expected_checkpoint is not _UNCHECKED:
+                self._rows(db, expected_checkpoint)
             prior = db.execute(
                 """SELECT c.intent,c.trace,c.subject,c.decision,r.intent,r.query_id
                    FROM claims c LEFT JOIN replies r ON r.intent=c.intent
@@ -136,20 +177,13 @@ class ProbeLedger:
             require(saved.rowcount == 1)
         return ProbeStatus(_state(decision, intent_id, row["queryId"]), False)
 
-    def client_bytes(self) -> bytes:
+    def client_bytes(self, *, expected_checkpoint: object = _UNCHECKED) -> bytes:
         """Export one complete client slice. Never guess calls or omit a claim."""
         attempts: list[dict[str, object]] = []
         with self._transaction(write=False) as db:
-            rows = db.execute(
-                """SELECT c.intent,c.trace,c.subject,c.decision,r.intent,r.query_id
-                   FROM claims c LEFT JOIN replies r ON r.intent=c.intent
-                   ORDER BY c.intent LIMIT ?""",
-                (_MAX_ATTEMPTS + 1,),
-            )
+            rows = self._rows(db, expected_checkpoint)
             for intent, trace, user, decision, returned, query_id in rows:
-                require(len(attempts) < _MAX_ATTEMPTS)
-                require(all(alias(x) for x in (intent, trace, user)))
-                if _state(decision, returned, query_id) == "unresolved":
+                if decision == "admitted" and returned is None:
                     raise IncompleteLedger()
                 attempts.append(
                     {

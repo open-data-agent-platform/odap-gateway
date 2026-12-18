@@ -44,6 +44,7 @@ from integrations.trino.ledger import ProbeLedger
 
 ledger = ProbeLedger.create(Path("cohort.db"), "tenant-a", "cluster-a")
 saved = (ledger.path, ledger.tenant_id, ledger.cluster_id, ledger.ledger_id)
+initial = ledger.checkpoint_sha256()  # Retain separately at creation.
 
 # Synthetic only. The real host supplies its own decision and transport.
 def deny(tenant, cluster, intent, trace, user):
@@ -52,9 +53,13 @@ def deny(tenant, cluster, intent, trace, user):
 def never_send(sql, headers):
     raise AssertionError("denied probes must not send")
 
-status = ProbeLedger(*saved).probe_once("intent-1", "trace-1", "actor-1", deny, never_send)
+status = ProbeLedger(*saved).probe_once(
+    "intent-1", "trace-1", "actor-1", deny, never_send, expected_checkpoint=initial
+)
 assert status.state == "denied" and not status.replayed
-client_bytes = ledger.client_bytes()
+# Single writer in this example. Retain the new state after the known denial.
+after_denial = ledger.checkpoint_sha256()
+client_bytes = ledger.client_bytes(expected_checkpoint=after_denial)
 ```
 
 For a new intent, a short synchronous `decide` callback runs under the
@@ -78,10 +83,30 @@ An empty ledger or any unresolved claim raises `IncompleteLedger` rather than
 dropping a row or guessing a call count. Repeated query IDs remain visible
 for conflict detection. Pin the exact bytes separately as described below.
 No results, statement text or exception messages are stored by this ledger.
-It cannot detect rollback to a prior copy, defend against an untrusted writer,
-make an external policy decision atomic with dispatch, or prevent a transport
-from retrying internally. Do not use network filesystems or multiple ledgers
-as a distributed lock. No cluster credentials are needed for the tests.
+
+### Checking a retained snapshot
+
+The ledger ID alone cannot detect restoring an older copy of the same file.
+Keep the latest trusted `checkpoint_sha256()` **outside the restore domain**.
+Supply it as `expected_checkpoint` on every claim (including replay) and export.
+The comparison runs under the writer lock before any decision, or in the same
+read snapshot as the export. A mismatch raises `StaleCheckpoint`. A malformed
+value (including `None`) raises `ValueError`. Omitting the keyword preserves
+the original unchecked behavior.
+
+The digest covers the ledger version, ID, tenant, cluster and all claims and
+replies ordered by intent, including empty, unresolved and missing-ID states.
+It is not the client file hash. A claim and its reply are separate commits;
+each changes the digest. Serialize host updates and advance the retained value
+only after reconciling the intended changes. On mismatch, missing state or an
+uncertain commit, stop and reconcile independently. Never take a fresh digest
+from a suspect file and retry.
+
+This detects divergence from the retained snapshot, not changes lost before
+the host saved a new checkpoint. It does not make external storage or dispatch
+atomic, protect against an untrusted writer or prevent transport retries.
+Do not use network filesystems or multiple ledgers as a distributed lock.
+No cluster credentials are needed for the tests.
 
 ## Inputs
 
@@ -136,7 +161,7 @@ of zero callback calls without a corresponding event in the supplied slice.
 | 3 | `unsupported` | Invalid files, fields, version, counter or nonterminal event. |
 
 From a checkout with test dependencies installed, run
-`npx vitest run tests/trino-observation.test.ts tests/trino-ledger.test.ts`.
+`npx vitest run --dir tests tests/trino-observation.test.ts tests/trino-ledger.test.ts`.
 Set `ODAP_TEST_PYTHON` to
 override the interpreter. Tests run the standalone script in an isolated
 directory and never submit to an external service.

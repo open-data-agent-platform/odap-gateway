@@ -20,7 +20,7 @@ import json, sqlite3, subprocess, sys
 from dataclasses import replace
 from pathlib import Path
 sys.path.insert(0, str(Path.cwd()))
-from trino.ledger import ProbeLedger, IncompleteLedger
+from trino.ledger import ProbeLedger, IncompleteLedger, StaleCheckpoint
 from trino.observe import observe
 path = Path("private cohort #1.db").absolute()
 def unexpected(*args):
@@ -255,5 +255,138 @@ event = dict(metadata=dict(queryId="query",queryState="FINISHED"), failureInfo=N
 report = correlate(ledger, [event])
 assert report["status"] == "matched" and report["results"][0]["recordedOutcome"] == "succeeded"
 assert not any(report[k] for k in ("executionVerified","authorizationGranted","sourceVerified","costVerified"))
+`);
+});
+
+it("binds the ledger scope and sorted logical rows across reopen and physical rewrites", () => {
+  exercise(`
+from hashlib import sha256
+def reference(rows):
+    scope = ["odap-trino-ledger/v1", ledger.ledger_id, "tenant", "cluster"]
+    raw = json.dumps(["odap-trino-checkpoint/v1", scope, rows], separators=(",",":"))
+    return sha256(raw.encode("ascii")).hexdigest()
+initial = ledger.checkpoint_sha256()
+assert initial == reference([])
+assert ProbeLedger.create(Path("other.db"), "tenant", "cluster").checkpoint_sha256() != initial
+rejects(IncompleteLedger, lambda: ledger.client_bytes(expected_checkpoint=initial))
+status = ledger.probe_once("intent","trace","user",admit,send,expected_checkpoint=initial)
+assert status.state == "recorded" and not status.replayed
+ledger.probe_once("a","first","u",lambda *_:"denied",unexpected)
+pin = reference([["a","first","u","denied",None,None],
+                 ["intent","trace","user","admitted","intent","query"]])
+db = sqlite3.connect(path)
+db.execute("VACUUM")
+db.close()
+assert child("print(json.dumps(ledger.checkpoint_sha256()))") == pin
+assert ledger.client_bytes(expected_checkpoint=pin) == ledger.client_bytes()
+assert ledger.probe_once("intent","trace","user",unexpected,unexpected,expected_checkpoint=pin).replayed
+assert ledger.checkpoint_sha256() == pin and Path("calls").read_text() == "1"
+`);
+});
+
+it("rejects an older complete copy with the same ledger ID before replay, decision or export", () => {
+  exercise(`
+ledger.probe_once("first","old","user",lambda *_:"denied",unexpected)
+before = ledger.checkpoint_sha256()
+backup = path.read_bytes()
+ledger.probe_once("intent","trace","user",admit,send,expected_checkpoint=before)
+latest = ledger.checkpoint_sha256()
+assert latest != before
+path.write_bytes(backup)
+assert ledger.checkpoint_sha256() == before and len(client(ledger)["attempts"]) == 1
+for intent, trace in [("first","old"), ("intent","trace"), ("new","next")]:
+    rejects(StaleCheckpoint, lambda: ledger.probe_once(intent,trace,"user",unexpected,unexpected,
+            expected_checkpoint=latest))
+rejects(StaleCheckpoint, lambda: ledger.client_bytes(expected_checkpoint=latest))
+assert ledger.checkpoint_sha256() == before and Path("calls").read_text() == "1"
+`);
+});
+
+it("distinguishes a committed unresolved claim from a reply with a missing ID", () => {
+  exercise(`
+initial = ledger.checkpoint_sha256()
+pending = []
+def lost(sql, headers):
+    pending.append(ledger.checkpoint_sha256())
+    rejects(IncompleteLedger, lambda: ledger.client_bytes(expected_checkpoint=pending[0]))
+    rejects(StaleCheckpoint, lambda: ledger.client_bytes(expected_checkpoint=initial))
+    send(sql, headers)
+    return {}
+status = ledger.probe_once("intent","trace","user",admit,lost,expected_checkpoint=initial)
+latest = ledger.checkpoint_sha256()
+assert status.state == "missing-id" and len({initial, pending[0], latest}) == 3
+rejects(StaleCheckpoint, lambda: ledger.client_bytes(expected_checkpoint=pending[0]))
+assert json.loads(ledger.client_bytes(expected_checkpoint=latest))["attempts"][0]["calls"] == 1
+assert Path("calls").read_text() == "1"
+`);
+});
+
+it("allows only one new claim across processes using the same retained checkpoint", () => {
+  exercise(`
+from concurrent.futures import ThreadPoolExecutor
+pin = ledger.checkpoint_sha256()
+def compete(index):
+    return child(f"""
+def decide(*args):
+    with Path("decisions").open("a") as log:
+        log.write("1")
+    return "admitted"
+def submit(sql, headers):
+    with Path("calls").open("a") as log:
+        log.write("1")
+    return {{"id":"query"}}
+try:
+    status = ledger.probe_once("intent{index}","trace{index}","user",decide,submit,
+                               expected_checkpoint="{pin}")
+    print(json.dumps(status.state))
+except StaleCheckpoint:
+    print(json.dumps("stale"))
+""")
+with ThreadPoolExecutor(max_workers=3) as pool:
+    assert sorted(pool.map(compete, range(3))) == ["recorded","stale","stale"]
+assert Path("calls").read_text() == Path("decisions").read_text() == "1"
+assert len(client(ledger)["attempts"]) == 1
+`);
+});
+
+it("never treats a malformed or absent host value as an omitted guard", () => {
+  exercise(`
+pin = ledger.checkpoint_sha256()
+for bad in (None, False, "", "A"*64, "g"*64, pin[:-1], pin+"0", pin+chr(10), pin.encode(), [pin]):
+    rejects(ValueError, lambda: ledger.client_bytes(expected_checkpoint=bad))
+    rejects(ValueError, lambda: ledger.probe_once("intent","trace","user",unexpected,unexpected,
+            expected_checkpoint=bad))
+assert ledger.checkpoint_sha256() == pin
+`);
+});
+
+it("detects changed replies even when the ledger has the same number of rows", () => {
+  exercise(`
+run(ledger)
+pin = ledger.checkpoint_sha256()
+db = sqlite3.connect(path)
+db.execute("UPDATE replies SET query_id='changed'")
+db.commit()
+db.close()
+rejects(StaleCheckpoint, lambda: ledger.client_bytes(expected_checkpoint=pin))
+rejects(StaleCheckpoint, lambda: ledger.probe_once("new","next","user",unexpected,unexpected,
+        expected_checkpoint=pin))
+assert ledger.checkpoint_sha256() != pin
+`);
+});
+
+it("rejects orphaned replies rather than checkpointing only the joined rows", () => {
+  exercise(`
+run(ledger)
+pin = ledger.checkpoint_sha256()
+db = sqlite3.connect(path)
+db.execute("PRAGMA foreign_keys=OFF")
+db.execute("INSERT INTO replies VALUES ('other','orphan')")
+db.commit()
+db.close()
+rejects(ValueError, ledger.checkpoint_sha256)
+rejects(ValueError, ledger.client_bytes)
+rejects(ValueError, lambda: ledger.probe_once("new","next","user",unexpected,unexpected,
+        expected_checkpoint=pin))
 `);
 });
