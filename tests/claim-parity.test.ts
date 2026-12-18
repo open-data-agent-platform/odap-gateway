@@ -2,14 +2,15 @@ import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { openPostgresSqliteControl } from "../integrations/postgresql/sqlite-control";
+import { openPostgresSqliteControl, PostgresControlStoreError } from "../integrations/postgresql/sqlite-control";
 import { revokeContract } from "../lib/contract-lifecycle";
-import type { D1Database } from "../lib/d1";
+import type { D1Database, D1Value } from "../lib/d1";
 import { handoffDelegatedRead } from "../lib/delegated-handoff";
 import { prepareDelegatedJob } from "../lib/delegated-job-preparation";
-import { claimPostgresRead } from "../lib/postgresql-control";
+import { claimPostgresRead, inspectPostgresRead } from "../lib/postgresql-control";
 import { retireSemanticRelease } from "../lib/semantic-candidate-storage";
 import { installedDelegationFixture } from "./fixtures/delegation";
+import { heldClaim } from "./fixtures/held-claim";
 import { jobSqlite, jobTransactionalDatabase } from "./fixtures/job-sqlite";
 import { postgresBarrier } from "./fixtures/postgresql";
 import { pgAccess, pgRun } from "./fixtures/postgresql-control";
@@ -56,16 +57,15 @@ async function postgres(db: D1Database) {
 }
 
 // Pause after compilation but before the unmodified INSERT ... SELECT ... RETURNING.
-function atInsert(db: D1Database, table: string, before: () => Promise<void>, clock?: { file: string; mode: string }): D1Database {
+type Insert = (sql: string, values: D1Value[], proceed: () => Promise<unknown>) => Promise<unknown>;
+function atInsert(db: D1Database, table: string, insert: Insert): D1Database {
   return { prepare(sql) {
     const statement = db.prepare(sql);
     if (!sql.startsWith("INSERT INTO " + table)) return statement;
     return { ...statement, bind(...values) {
       const bound = statement.bind(...values);
       return { ...bound, async first<T>() {
-        await before();
-        if (clock) return jobSqlite(clock.file, clock.mode, sql, values) as Promise<T | null>;
-        return bound.first<T>();
+        return insert(sql, values, () => bound.first()) as Promise<T | null>;
       } };
     } };
   } };
@@ -73,6 +73,55 @@ function atInsert(db: D1Database, table: string, before: () => Promise<void>, cl
 
 const checks = ["allowed", "foreign", "revoked", "retired", "inactive"] as const;
 type Scenario = typeof checks[number] | "before" | "at" | "past" | "race";
+const decisions = ["commit", "lost-ack", "rollback", "rollback-revoke"] as const;
+type Decision = typeof decisions[number];
+type Fixture = Awaited<ReturnType<typeof postgres | typeof bigQuery>>;
+
+async function underLock(f: Fixture, file: string, db: D1Database, decision: Decision) {
+  const rollback = decision === "rollback" || decision === "rollback-revoke";
+  const python = jobTransactionalDatabase(() => file);
+  let collisions = 0;
+  const writer = atInsert(python, f.table, (sql, values) =>
+    heldClaim(file, sql, values, decision === "rollback-revoke" ? "rollback" : decision, async () => {
+      const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+      const observer = new DatabaseSync(file);
+      try {
+        expect(observer.prepare("SELECT count(*) n FROM " + f.table).get()?.n).toBe(0);
+        expect(observer.prepare("SELECT count(*) n FROM evidence_receipts").get()?.n).toBe(f.pendingAtPreparation ? 1 : 0);
+        // Check SQLite's actual BUSY diagnostic before testing the sanitized store error.
+        expect(() => observer.exec("BEGIN IMMEDIATE")).toThrow(expect.objectContaining({ errcode: 5 }));
+      } finally { observer.close(); }
+      // Allow preflight reads through WAL; the Node store takes a writer lock
+      // even for SELECT, so switch to it only for the competing final write.
+      const contender = atInsert(python, f.table, async (query, params) => {
+        collisions++;
+        return db.prepare(query).bind(...params).first();
+      });
+      await expect(f.claim(contender, false, "contender")).rejects.toBeInstanceOf(PostgresControlStoreError);
+      if (f.send) expect(f.send).not.toHaveBeenCalled();
+    }));
+  expect(await f.claim(writer, false, "writer")).toBe(decision === "commit");
+  expect(collisions).toBe(1);
+  if (f.send) expect(f.send).toHaveBeenCalledTimes(decision === "commit" ? 1 : 0);
+  const fresh = openPostgresSqliteControl(file);
+  try {
+    const count = (table: string) => fresh.db.prepare("SELECT count(*) n FROM " + table).first("n");
+    expect(await count(f.table)).toBe(rollback ? 0 : 1);
+    expect(await count("evidence_receipts")).toBe(f.pendingAtPreparation || !rollback ? 1 : 0);
+    if (decision === "rollback-revoke") await f.revoke();
+    // Only a confirmed rollback with unchanged authority can result in a new claim.
+    if (decision === "rollback") expect(await f.claim(fresh.db, false, "replacement")).toBe(true);
+    if (decision === "rollback-revoke") expect(await f.claim(fresh.db, false, "retry")).toBe(false);
+    const expected = decision === "rollback-revoke" ? 0 : 1;
+    if (!f.pendingAtPreparation) {
+      const state = await inspectPostgresRead(pgAccess(fresh.db), "request");
+      expect(state.used_attempts).toBe(expected);
+      if (expected) expect(state).toMatchObject({
+        state: "observation-required", intent_id: rollback ? "replacement" : "writer",
+      });
+    }
+  } finally { fresh.close(); }
+}
 let dir: string;
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), "odap-claim-parity-"));
@@ -81,7 +130,7 @@ beforeAll(async () => {
 afterAll(async () => { if (dir) await rm(dir, { recursive: true, force: true }); });
 
 describe.each([["BigQuery", bigQuery], ["PostgreSQL", postgres]] as const)("%s final claim", (_name, setup) => {
-  async function run(scenario: Scenario, driver: "node" | "python") {
+  async function run(scenario: Scenario | Decision, driver: "node" | "python") {
     const file = join(dir, crypto.randomUUID() + ".db");
     await copyFile(join(dir, "schema.db"), file);
     const store = openPostgresSqliteControl(file);
@@ -109,15 +158,24 @@ describe.each([["BigQuery", bigQuery], ["PostgreSQL", postgres]] as const)("%s f
           expect(result.meta?.changes).toBe(1);
         }
       };
-      const clock = ["before", "at", "past"].includes(scenario) ? { file, mode: "first-" + scenario + "-contract-expiry" } : undefined;
+      const clock = ["before", "at", "past"].includes(scenario) ? "first-" + scenario + "-contract-expiry" : undefined;
       const python = jobTransactionalDatabase(() => file);
-      const attempt = (client: D1Database, id: string) => f.claim(atInsert(client, f.table, before, clock), scenario === "foreign", id);
-      const outcomes = scenario === "race" ? await Promise.all([attempt(python, "one"), attempt(db, "two")])
-        : [await attempt(driver === "node" ? db : python, "one")];
-      const expected = ["allowed", "before", "race"].includes(scenario) ? 1 : 0;
-      const refusedBeforeInsert = scenario === "foreign" && f.table === "dispatch_claims";
-      expect(arrivals).toBe(scenario === "race" ? 2 : refusedBeforeInsert ? 0 : 1);
-      expect(outcomes.filter(Boolean)).toHaveLength(expected);
+      const attempt = (client: D1Database, id: string) => f.claim(atInsert(client, f.table, async (sql, values, proceed) => {
+        await before();
+        if (clock) return jobSqlite(file, clock, sql, values);
+        return proceed();
+      }), scenario === "foreign", id);
+      const decision = decisions.find(d => d === scenario);
+      const expected = ["allowed", "before", "race", "commit", "lost-ack", "rollback"].includes(scenario) ? 1 : 0;
+      if (decision) {
+        await underLock(f, file, db, decision);
+      } else {
+        const outcomes = scenario === "race" ? await Promise.all([attempt(python, "one"), attempt(db, "two")])
+          : [await attempt(driver === "node" ? db : python, "one")];
+        const refusedBeforeInsert = scenario === "foreign" && f.table === "dispatch_claims";
+        expect(arrivals).toBe(scenario === "race" ? 2 : refusedBeforeInsert ? 0 : 1);
+        expect(outcomes.filter(Boolean)).toHaveLength(expected);
+      }
 
       const reopened = openPostgresSqliteControl(file);
       try {
@@ -131,7 +189,7 @@ describe.each([["BigQuery", bigQuery], ["PostgreSQL", postgres]] as const)("%s f
           expect(receipt).toMatchObject({ tenant_id: tenant, contract_id: contractId, release_id: releaseId, outcome: "pending" });
           if (expected) expect(claims.results).toEqual([{ tenant_id: tenant, intent_id: receipt.intent_id }]);
         }
-        if (f.send) expect(f.send).toHaveBeenCalledTimes(expected);
+        if (f.send) expect(f.send).toHaveBeenCalledTimes(scenario === "lost-ack" ? 0 : expected);
         // A peer with the same role must not consume the original tenant's authorization.
         if (scenario === "foreign") expect(await f.claim(reopened.db, false, "original")).toBe(true);
         expect(network).not.toHaveBeenCalled();
@@ -144,4 +202,5 @@ describe.each([["BigQuery", bigQuery], ["PostgreSQL", postgres]] as const)("%s f
   }
   it.each(["before", "at", "past"] as const)("python: %s approval expiry", edge => run(edge, "python"), 30000);
   it("admits exactly one of two prepared clients", () => run("race", "node"), 30000);
+  it.each(decisions)("held write: %s", decision => run(decision, "python"), 30000);
 });

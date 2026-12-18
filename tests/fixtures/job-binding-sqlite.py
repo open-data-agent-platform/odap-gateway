@@ -126,7 +126,21 @@ else:
                            (future if v == "now" else v,)).fetchone()[0])
     sql, params = json.loads(sys.argv[3])
     cursor = db.execute(sql, params)
-    if mode in edges or mode in ("first", "readonly-first", "first-after-expiry", "readonly-first-after-expiry", "first-at-scan-expiry"):
+    if mode == "hold-claim":
+        # Do not expose the RETURNING row to the sender before commit.
+        (claim,) = cursor.fetchall()
+        if not db.in_transaction:
+            raise RuntimeError("claim not held")
+        print("held", flush=True)
+        decision = input()
+        if decision == "rollback":
+            db.rollback()
+        elif decision in ("commit", "lost-ack"):
+            db.commit()
+        else:
+            raise ValueError("unknown transaction decision")
+        result = dict(claim) if decision == "commit" else None
+    elif mode in edges or mode in ("first", "readonly-first", "first-after-expiry", "readonly-first-after-expiry", "first-at-scan-expiry"):
         row = cursor.fetchone()
         result = dict(row) if row is not None else None
     else:

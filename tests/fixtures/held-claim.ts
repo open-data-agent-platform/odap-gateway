@@ -1,0 +1,41 @@
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+import type { D1Value } from "../../lib/d1";
+
+// The child waits for the competing write, not a guessed delay. Never use
+// a RETURNING row or even a complete response from an unsuccessful child.
+export async function heldClaim(file: string, sql: string, values: D1Value[],
+  decision: "commit" | "rollback" | "lost-ack", compete: () => Promise<void>) {
+  const python = process.env.ODAP_TEST_PYTHON || (process.platform === "win32" ? "python" : "python3");
+  const child = spawn(python, ["-I", "-S", "-B", "tests/fixtures/job-binding-sqlite.py",
+    file, "hold-claim", JSON.stringify([sql, values])], { windowsHide: true, timeout: 15000 });
+  let failed = false;
+  child.on("error", () => { failed = true; });
+  child.stdin.on("error", () => { failed = true; });
+  child.stderr.on("data", () => { failed = true; });
+  const closed = new Promise<boolean>(resolve => {
+    child.once("close", (code, signal) => resolve(code === 0 && signal === null));
+  });
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  try {
+    let held = false, reply: string | undefined;
+    for await (const line of lines) {
+      if (!held) {
+        if (line !== "held") throw new Error("Missing claim checkpoint");
+        held = true;
+        await compete();
+        child.stdin.end(decision + "\n");
+      } else {
+        if (reply !== undefined) throw new Error("Extra claim response");
+        reply = line;
+      }
+    }
+    if (!await closed || failed || !reply) throw new Error("Unconfirmed transaction fixture");
+    const result: unknown = JSON.parse(reply);
+    if (decision !== "commit" && result !== null) throw new Error("Unexpected claim acknowledgement");
+    return result;
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await closed;
+  }
+}

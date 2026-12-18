@@ -25,7 +25,7 @@ npm ci
 node node_modules/vitest/vitest.mjs run --dir tests --environment node --pool=forks --maxWorkers=1 tests/claim-parity.test.ts --reporter=json --outputFile=claim-parity.json
 ```
 
-Require process exit 0 and 28 passed tests with none skipped. Inspect the
+Require process exit 0 and 36 passed tests with none skipped. Inspect the
 individual names and statuses under `testResults[].assertionResults`.
 After dependency installation the test uses no provider or production credentials.
 
@@ -51,6 +51,28 @@ BigQuery uses a counted local sender; PostgreSQL stops at the control claim.
 No provider query runs. The clients are SQLite bindings for the control
 store, not independent agent implementations. These checks do not establish
 live service behavior, third-party reproduction, or protocol certification.
+
+### While the claim is uncommitted
+
+Eight of the 36 cases hold the actual claim transaction open in Python
+after the insert returns a row. A separate connection must see neither
+the claim nor any new receipt, and must report `SQLITE_BUSY` on a write
+attempt. The competing client uses Python for preflight reads and the
+Node binding for its final insert. The binding must report a store error,
+not a policy denial. The writer waits for that result before proceeding.
+
+| Writer decision | Claims after reopening | Result of a separate claim attempt | Total local BigQuery sends |
+| --- | ---: | --- | ---: |
+| Commit, return confirmation | 1 | Refused | 1 |
+| Commit, withhold confirmation | 1 | Refused | 0 |
+| Roll back, authorization still valid | 0 | One new claim, then refusal | 1 |
+| Roll back, then revoke | 0 | Refused | 0 |
+
+Withholding the result models a lost acknowledgement, not a network
+failure. The extra attempt is an explicit test of the durable guard, not
+an automatic resend. For PostgreSQL, each retained claim uses one budget
+attempt and remains pending observation. A rollback must leave no such
+claim or receipt. The BigQuery preparation receipt survives either way.
 
 ## PostgreSQL request and approval parity
 
