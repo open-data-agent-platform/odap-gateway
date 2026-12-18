@@ -1,17 +1,17 @@
-"""Reconcile two pinned, operator-normalized Snowflake metadata files offline."""
+"""Reconcile pinned, operator-normalized Snowflake metadata exports offline."""
 
 import argparse
-from collections import Counter, defaultdict
-from datetime import datetime
 import hashlib
 import json
-from pathlib import Path
 import re
 import sys
-
+from collections import Counter, defaultdict
+from datetime import datetime
+from pathlib import Path
 
 PROFILE = "odap-snowflake-correlation/v1"
 LIMIT = 4 * 1024 * 1024
+MAX_BATCHES = 64
 SCOPE = ("tenantId", "accountId")
 TURN = ("requestId", "agentId", "threadId", "traceId")
 IDENTITY = ("principalId", "roleId")
@@ -19,6 +19,7 @@ VIEW = ("viewId", "definitionDigest")
 REQUEST = (*TURN, *IDENTITY, *VIEW, "intentId", "issuedAt", "dueAt")
 SPAN = (*TURN, *VIEW, "spanId", "queryId", "observedAt")
 QUERY = (*IDENTITY, "queryId", "outcome", "endedAt", "observedAt")
+TABLES = {"views": (*VIEW, "observedAt"), "spans": SPAN, "queries": QUERY}
 EXIT = {"matched": 0, "conflict": 1, "insufficient": 2, "unsupported": 3}
 
 
@@ -33,15 +34,22 @@ def unique(pairs):
     return obj
 
 
-def load(path, pin):
+def _read(path, limit):
     with Path(path).open("rb") as stream:
-        data = stream.read(LIMIT + 1)
-    require(len(data) <= LIMIT)
-    if hashlib.sha256(data).hexdigest() != pin:
-        return None
+        data = stream.read(limit + 1)
+    require(len(data) <= limit)
+    return data
+
+
+def _decode(data):
     obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
     require(isinstance(obj, dict))
     return obj
+
+
+def load(path, pin):
+    data = _read(path, LIMIT)
+    return _decode(data) if hashlib.sha256(data).hexdigest() == pin else None
 
 
 def validate(row, fields):
@@ -95,11 +103,33 @@ def report(status, **details):
                 costVerified=False, sourceVerified=False, **details)
 
 
-def reconcile(expected, export):
+def _extend(export, supplements):
+    # A replay may carry an old capture time, but a new projection cannot
+    # appear retroactively inside a window the receiver has already closed.
+    merged = {**export, **{name: list(export[name]) for name in TABLES}}
+    seen = {name: {tuple(sorted(row.items())) for row in export[name]} for name in TABLES}
+    for batch in supplements:
+        unpack(batch, TABLES)
+        if select(batch, SCOPE) != select(export, SCOPE):
+            return None, "scope"
+        if batch["cutoffAt"] <= merged["cutoffAt"]:
+            return None, "cutoff_order"
+        for name in TABLES:
+            for row in batch[name]:
+                projection = tuple(sorted(row.items()))
+                if projection not in seen[name] and row["observedAt"] <= merged["cutoffAt"]:
+                    return None, "backdated_observation"
+                seen[name].add(projection)
+                merged[name].append(row)
+        merged["cutoffAt"] = batch["cutoffAt"]
+    return merged, None
+
+
+def reconcile(expected, export, *, supplements=()):
     if expected is None or export is None:
         return report("conflict", reason="pin")
     unpack(expected, {"requests": REQUEST})
-    unpack(export, {"views": (*VIEW, "observedAt"), "spans": SPAN, "queries": QUERY})
+    unpack(export, TABLES)
     if select(expected, SCOPE) != select(export, SCOPE):
         return report("conflict", reason="scope")
     cutoff = expected["cutoffAt"]
@@ -112,6 +142,14 @@ def reconcile(expected, export):
         require(len({row[key] for row in requests}) == len(requests))
     for row in requests:
         require(row["issuedAt"] <= row["dueAt"] and row["issuedAt"] <= cutoff)
+
+    # Freeze the original receiver set and deadlines. Only the horizon for
+    # deciding whether missing evidence is overdue may advance.
+    if supplements:
+        export, reason = _extend(export, supplements)
+        if reason:
+            return report("conflict", reason=reason)
+        cutoff = export["cutoffAt"]
 
     views, dv = group(export["views"], VIEW)
     spans, ds = group(export["spans"], ("requestId",))
@@ -168,18 +206,46 @@ def reconcile(expected, export):
 
         if errors:
             conflict = True
-            results.append(dict(index=index, status="conflict", errors=errors, missing=missing))
+            results.append({"index": index, "status": "conflict", "errors": errors, "missing": missing})
         elif missing:
-            results.append(dict(index=index, status="insufficient", missing=missing,
-                                overdue=cutoff > row["dueAt"]))
+            results.append({"index": index, "status": "insufficient", "missing": missing,
+                            "overdue": cutoff > row["dueAt"]})
         else:
-            results.append(dict(index=index, status="matched", recordedOutcome=outcome,
-                                late=max(observations) > row["dueAt"]))
+            results.append({"index": index, "status": "matched", "recordedOutcome": outcome,
+                            "late": max(observations) > row["dueAt"]})
 
     incomplete = orphans or any(r["status"] == "insufficient" for r in results)
     status = "conflict" if conflict else "insufficient" if incomplete else "matched"
-    return report(status, results=results, duplicates=dict(views=dv, spans=ds, queries=dq),
+    return report(status, results=results, duplicates={"views": dv, "spans": ds, "queries": dq},
                   unexpectedRequests=extra, unexpectedViews=unexpected_views, unlinkedQueries=orphans)
+
+
+def reconcile_files(args):
+    require(len(args.supplement) < MAX_BATCHES)
+    if args.supplement and args.series_sha256 is None:
+        return report("unsupported", reason="series_pin_required")
+    expected = load(args.requests, args.requests_sha256)
+    first = _read(args.observations, LIMIT)
+    if expected is None or hashlib.sha256(first).hexdigest() != args.observations_sha256:
+        return report("conflict", reason="pin")
+    if args.series_sha256 is None:
+        return reconcile(expected, _decode(first))
+
+    remaining = LIMIT - len(first)
+    extras = []
+    pins = [args.observations_sha256]
+    for path in args.supplement:
+        data = _read(path, remaining)
+        remaining -= len(data)
+        extras.append(data)
+        pins.append(hashlib.sha256(data).hexdigest())
+    frame = ["odap-snowflake-exports/v1", args.requests_sha256, pins]
+    encoded = json.dumps(frame, separators=(",", ":")).encode("ascii")
+    if hashlib.sha256(encoded).hexdigest() != args.series_sha256:
+        return report("conflict", reason="series_pin")
+    result = reconcile(expected, _decode(first), supplements=[_decode(data) for data in extras])
+    result["observationBatches"] = len(pins)
+    return result
 
 
 def main():
@@ -188,10 +254,12 @@ def main():
     parser.add_argument("observations")
     parser.add_argument("--requests-sha256", required=True)
     parser.add_argument("--observations-sha256", required=True)
+    parser.add_argument("--supplement", action="append", default=[], metavar="FILE",
+                        help="append a later metadata export in cutoff order (repeatable)")
+    parser.add_argument("--series-sha256", help="trusted receiver and ordered export series pin")
     args = parser.parse_args()
     try:
-        result = reconcile(load(args.requests, args.requests_sha256),
-                           load(args.observations, args.observations_sha256))
+        result = reconcile_files(args)
     except (OSError, ValueError, RecursionError):
         result = report("unsupported", reason="input")
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))

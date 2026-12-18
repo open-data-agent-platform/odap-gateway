@@ -21,7 +21,8 @@ expected role from the query being checked. Both files are UTF-8 JSON objects
 - `tenantId`, `accountId`: stable opaque aliases. Isolate each scope **before**
   aliasing, use the same mapping on both sides, and do not mix accounts.
 - `cutoffAt`: shared observation horizon. All times use UTC, exactly
-  `YYYY-MM-DDTHH:mm:ss.sssZ`. Later arrivals need a new pair and new pins.
+  `YYYY-MM-DDTHH:mm:ss.sssZ`. For later arrivals, retain the original
+  pair and pin the [ordered supplements](#late-exports) separately.
 
 Add these arrays to the indicated file. Every listed field is required.
 IDs are case-sensitive pseudonyms, 1–128 ASCII letters, digits, underscores
@@ -77,6 +78,55 @@ Identical rows count once, even with reordered keys. Different captures
 under one identity are not silently merged. No cost is inferred from a
 duplicate or absent event; credits, currency and hard budget enforcement
 are outside this profile. This report is not a signed receipt.
+
+## Late exports
+
+If query history arrives after the spans, keep both initial files intact.
+Each supplement uses the same export envelope, including empty arrays for
+tables with no additions. Use the same tenant, account and alias mapping.
+Supply a strictly later `cutoffAt` for each delivery. Do not add requests
+or change their deadlines; start a separate batch for a new cohort.
+
+```sh
+python3 -I -B -S integrations/snowflake/reconcile.py requests.json observations.json \
+  --requests-sha256 "$REQUESTS_SHA256" --observations-sha256 "$OBSERVATIONS_SHA256" \
+  --supplement late-1.json --supplement late-2.json --series-sha256 "$SERIES_SHA256"
+```
+
+For this example, compute the series pin from the independently retained
+lowercase SHA-256 digests of the exact bytes, in delivery order:
+
+```python
+import hashlib
+import json
+
+frame = [
+    "odap-snowflake-exports/v1",
+    requests_sha256,
+    [observations_sha256, late_1_sha256, late_2_sha256],
+]
+series_sha256 = hashlib.sha256(
+    json.dumps(frame, separators=(",", ":")).encode("ascii")
+).hexdigest()
+```
+
+Always pass the latest trusted series pin when reviewing a series, even
+when no supplements arrived. It detects omission, replacement and reordering
+relative to that list. Without either option the command checks only the
+initial pair. A supplement without a series pin is unsupported. Allow at
+most 64 exports totaling 4 MiB before deduplication, including the first
+export, plus the original 4 MiB receiver limit.
+
+- A new row must have `observedAt` **after** the preceding cutoff and no
+  later than its own cutoff. A query may have ended earlier. Exact replays
+  keep their first capture time and count as duplicates even across files.
+- The report uses the original request indexes and the final cutoff for
+  `overdue`. Check the batch status before reading results.
+  `observationBatches` counts the pinned files, not successful queries.
+- The reader rechecks every link across all files. A late span can link
+  an earlier orphan query or reveal that two turns shared a query ID.
+  A changed outcome is a conflict, not a correction. The reader never
+  submits a query or rewrites the original files.
 
 To reproduce the synthetic checks from a checkout with test dependencies
 installed, run `npx vitest run tests/snowflake-reconciliation.test.ts`.
