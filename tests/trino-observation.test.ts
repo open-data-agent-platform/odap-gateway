@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -81,6 +81,128 @@ function check(attempts: ReturnType<typeof attempt>[], events: ReturnType<typeof
   });
   return report;
 }
+
+function listener(...events: ReturnType<typeof event>[]) {
+  return JSON.stringify({ ...scope, events });
+}
+
+function seriesPin(client: string, batches: string[]) {
+  return sha(JSON.stringify(["odap-trino-listeners/v1", sha(client), batches.map(sha)]));
+}
+
+function series(client: string, batches: string[], exit: number, pin: string | null = seriesPin(client, batches)) {
+  const files = ["fixed.json", ...batches.map((_, i) => "batch-" + i + ".json")];
+  const contents = [client, ...batches];
+  files.forEach((file, i) => writeFileSync(join(dir, file), contents[i]));
+  const stdout = invoke(["observe.py", files[0], files[1],
+    "--client-sha256", sha(client), "--listener-sha256", sha(batches[0]),
+    ...files.slice(2).flatMap(file => ["--supplement", file]),
+    ...(pin === null ? [] : ["--series-sha256", pin])], exit);
+  files.forEach((file, i) => expect(readFileSync(join(dir, file), "utf8")).toBe(contents[i]));
+  expect(stdout).not.toContain("private-");
+  expect(stdout).not.toMatch(/[0-9a-f]{64}/);
+  const report = JSON.parse(stdout);
+  expect(report).toMatchObject({
+    status: ["matched", "conflict", "insufficient", "unsupported"][exit], profile: scope.profile,
+    executionVerified: false, sourceVerified: false, authorizationGranted: false, costVerified: false,
+  });
+  return report;
+}
+
+describe("pinned Trino listener supplements", () => {
+  const fixed = JSON.stringify({ ...scope, attempts: [attempt(1)] });
+  const success = listener(event(1));
+  const cancelled = event(1, { name: "USER_CANCELED", code: 3 });
+
+  it("recovers missing completions in separate deliveries without changing the client or counting replays twice", () => {
+    const attempts = [attempt(1), attempt(2), attempt(3)];
+    const client = JSON.stringify({ ...scope, attempts });
+    const failure = event(3, { name: "SYNTAX_ERROR", code: 1 });
+    const batches = [listener(), listener(event(2), failure), listener(cancelled, event(2))];
+    expect(series(client, batches.slice(0, 1), 2).results.map((r: { reason: string }) => r.reason))
+      .toEqual(["missing_event", "missing_event", "missing_event"]);
+    expect(series(client, batches.slice(0, 2), 2).results).toMatchObject([
+      { reason: "missing_event" }, { recordedOutcome: "succeeded" }, { recordedOutcome: "failed" },
+    ]);
+    const full = check(attempts, [cancelled, event(2), failure], 0);
+    expect(series(client, batches, 0)).toEqual({ ...full, duplicateEvents: 1, listenerBatches: 3 });
+    expect(series(client, [...batches, batches[2]], 0)).toEqual({ ...full, duplicateEvents: 3, listenerBatches: 4 });
+  });
+
+  it.each(["terminal", "usage", "partial"])("never replaces contradictory %s evidence, in either order", field => {
+    const changed = field === "terminal" ? cancelled : event(1);
+    if (field === "usage") changed.statistics.outputRows++;
+    if (field === "partial") changed.statistics.complete = false;
+    const other = listener(changed);
+    for (const pair of [[success, other], [other, success]]) {
+      expect(series(fixed, [...pair, success], 1)).toMatchObject({
+        listenerBatches: 3, duplicateEvents: 1, results: [{ reason: "ambiguous_completion" }],
+      });
+    }
+  });
+
+  it("keeps a lost client ID unknown even with a late completion and exact replicas", () => {
+    const client = JSON.stringify({ ...scope, attempts: [{ ...attempt(1), queryId: null }] });
+    const large = success.replace('"physicalInputBytes":350', '"physicalInputBytes":9223372036854775807');
+    expect(series(client, [listener(), large, large], 2).results[0]).toEqual({
+      index: 0, status: "insufficient", reason: "client_id",
+    });
+    expect(series(fixed, [listener(), large], 0).results[0].usage.physicalInputBytes).toBe("9223372036854775807");
+  });
+
+  it("revisits a denial when activity appears after an initially empty capture", () => {
+    const client = JSON.stringify({ ...scope, attempts: [probe("denied").row] });
+    expect(series(client, [listener()], 0).results[0].recordedCalls).toBe(0);
+    expect(series(client, [listener(), success], 1).results[0].reason).toBe("denied_activity");
+  });
+
+  it("invalidates both traces when a later batch reuses the first query ID", () => {
+    const client = JSON.stringify({ ...scope, attempts: [attempt(1), attempt(2)] });
+    const second = event(2);
+    second.metadata.queryId = event(1).metadata.queryId;
+    expect(series(client, [success, listener(second)], 1).results)
+      .toMatchObject([{ status: "conflict" }, { status: "conflict" }]);
+  });
+
+  it.each(["tenantId", "clusterId"])("checks the %s of even an empty supplement before reporting any row", key => {
+    const other = JSON.stringify({ ...scope, [key]: "private-other", events: [] });
+    const report = series(fixed, [success, other], 1);
+    expect(report.reason).toBe("scope");
+    expect(report).not.toHaveProperty("results");
+  });
+
+  it("requires the retained series commitment, including the original client bytes and every batch position", () => {
+    const conflict = listener(cancelled);
+    const pin = seriesPin(fixed, [success, listener(), conflict]);
+    for (const batches of [[success], [success, conflict], [success, conflict, listener()],
+      [success, listener(), conflict + "\n"], [success, listener(), conflict, conflict]]) {
+      const report = series(fixed, batches, 1, pin);
+      expect(report.reason).toBe("series_pin");
+      expect(report).not.toHaveProperty("results");
+    }
+    expect(series(fixed + "\n", [success, listener(), conflict], 1, pin).reason).toBe("series_pin");
+    expect(series(fixed, [success, conflict], 3, null).reason).toBe("series_pin_required");
+  });
+
+  it("does not return a good prefix when a pinned supplement contains an invalid projection", () => {
+    for (const bad of [success.replace('"events":', '"events":[],"events":'),
+      success.replace('"483"', '"484"'), success.slice(0, -1)]) {
+      expect(series(fixed, [success, bad], 3)).not.toHaveProperty("results");
+    }
+  });
+
+  it("limits the entire set to 64 listener exports including the first", () => {
+    const batches = [success, ...Array<string>(63).fill(listener())];
+    expect(series(fixed, batches, 0).listenerBatches).toBe(64);
+    expect(series(fixed, [...batches, listener()], 3)).not.toHaveProperty("results");
+  });
+
+  it("enforces the shared byte budget before deduplication", () => {
+    const extra = listener().padEnd(4 * 1024 * 1024 - success.length);
+    expect(series(fixed, [success, extra], 0).listenerBatches).toBe(2);
+    expect(series(fixed, [success, extra + " "], 3)).not.toHaveProperty("results");
+  });
+});
 
 describe("isolated Trino 483 probe", () => {
   it("does not call the host for a denial or an unknown decision", () => {

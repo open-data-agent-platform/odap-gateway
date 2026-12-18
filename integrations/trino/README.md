@@ -210,6 +210,50 @@ of zero callback calls without a corresponding event in the supplied slice.
 | 2 | `insufficient` | Missing ID, completion, failure details or complete statistics. Never impute success or zero cost. |
 | 3 | `unsupported` | Invalid files, fields, version, counter or nonterminal event. |
 
+### Late listener deliveries
+
+Keep the original client and listener files unchanged. When more events
+arrive, supply each redacted listener export separately, oldest delivery
+first. Do not resubmit a probe or drop an earlier export to resolve a
+conflict. The client file and every delivery must cover the same cohort.
+
+```sh
+python3 -I -B -S integrations/trino/observe.py client.json listener.json \
+  --client-sha256 "$CLIENT_SHA256" --listener-sha256 "$LISTENER_SHA256" \
+  --supplement late-1.json --supplement late-2.json --series-sha256 "$SERIES_SHA256"
+```
+
+The receiver must independently retain the complete ordered list of file
+digests. For this example compute the series pin from those trusted lowercase
+hex values, **not** from whatever files arrived for review:
+
+```python
+import hashlib
+import json
+
+frame = [
+    "odap-trino-listeners/v1",
+    client_sha256,
+    [listener_sha256, late_1_sha256, late_2_sha256],
+]
+series_sha256 = hashlib.sha256(
+    json.dumps(frame, separators=(",", ":")).encode("ascii")
+).hexdigest()
+```
+
+Use the latest trusted pin on every review, even if only the first file
+arrives. A missing, reordered or replaced batch relative to that pin yields
+`conflict`; an unreadable file yields `unsupported`. A supplement without a
+series pin is unsupported. Without either option the original command checks
+one file only. Order binds the supplied history, not Trino event time.
+
+The limit is 64 listener files and 4 MiB **combined**, before deduplication,
+plus the original 4 MiB client limit. Check `listenerBatches` on a series
+report alongside the batch status. Identical event projections count once
+across files. A previously missing completion can now match, but a different
+terminal state or changed statistics for the same query are a conflict,
+not a correction. No listener delivery can supply a missing client ID.
+
 From a checkout with test dependencies installed, run
 `npx vitest run --dir tests tests/trino-observation.test.ts tests/trino-ledger.test.ts`.
 Set `ODAP_TEST_PYTHON` to

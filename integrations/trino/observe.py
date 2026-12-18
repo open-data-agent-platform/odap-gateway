@@ -17,6 +17,7 @@ COUNTERS = (
     "peakUserMemoryBytes",
 )
 LIMIT = 4 * 1024 * 1024
+MAX_BATCHES = 64
 EXIT = {"matched": 0, "conflict": 1, "insufficient": 2, "unsupported": 3}
 
 
@@ -72,15 +73,24 @@ def unique(pairs):
     return value
 
 
-def load(path, pin):
+def _read(path, limit):
     with Path(path).open("rb") as stream:
-        raw = stream.read(LIMIT + 1)
-    require(len(raw) <= LIMIT)
-    if hashlib.sha256(raw).hexdigest() != pin:
-        return None
+        raw = stream.read(limit + 1)
+    require(len(raw) <= limit)
+    return raw
+
+
+def _decode(raw):
     value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
     require(isinstance(value, dict))
     return value
+
+
+def load(path, pin):
+    raw = _read(path, LIMIT)
+    if hashlib.sha256(raw).hexdigest() != pin:
+        return None
+    return _decode(raw)
 
 
 def envelope(obj, key):
@@ -253,17 +263,73 @@ def observe(client, listener):
     )
 
 
+def observe_files(
+    client_path, client_pin, listener_path, listener_pin, extras, series_pin
+):
+    require(len(extras) < MAX_BATCHES)
+    if extras and series_pin is None:
+        return report("unsupported", reason="series_pin_required")
+    client = load(client_path, client_pin)
+    if client is None:
+        return report("conflict", reason="pin")
+
+    # Hash and parse the same bytes. Bound the entire listener series, not
+    # each file independently, and never publish a result for just a prefix.
+    batches = [_read(listener_path, LIMIT)]
+    if hashlib.sha256(batches[0]).hexdigest() != listener_pin:
+        return report("conflict", reason="pin")
+    if series_pin is not None:
+        remaining = LIMIT - len(batches[0])
+        pins = [listener_pin]
+        for path in extras:
+            raw = _read(path, remaining)
+            remaining -= len(raw)
+            batches.append(raw)
+            pins.append(hashlib.sha256(raw).hexdigest())
+        frame = ["odap-trino-listeners/v1", client_pin, pins]
+        encoded = json.dumps(frame, separators=(",", ":")).encode("ascii")
+        if hashlib.sha256(encoded).hexdigest() != series_pin:
+            return report("conflict", reason="series_pin")
+
+    listener = _decode(batches[0])
+    events = envelope(listener, "events")
+    for raw in batches[1:]:
+        extra = _decode(raw)
+        more = envelope(extra, "events")
+        if any(listener[key] != extra[key] for key in SCOPE):
+            return report("conflict", reason="scope")
+        events.extend(more)
+    result = observe(client, listener)
+    if series_pin is not None:
+        result["listenerBatches"] = len(batches)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("client")
     parser.add_argument("listener")
     parser.add_argument("--client-sha256", required=True)
     parser.add_argument("--listener-sha256", required=True)
+    parser.add_argument(
+        "--supplement",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="append a listener export in retained order (repeatable)",
+    )
+    parser.add_argument(
+        "--series-sha256", help="trusted client and listener series pin"
+    )
     args = parser.parse_args()
     try:
-        result = observe(
-            load(args.client, args.client_sha256),
-            load(args.listener, args.listener_sha256),
+        result = observe_files(
+            args.client,
+            args.client_sha256,
+            args.listener,
+            args.listener_sha256,
+            args.supplement,
+            args.series_sha256,
         )
     except (OSError, ValueError, RecursionError):
         result = report("unsupported", reason="input")
