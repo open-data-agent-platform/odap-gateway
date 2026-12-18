@@ -130,10 +130,14 @@ async function history(rest: Capture, mcp: Capture, order: "rest-then-mcp" | "mc
     JSON.stringify(mcp.id), ...rest.scope]);
 }
 
-async function invoke(args: string[]) {
-  const { stdout, stderr } = await exec(process.execPath, [
+function runVerifier(args: string[]) {
+  return exec(process.execPath, [
     "--permission", "--allow-fs-read=" + recipient, "--no-global-search-paths", ...args
   ], { cwd: recipient, env: { NODE_ENV: "test", SystemRoot: process.env.SystemRoot }, timeout: 10000 });
+}
+
+async function invoke(args: string[]) {
+  const { stdout, stderr } = await runVerifier(args);
   expect(stderr).toBe("");
   return JSON.parse(stdout);
 }
@@ -241,6 +245,20 @@ describe("ordered PostgreSQL captures", () => {
     await expect(history(terminal, requested, "rest-then-mcp")).rejects.toMatchObject(mismatch);
   });
 
+  it("explains the supplied order without treating changed bytes as a failed history", async () => {
+    const args = [tool, terminal.command, "--explain", "--response-history", "mcp-then-rest",
+      await save(terminal.rest), await save(terminal.digest), await save(requested.mcp), await save(requested.digest),
+      JSON.stringify(requested.id), ...terminal.scope];
+    const result = await runVerifier(args);
+    expect(JSON.parse(result.stdout)).toMatchObject(extended);
+    expect(result.stderr).toContain("observation-required -> succeeded");
+    expect(result.stderr).toContain("History: extended");
+    expect(result.stderr).toContain("export bytes differ");
+    expect(result.stderr).toContain("mcp-then-rest (supplied, not verified)");
+    args[4] = "rest-then-mcp";
+    await expect(runVerifier(args)).rejects.toMatchObject(mismatch);
+  });
+
   it("distinguishes byte equality from an unchanged receipt set", async () => {
     expect(await history(terminal, terminal, "mcp-then-rest")).toMatchObject({
       history: "unchanged", matchingExportBytes: true, previousDigest: terminal.digest, digest: terminal.digest });
@@ -283,6 +301,16 @@ describe("ordered PostgreSQL captures", () => {
 });
 
 describe("BigQuery cancellation request and optional settlement", () => {
+  it("keeps a billed cancellation separate from confirmation by the provider", async () => {
+    const { stderr } = await runVerifier([tool, cancellation.command, "--explain", "--compare-responses",
+      await save(cancellation.rest), await save(cancellation.mcp), JSON.stringify(cancellation.id),
+      ...cancellation.scope, await save(cancellation.digest), "--settled-responses",
+      await save(settled.rest), await save(settled.mcp), JSON.stringify(settled.id), await save(settled.digest)]);
+    expect(stderr).toContain("Cancellation requested, not confirmed");
+    expect(stderr).toContain("Linked settlement: cancelled. SQL cost: 12 micro-USD.");
+    expect(stderr).toContain("export bytes match. Settlement bytes also match. Transport not authenticated");
+  });
+
   it("reports only a request unless both settlement responses are verified", async () => {
     expect(await check(cancellation)).toEqual({ ...matched, scope: "recorded-request-only",
       cancellationConfirmed: false, digest: cancellation.digest });

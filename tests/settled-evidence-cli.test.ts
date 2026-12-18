@@ -222,6 +222,10 @@ describe("detached file verifier", () => {
     await writeFile(list, lines.join("\r\n") + "\r\n");
     const check = (...files: string[]) => invoke("--inventory", list, "t", ...files);
     const result = await check(...paths);
+    const unpinned = await invoke("--explain", "--inventory", list, "t", ...paths);
+    expect(unpinned.stdout).toBe(result.stdout);
+    expect(unpinned.stderr).toContain("Inventory itself not pinned");
+    expect(unpinned.stderr).toContain("9007199254740993 micro-USD");
     expect(JSON.parse(result.stdout)).toEqual({ scope: "listed-settlements-only", verified: 2,
       outcomes: { cancelled: 2, failed: 0, succeeded: 0 }, totalMicroUsd: "9007199254740993",
       issuerAuthenticated: false, archiveCompletenessVerified: false });
@@ -373,6 +377,12 @@ describe("detached file verifier", () => {
     });
     const pending = { ...next, components: [{ ...component, settlement: null, settlementEvents: [] }] };
     await save(pending);
+    const explain = () => invoke("--explain", "--paired-inventory", retained, list, "t", ...files);
+    const explained = await explain();
+    expect(explained.stderr).toContain("Inventory checksum matched");
+    expect(explained.stderr).toContain("SQL cost: 17 micro-USD");
+    expect(explained.stderr).toContain("1 settled, 1 pending");
+    expect(explained.stderr).toContain("12 micro-USD settled; 30 micro-USD reserved");
     expect(JSON.parse((await run(...files)).stdout).auxiliary).toMatchObject({
       settledActualMicroUsd: "12", pendingReservedMicroUsd: "30", intentsWithPendingComponents: 1, pendingComponents: 1
     });
@@ -380,6 +390,7 @@ describe("detached file verifier", () => {
     await expect(run(...files.slice(0, 2))).rejects.toMatchObject({ code: 1, stdout: "" });
     await expect(run(files[0], files[3], files[2], files[1])).rejects.toMatchObject({ code: 1, stdout: "" });
     await writeFile(files[3], canonicalControlJson(next));
+    await expect(explain()).rejects.toMatchObject({ code: 1, signal: null, stdout: "", stderr: "Evidence checksum mismatch\n" });
     await expect(run(...files)).rejects.toMatchObject({ code: 1, stdout: "", stderr: "Evidence checksum mismatch\n" });
     await writeFile(retained, inventoryDigest);
     await expect(run(...files)).rejects.toMatchObject({ code: 1, stdout: "", stderr: "Inventory checksum mismatch\n" });

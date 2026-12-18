@@ -11,7 +11,7 @@ const [command] = process.argv.splice(2, 1);
 const load = commands.get(command);
 const usage = [
   "Usage: node odap-evidence.cjs <command> [arguments]",
-  "Run a command with --help for its required scope and checksum files.",
+  "After the command use --help for inputs, or --explain before arguments for a summary on stderr.",
   ...commands.keys(),
 ].join("\n");
 

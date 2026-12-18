@@ -68,6 +68,7 @@ describe("portable evidence verifier", () => {
 
   it("lists only supported commands and forwards per-command help", async () => {
     const { stdout } = await invoke("--help");
+    expect(stdout).toContain("--explain");
     expect(stdout.trim().split("\n").slice(2)).toEqual(scenarios.map(s => s.command));
     for (const { command } of scenarios) {
       expect((await invoke(command, "--help")).stdout).toContain("Usage: " + command + " ");
@@ -96,6 +97,34 @@ describe("portable evidence verifier", () => {
     await writeFile(join(recipient, "replaced.json"), canonicalControlJson(changed));
     await expect(verify()).rejects.toMatchObject({
       ...failure, stderr: expect.stringContaining("checksum mismatch"),
+    });
+  });
+
+  const explanations: Record<string, string[]> = {
+    "verify-settled-evidence": ["recorded outcome: cancelled", "SQL cost: 0 micro-USD", "precedes contract expiry"],
+    "verify-auxiliary-cost-evidence": ["12 micro-USD settled", "Not the full workflow cost"],
+    "verify-cancellation-evidence": ["Cancellation requested, not confirmed", "outcome and cost unknown"],
+    "verify-postgresql-evidence": ["observation-required", "Do not retry", "Cost unpriced"],
+    "verify-postgresql-denial": ["no approval issued", "Non-execution not proven"],
+  };
+  it.each(scenarios)("explains $command without changing JSON or exposing scope on stderr", async ({
+    command, scope, body,
+  }) => {
+    const json = await body(), file = "private-record.json", pin = "private-pin.sha256";
+    await writeFile(join(recipient, file), json);
+    await writeFile(join(recipient, pin), "sha256:" + sha256(json));
+    const args = [file, ...scope, pin];
+    const original = await invoke(command, ...args);
+    const explained = await invoke(command, "--explain", ...args);
+    expect(explained.stdout).toBe(original.stdout);
+    expect(explained.stderr).toContain("Issuer not authenticated");
+    expect(explained.stderr).not.toMatch(/private-|tenant-a|fixture|pg-missing|sha256:|final_/);
+    for (const fact of explanations[command]) expect(explained.stderr).toContain(fact);
+    await expect(invoke(command, "--explain", file, "peer", ...scope.slice(1), pin)).rejects.toMatchObject({
+      code: 1, signal: null, stdout: "", stderr: "Evidence scope mismatch\n",
+    });
+    await expect(invoke(command, "--explain")).rejects.toMatchObject({
+      code: 2, signal: null, stdout: "", stderr: expect.stringMatching(/^Usage:/),
     });
   });
 

@@ -1,8 +1,10 @@
+import { evidenceOutput } from "./evidence-output";
 import { postgresEvidenceMaxBytes, verifyPostgresEvidence } from "../lib/postgresql-evidence";
 import { readEvidenceText } from "./evidence-input";
 import { matchingResponses, readMatchingResponses, readResponsePair } from "./evidence-responses";
 import { postgresHistory } from "./postgresql-history";
 
+const { args: input, print } = evidenceOutput(process.argv.slice(2));
 const usage = "Usage: verify-postgresql-evidence <bundle.json> <tenant> <request> <intent> <expected.sha256> [--previous <previous.json> <previous.sha256>]\n" +
   "   or: verify-postgresql-evidence --compare-responses <rest.json> <mcp.json> <rpc-id-json> <tenant> <request> <intent> <expected.sha256> [--previous <previous.json> <previous.sha256>]\n" +
   "   or: verify-postgresql-evidence --response-history <rest-then-mcp|mcp-then-rest> <rest.json> <rest.sha256> <mcp.json> <mcp.sha256> <rpc-id-json> <tenant> <request> <intent>";
@@ -36,10 +38,10 @@ async function responseHistory(args: string[]) {
   // Order is a caller assertion, never inferred by trying both directions.
   const [previous, current] = order === "rest-then-mcp" ? [fromRest, fromMcp] : [fromMcp, fromRest];
   const history = continuity(previous.json, current.json);
-  console.log(JSON.stringify({ ...current.report, scope: "ordered-response-history-only",
+  print({ ...current.report, scope: "ordered-response-history-only",
     suppliedOrder: order, captureOrderVerified: false, transportAuthenticated: false,
     matchingExportBytes: rest.json === mcp.json, history,
-    previousDigest: previous.report.digest, previousState: previous.report.state }));
+    previousDigest: previous.report.digest, previousState: previous.report.state });
 }
 
 async function main(args: string[]) {
@@ -57,13 +59,13 @@ async function main(args: string[]) {
   const scope = { tenantId, requestId, intentId };
   const verified = await verifyPostgresEvidence(json, scope, pin);
   const result = compare ? { ...verified, ...matchingResponses } : verified;
-  if (!previousFile) { console.log(JSON.stringify(result)); return; }
+  if (!previousFile) { print(result); return; }
   const previous = await readEvidenceText(previousFile, postgresEvidenceMaxBytes);
   const before = await verifyPostgresEvidence(previous, scope, await readPin(previousPin));
   const history = continuity(previous, json);
-  console.log(JSON.stringify({ ...result, history, previousDigest: before.digest }));
+  print({ ...result, history, previousDigest: before.digest });
 }
-main(process.argv.slice(2)).catch((error: unknown) => {
+main(input).catch((error: unknown) => {
   console.error(error instanceof Error && ["Invalid pin", "Evidence checksum mismatch", "Evidence scope mismatch", "Evidence history mismatch"].includes(error.message)
     ? error.message : "Unreadable or invalid evidence input");
   process.exitCode = 1;

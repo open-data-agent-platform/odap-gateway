@@ -1,8 +1,10 @@
+import { evidenceOutput } from "./evidence-output";
 import { settledEvidenceMaxBytes, verifySettledEvidence } from "../lib/settled-evidence";
 import { batchUsage, diagnoseTransfers, loadInventory, parseInventoryFiles, readPin, verifyInventory } from "./settled-inventory";
 import { readEvidenceText as readText } from "./evidence-input";
 import { matchingResponses, readMatchingResponses } from "./evidence-responses";
 
+const { args: input, print } = evidenceOutput(process.argv.slice(2));
 const usage = "Usage: verify-settled-evidence <bundle.json> <tenant> <intent> <expected.sha256> [--audience <expected-audience>]\n" +
   "   or: verify-settled-evidence --compare-responses <rest.json> <mcp.json> <rpc-id-json> <tenant> <intent> <audience> <expected.sha256>\n" +
   "   or: verify-settled-evidence --inventory <pins.jsonl> <tenant> <bundle.json> ...\n" +
@@ -23,7 +25,7 @@ async function main(args: string[]) {
     const scope = { tenantId, intentId, audience }, pin = await readPin(pinFile);
     const json = await readMatchingResponses(rest, mcp, id, pin, settledEvidenceMaxBytes, { ...scope, kind: "settled" });
     const verified = await verifySettledEvidence(json, scope, pin);
-    console.log(JSON.stringify({ ...verified, ...matchingResponses }));
+    print({ ...verified, ...matchingResponses });
     return;
   }
   const diagnose = args[0] === "--diagnose-transfers";
@@ -58,7 +60,7 @@ async function main(args: string[]) {
       }
     }
     // A clean transfer scan never substitutes for verification of the bytes read here.
-    console.log(JSON.stringify(await verifyInventory(inventory, tenant)));
+    print(await verifyInventory(inventory, tenant));
     return;
   }
   if (!(args.length === 4 || (args.length === 6 && args[4] === "--audience")) || args.some(v => !v.trim())) {
@@ -70,10 +72,10 @@ async function main(args: string[]) {
   const pin = await readPin(pinFile);
   const json = await readText(bundle, settledEvidenceMaxBytes);
   const report = await verifySettledEvidence(json, { tenantId, intentId, audience }, pin);
-  console.log(JSON.stringify(report));
+  print(report);
 }
 
-main(process.argv.slice(2)).catch((error: unknown) => {
+main(input).catch((error: unknown) => {
   // File and parser errors can contain private paths or excerpts from evidence.
   const message = error instanceof Error && ["Invalid pin", "Inventory checksum mismatch", "Evidence checksum mismatch", "Evidence scope mismatch", "Evidence history mismatch"].includes(error.message)
     ? error.message : "Unreadable or invalid evidence input";

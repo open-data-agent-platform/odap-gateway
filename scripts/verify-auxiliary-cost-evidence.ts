@@ -1,7 +1,9 @@
+import { evidenceOutput } from "./evidence-output";
 import { auxiliaryCostMaxBytes, verifyAuxiliaryCostEvidence } from "../lib/auxiliary-cost-evidence";
 import { AuxiliaryCostHistory } from "./auxiliary-cost-history";
 import { readEvidenceText } from "./evidence-input";
 
+const { args: input, print } = evidenceOutput(process.argv.slice(2));
 const usage = "Usage: verify-auxiliary-cost-evidence <bundle.json> <tenant> <intent> <expected.sha256> [--previous <previous.json> <previous.sha256>]";
 
 async function readSnapshot(bundle: string, pinFile: string, scope: { tenantId: string; intentId: string }) {
@@ -21,13 +23,13 @@ async function main(args: string[]) {
   const [bundle, tenantId, intentId, pinFile] = args;
   const scope = { tenantId, intentId };
   const current = await readSnapshot(bundle, pinFile, scope);
-  if (args.length === 4) { console.log(JSON.stringify(current.report)); return; }
+  if (args.length === 4) { print(current.report); return; }
   const previous = await readSnapshot(args[5], args[6], scope);
   const history = new AuxiliaryCostHistory();
   history.compare(previous.json, JSON.parse(current.json));
-  console.log(JSON.stringify({ ...current.report, previousDigest: previous.report.digest, ...history.report() }));
+  print({ ...current.report, previousDigest: previous.report.digest, ...history.report() });
 }
-main(process.argv.slice(2)).catch((error: unknown) => {
+main(input).catch((error: unknown) => {
   const message = error instanceof Error && ["Invalid pin","Evidence checksum mismatch","Evidence scope mismatch","Evidence history mismatch"].includes(error.message)
     ? error.message : "Unreadable or invalid evidence input";
   console.error(message); process.exitCode = 1;

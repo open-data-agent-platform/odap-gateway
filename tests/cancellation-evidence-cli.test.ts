@@ -210,6 +210,12 @@ describe("standalone cancellation request verifier",() => {
       const strict=await invoke(...args,"--require-settled").catch(e=>e);
       expect(strict).toMatchObject({code:1,stderr:""});
       expect(JSON.parse(strict.stdout)).toEqual({...report,requiresReview:true,requireSettled:true});
+      const explained=await invoke("--explain",...args,"--require-settled").catch(e=>e);
+      expect(explained).toMatchObject({code:1,signal:null,stdout:strict.stdout});
+      expect(explained.stderr).toMatch(/^REVIEW REQUIRED:/);
+      expect(explained.stderr).toContain("Unmatched requests: 1");
+      expect(explained.stderr).toContain("Matched SQL cost: 9007199254741003 micro-USD");
+      expect(explained.stderr).not.toMatch(/alpha|bravo|charlie|delta|sha256:|private-/);
       const single=await invoke(...requests.args,...current.args);
       expect(JSON.parse(single.stdout).settlements).not.toHaveProperty("continuity");
     });

@@ -1,3 +1,4 @@
+import { evidenceOutput } from "./evidence-output";
 import { join } from "node:path";
 import { cancellationEvidenceMaxBytes, verifyCancellationEvidence } from "../lib/cancellation-evidence";
 import { settledEvidenceMaxBytes, verifySettledEvidence } from "../lib/settled-evidence";
@@ -5,6 +6,7 @@ import { readEvidenceText } from "./evidence-input";
 import { matchingResponses, readMatchingResponses } from "./evidence-responses";
 import { loadInventory, parseInventoryFiles, readPin, readPinnedInventory, SqlInventoryBindings } from "./settled-inventory";
 
+const { args: input, print } = evidenceOutput(process.argv.slice(2));
 const usage = "Usage: verify-cancellation-evidence <bundle.json> <tenant> <intent> <audience> <expected.sha256> [--settled <settled.json> <settled.sha256>]\n" +
   "   or: verify-cancellation-evidence --compare-responses <rest.json> <mcp.json> <rpc-id-json> <tenant> <intent> <audience> <expected.sha256> " +
   "[--settled-responses <rest.json> <mcp.json> <rpc-id-json> <settled.sha256>]\n" +
@@ -119,7 +121,7 @@ async function main(args: string[]) {
       console.error(usage); process.exitCode = 2; return;
     }
     const report = await reconcile(tenant, requests, settlements, requireSettled);
-    console.log(JSON.stringify(report));
+    print(report);
     if (report.requiresReview) process.exitCode = 1;
     return;
   }
@@ -134,7 +136,7 @@ async function main(args: string[]) {
   const json = compare ? await readMatchingResponses(args[1], args[2], args[3], pin, cancellationEvidenceMaxBytes,
     { ...scope, kind: "cancellation" }) : await readEvidenceText(args[0], cancellationEvidenceMaxBytes);
   const request = await verifyCancellationEvidence(json,scope,pin);
-  if (!paired) { console.log(JSON.stringify(compare ? { ...request, ...matchingResponses } : request)); return; }
+  if (!paired) { print(compare ? { ...request, ...matchingResponses } : request); return; }
 
   const settledPin = await readPin(settlement[compare ? 3 : 1]);
   const settledJson = compare ? await readMatchingResponses(settlement[0], settlement[1], settlement[2], settledPin,
@@ -142,12 +144,12 @@ async function main(args: string[]) {
   const report = await verifySettledEvidence(settledJson,scope,settledPin);
   matchDispatch(JSON.parse(json), JSON.parse(settledJson), report);
 
-  console.log(JSON.stringify({consistent:true,issuerAuthenticated:false,cancellationConfirmed:false,
+  print({consistent:true,issuerAuthenticated:false,cancellationConfirmed:false,
     ...(compare ? { ...matchingResponses, matchingSettlementBytes: true } : {}),
     scope:"recorded-request-and-settlement-only",requestDigest:request.digest,settlementDigest:report.digest,
-    recordedOutcome:report.outcome,actualMicroUsd:report.actualMicroUsd}));
+    recordedOutcome:report.outcome,actualMicroUsd:report.actualMicroUsd});
 }
-main(process.argv.slice(2)).catch((error: unknown) => {
+main(input).catch((error: unknown) => {
   console.error(error instanceof Error && ["Invalid pin","Evidence checksum mismatch","Evidence scope mismatch","Evidence history mismatch"].includes(error.message)
     ? error.message : "Unreadable or invalid evidence input");
   process.exitCode = 1;

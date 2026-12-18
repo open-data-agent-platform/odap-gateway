@@ -61,3 +61,32 @@ Help exits 0 with text only. Exit 1 indicates rejected input or verification
 failure; exit 2 indicates invalid usage. An interrupted process is not a pass.
 Consistency does not authenticate the issuer, prove provider behavior, grant
 access, or certify protocol conformance.
+
+## Read a verification report
+
+For any of the five Node commands, put `--explain` immediately after the
+command name. The verifier writes a short explanation to **stderr** and
+keeps the original JSON on **stdout**, with the same exit status. For
+example, using the synthetic files above:
+
+```sh
+node odap-evidence.cjs verify-settled-evidence --explain settled-job.json t i settled-job.sha256
+```
+
+Here the recorded outcome is cancelled and the SQL cost is zero. A
+cancellation **request** without a linked settlement instead reports an
+unknown outcome and cost. A pending PostgreSQL read is unpriced, not free.
+Component reservations are separate from settled amounts. All displayed
+amounts are exact micro-USD.
+
+The explanation summarizes the checks on the supplied records, including
+their links and recorded timing. It omits paths, identifiers and digests;
+keep the JSON private. For [paired responses](CLAIM_PARITY.md#rest-and-mcp-responses)
+it separates byte equality from history and does not authenticate capture
+order. Inventory reports cover only listed records. With `--require-settled`,
+unmatched requests produce **REVIEW REQUIRED**, JSON with `requiresReview:
+true` and exit 1. Do not treat the presence of a report as success.
+
+Invalid evidence, transfer errors and incorrect arguments retain their
+usual diagnostics without a partial summary. Omit `--explain` for consumers
+that require empty stderr on success.
