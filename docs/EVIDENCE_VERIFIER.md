@@ -135,7 +135,9 @@ Inventory reports cover only listed records. For cancellation requests,
 [`--request-history`](CANCELLATION_EVIDENCE.md#retain-earlier-requests)
 checks that even previously unmatched requests remain in the current list.
 Combine with `--sql-history` to distinguish newly listed requests from
-newly listed settlements. With `--require-settled`,
+newly listed settlements. Add [intermediate checkpoints](CANCELLATION_EVIDENCE.md#check-intermediate-handoffs)
+to catch rows that disappeared and later returned, and count each charge
+only when its request and bill first appear together. With `--require-settled`,
 unmatched requests produce **REVIEW REQUIRED**, JSON with `requiresReview:
 true` and exit 1. Do not treat the presence of a report as success.
 

@@ -20,6 +20,7 @@ type Report = {
   | { cancellationConfirmed: boolean; recordedOutcome?: string; actualMicroUsd?: number }
   | { verifiedRequests: number; requiresReview: boolean;
       requestContinuity?: { retained: number; addedRequestLines: number[] };
+      checkpoints?: { firstMatched: { matched: number }; unmatchedRequestLines: number[] }[];
       settlements: null | { matched: number; outcomes: Outcomes; totalMicroUsd: string | null;
         unmatchedRequestLines: number[]; continuity?: unknown } }
   | { state: string }
@@ -58,6 +59,8 @@ function describe(r: Report) {
           s.unmatchedRequestLines.length + ".",
         s.totalMicroUsd === null ? "Matched cost unknown." : "Matched SQL cost: " + s.totalMicroUsd + " micro-USD.",
         ...(s.continuity ? ["Earlier SQL inventory retained."] : []),
+        ...(r.checkpoints ?? []).map((step, i) => "Checkpoint " + (i + 1) + ": first matches " +
+          step.firstMatched.matched + ", unmatched requests " + step.unmatchedRequestLines.length + "."),
       ] : ["No settlement inventory supplied."]),
       incomplete,
     ];

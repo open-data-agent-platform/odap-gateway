@@ -4,7 +4,7 @@ import { cancellationEvidenceMaxBytes, verifyCancellationEvidence } from "../lib
 import { settledEvidenceMaxBytes, verifySettledEvidence } from "../lib/settled-evidence";
 import { readEvidenceText } from "./evidence-input";
 import { matchingResponses, readMatchingResponses } from "./evidence-responses";
-import { alignInventory, loadInventory, parseInventoryFiles, readPin, readPinnedInventory, SqlInventoryBindings } from "./settled-inventory";
+import { alignInventory, loadInventory, parseBatchLists, parseInventoryFiles, readPin, readPinnedInventory, SqlInventoryBindings } from "./settled-inventory";
 
 const { args: input, print } = evidenceOutput(process.argv.slice(2));
 const usage = "Usage: verify-cancellation-evidence <bundle.json> <tenant> <intent> <audience> <expected.sha256> [--settled <settled.json> <settled.sha256>]\n" +
@@ -14,6 +14,8 @@ const usage = "Usage: verify-cancellation-evidence <bundle.json> <tenant> <inten
   "[--settled <sql.sha256> <sql.jsonl> <settled.json> ... [--require-settled]]\n" +
   "For request continuity replace --pinned-inventory and its inputs with --request-history <requests.sha256> <requests.jsonl> <earlier.sha256> <earlier.jsonl> <tenant> <request.json> ...\n" +
   "For SQL continuity replace --settled and its inputs with --sql-history <sql.sha256> <sql.jsonl> <earlier.sha256> <earlier.jsonl> <settled.json> ...\n" +
+  "With both histories, append up to eight intermediate pairs (oldest first) before any --require-settled:\n" +
+  "--checkpoint <requests.sha256> <requests.jsonl> [--batches LIST ...] --bills <sql.sha256> <sql.jsonl> [--batches LIST ...]\n" +
   "For indexed inventories replace paths with [--batches LIST ...] [--earlier-batches OLD_LIST ... (history only)] --bundles DIR " +
   "(N.request.json or N.sql.json in current order from 1; at least one index required).";
 
@@ -43,6 +45,29 @@ function parseInventory(args: string[], history = false) {
 
 type Archive = NonNullable<ReturnType<typeof parseInventory>>;
 type Match = { line: number; outcome: "succeeded" | "failed" | "cancelled"; amount: number; retained: boolean };
+type Snapshot = { pin: string; list: string; batches?: string[] };
+type Checkpoint = { requests: Snapshot; bills: Snapshot };
+
+function parseCheckpoints(args: string[]) {
+  function snapshot(flag: string) {
+    const [marker, pin, list, ...rest] = args;
+    if (marker !== flag || !pin?.trim() || !list?.trim() || pin.startsWith("--") || list.startsWith("--")) return;
+    const files = parseBatchLists(rest, false);
+    if (!files || (files.batches?.length ?? 0) > 10) return;
+    args = files.rest;
+    return { pin, list, batches: files.batches };
+  }
+  const checkpoints: Checkpoint[] = [];
+  while (args.length) {
+    if (checkpoints.length >= 8) return;
+    const requests = snapshot("--checkpoint");
+    if (!requests) return;
+    const bills = snapshot("--bills");
+    if (!bills) return;
+    checkpoints.push({ requests, bills });
+  }
+  return checkpoints;
+}
 
 function summarize(matches: Match[]) {
   const outcomes = { succeeded: 0, failed: 0, cancelled: 0 };
@@ -76,7 +101,50 @@ function splitByRequest(retained: boolean[], matches: Match[]) {
   return groups;
 }
 
-async function reconcile(tenantId: string, requests: Archive, settlements: Archive | undefined, requireSettled: boolean) {
+type Inventory = Pick<Awaited<ReturnType<typeof readPinnedInventory>>, "inventoryDigest" | "entries">;
+
+// Every row must survive each adjacent handoff. The already verified final
+// exports then cover every round, even if the supplier changed batch order.
+async function traceCheckpoints(intermediate: Checkpoint[], matches: Match[],
+  start: { requests: Inventory; bills: Inventory }, end: { requests: Inventory; bills: Inventory }) {
+  const lines = new Map(end.requests.entries.map((row, i) => [row.intentId, i + 1]));
+  const byLine = new Map(matches.map(m => [m.line, m]));
+  const counted = new Set<number>();
+  let previous: typeof start | undefined;
+  function record(current: typeof start) {
+    const { requests, bills } = current;
+    if (previous) {
+      alignInventory(requests.entries, previous.requests.entries, false);
+      alignInventory(bills.entries, previous.bills.entries, false);
+    }
+    previous = current;
+    const listed = new Set(bills.entries.map(row => row.intentId));
+    const unmatchedRequestLines: number[] = [], first: Match[] = [];
+    for (const { intentId } of requests.entries) {
+      const line = lines.get(intentId);
+      if (!line) throw new Error("Evidence history mismatch");
+      if (!listed.has(intentId)) unmatchedRequestLines.push(line);
+      else if (!counted.has(line)) {
+        const match = byLine.get(line);
+        if (!match) throw new Error("Evidence history mismatch");
+        counted.add(line);
+        first.push(match);
+      }
+    }
+    return { requestInventoryDigest: requests.inventoryDigest, sqlInventoryDigest: bills.inventoryDigest,
+      requests: requests.entries.length, settlements: bills.entries.length,
+      unmatchedRequestLines: unmatchedRequestLines.sort((a, b) => a - b),
+      firstMatched: { ...summarize(first), requestLines: first.map(m => m.line).sort((a, b) => a - b) } };
+  }
+  const read = (s: Snapshot) => readPinnedInventory(s.list, s.pin, false, s.batches);
+  const rounds = [record(start)];
+  for (const pair of intermediate) rounds.push(record({ requests: await read(pair.requests), bills: await read(pair.bills) }));
+  rounds.push(record(end));
+  return rounds;
+}
+
+async function reconcile(tenantId: string, requests: Archive, settlements: Archive | undefined, requireSettled: boolean,
+  intermediate: Checkpoint[]) {
   const { files } = requests;
   const indexed = Array.isArray(files) ? undefined : files;
   const source = await readPinnedInventory(requests.list, requests.pin, false, indexed?.batches);
@@ -126,7 +194,15 @@ async function reconcile(tenantId: string, requests: Archive, settlements: Archi
       retained: summarize(matches.filter(m => m.retained)),
       added: { ...summarize(added), requestLines: added.map(m => m.line).sort((a,b) => a-b) } };
   }
-  return { ...common, requiresReview: requireSettled && waiting.size > 0, settlements: {
+  let checkpoints;
+  if (intermediate.length) {
+    if (!previous || !archive.previousInventoryDigest || !archive.inventoryDigest) throw new Error("Invalid pin");
+    // Retained SQL rows are exactly the pinned earlier set, aligned by loadInventory.
+    checkpoints = await traceCheckpoints(intermediate, matches,
+      { requests: previous, bills: { entries: archive.entries.filter(row => row.retained), inventoryDigest: archive.previousInventoryDigest } },
+      { requests: source, bills: { entries: archive.entries, inventoryDigest: archive.inventoryDigest } });
+  }
+  return { ...common, checkpoints, requiresReview: requireSettled && waiting.size > 0, settlements: {
     inventoryDigest: archive.inventoryDigest, batches: archive.batches, verified: archive.entries.length,
     unrelated: archive.entries.length - matches.length, unmatchedRequestLines: [...waiting.values()].map(r => r.line),
     ...summarize(matches), continuity
@@ -139,15 +215,19 @@ async function main(args: string[]) {
   if (args[0] === "--pinned-inventory" || history) {
     const requireSettled = args.at(-1) === "--require-settled";
     if (requireSettled) args = args.slice(0, -1);
+    const start = args.indexOf("--checkpoint");
+    const checkpoints = start < 0 ? [] : parseCheckpoints(args.slice(start));
+    if (start >= 0) args = args.slice(0, start);
     const tenantIndex = history ? 5 : 3;
     const tenant = args[tenantIndex];
     const split = args.findIndex((v, i) => i > tenantIndex && (v === "--settled" || v === "--sql-history"));
     const requests = parseInventory(args.slice(1, tenantIndex).concat(args.slice(tenantIndex + 1, split < 0 ? undefined : split)), history);
     const settlements = split < 0 ? undefined : parseInventory(args.slice(split + 1), args[split] === "--sql-history");
-    if (!tenant?.trim() || tenant.startsWith("--") || !requests || ((split >= 0 || requireSettled) && !settlements)) {
+    if (!tenant?.trim() || tenant.startsWith("--") || !requests || ((split >= 0 || requireSettled) && !settlements) ||
+        !checkpoints || (checkpoints.length && (!requests.earlier || !settlements?.earlier))) {
       console.error(usage); process.exitCode = 2; return;
     }
-    const report = await reconcile(tenant, requests, settlements, requireSettled);
+    const report = await reconcile(tenant, requests, settlements, requireSettled, checkpoints);
     print(report);
     if (report.requiresReview) process.exitCode = 1;
     return;

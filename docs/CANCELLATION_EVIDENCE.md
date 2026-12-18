@@ -258,6 +258,43 @@ listed only first, the command above reports newly matched retained line
 It prints the report but exits 1 because of `--require-settled`. The check
 compares list membership, not collection times or provider actions.
 
+## Check intermediate handoffs
+
+An earlier and a current list cannot show whether a row disappeared in
+between and was restored later. With both histories, append one to eight
+`--checkpoint` pairs in delivery order **between** those endpoints. Each
+pair supplies separately pinned request and SQL lists, not export paths.
+Only the current exports are needed. Put `--require-settled` last.
+
+```sh
+node odap-evidence.cjs verify-cancellation-evidence --explain \
+  --request-history now.sha256 now.jsonl old.sha256 old.jsonl TENANT \
+  second.request.json first.request.json third.request.json \
+  --sql-history bills.sha256 bills.jsonl old-bills.sha256 old-bills.jsonl \
+  first.sql.json second.sql.json \
+  --checkpoint mid.sha256 mid.jsonl --bills mid-bills.sha256 mid-bills.jsonl \
+  --require-settled
+```
+
+For an intermediate index, put `--batches LIST ...` immediately after
+that index, before the next flag. Both sides can change order or batch
+boundaries. Across **each adjacent pair**, every request and every SQL
+entry (including unrelated jobs) must retain its digest and audience.
+Any gap or replacement fails with exit 1 and no partial report.
+
+`checkpoints` includes both endpoints in the supplied order. Each step
+reports the two inventory digests, list sizes and `unmatchedRequestLines`.
+`firstMatched` groups outcomes and exact charges at the first step listing
+both sides, even if the bill appeared before the request. All line numbers
+refer to the **current request list**. Repeated snapshots add no matches.
+The per-step amounts partition the final total; do not add them to it.
+
+For example, if the middle list already includes all three requests but
+still lists only the first bill, unmatched lines are `[1]`, `[1,3]`, then
+`[3]`. Only the last step determines strict review. Missing checkpoints
+cannot be detected: keep an independent record of the expected sequence.
+This does not verify event times, cancellation or archive completeness.
+
 ## Check a tenant snapshot
 
 Use a trusted, quiescent [standalone SQLite copy](SETTLED_EVIDENCE.md#recover-listed-receipts-from-a-sqlite-snapshot)

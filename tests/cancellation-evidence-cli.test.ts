@@ -75,6 +75,11 @@ async function archive(rows: Pair[], role: "request" | "sql", indexed = false) {
 }
 
 type Archive = Awaited<ReturnType<typeof archive>>;
+function checkpoint(requests: Archive, bills: Archive) {
+  const inputs = (a: Archive) => [a.pin,a.list,...(a.batches.length ? ["--batches",...a.batches] : [])];
+  return ["--checkpoint",...inputs(requests),"--bills",...inputs(bills)];
+}
+
 function history(current: Archive, previous: Archive, role: "request" | "sql" = "sql") {
   const lists = ["--"+role+"-history",current.pin,current.list,previous.pin,previous.list];
   if (role === "request") lists.push("t");
@@ -187,6 +192,82 @@ describe("standalone cancellation request verifier",() => {
       for(const tail of [["--settled"],["--require-settled"],["--settled","a","b"],["--settled","a","b","--bundles","x"],
         ["--settled","a","b","c","--require-settled","--require-settled"]]) {
         await expect(invoke(...args,...tail)).rejects.toMatchObject({code:2,stdout:""});
+      }
+    });
+  });
+  describe("paired checkpoints",() => {
+    it("counts only first matches, even when the bill arrives first and the lists are regrouped",async () => {
+      const a=await pair("failed","alpha",Number.MAX_SAFE_INTEGER), b=await pair("cancelled","bravo",7);
+      const c=await pair("succeeded","charlie",0), d=await pair("cancelled","delta",1);
+      const old=await archive([d,a],"request"), earlier=await archive([b,d],"sql",true);
+      const next=await archive([b,c,a,d],"request",true), sql=await archive([d,c,b,a],"sql");
+      const mid=await archive([a,b,d],"request",true), more=await archive([d,a,b],"sql",true);
+      const args=[...history(next,old,"request"),...history(sql,earlier)];
+      expect(JSON.parse((await invoke(...args)).stdout)).not.toHaveProperty("checkpoints");
+      const result=await invoke("--explain",...args,...checkpoint(mid,earlier),...checkpoint(next,more),"--require-settled");
+      const r=JSON.parse(result.stdout);
+      expect(r).toMatchObject({requiresReview:false,cancellationConfirmed:false,issuerAuthenticated:false,
+        archiveCompletenessVerified:false,settlements:{matched:4,totalMicroUsd:"9007199254740999",cancelledMicroUsd:"8"}});
+      expect(r.checkpoints).toMatchObject([
+        {requests:2,settlements:2,unmatchedRequestLines:[3],firstMatched:{requestLines:[4],matched:1,totalMicroUsd:"1"}},
+        {requests:3,settlements:2,unmatchedRequestLines:[3],firstMatched:{requestLines:[1],chargedCancellations:1,totalMicroUsd:"7"}},
+        {requests:4,settlements:3,unmatchedRequestLines:[2],firstMatched:{requestLines:[3],outcomes:{failed:1},totalMicroUsd:"9007199254740991"}},
+        {requests:4,settlements:4,unmatchedRequestLines:[],firstMatched:{requestLines:[2],outcomes:{succeeded:1},totalMicroUsd:"0"}},
+      ]);
+      for (const [index,[requests,bills]] of [[old,earlier],[mid,earlier],[next,more],[next,sql]].entries()) {
+        expect(r.checkpoints[index].requestInventoryDigest).toBe(await readFile(requests.pin,"utf8"));
+        expect(r.checkpoints[index].sqlInventoryDigest).toBe(await readFile(bills.pin,"utf8"));
+      }
+      expect(result.stderr).toContain("Checkpoint 2: first matches 1, unmatched requests 1.");
+      expect(result.stderr).not.toMatch(/alpha|bravo|sha256:|private-/);
+    });
+    it("does not clear an outstanding request or charge twice on identical snapshots",async () => {
+      const a=await pair("failed","alpha"), b=await pair("cancelled","bravo");
+      const req=await archive([a,b],"request"), bills=await archive([a],"sql");
+      const mid=checkpoint(req,bills);
+      const result=await invoke(...history(req,req,"request"),...history(bills,bills),
+        ...Array(8).fill(mid).flat(),"--require-settled").catch(e=>e);
+      expect(result).toMatchObject({code:1,signal:null,stderr:""});
+      const r=JSON.parse(result.stdout);
+      expect(r.requiresReview).toBe(true);
+      expect(r.checkpoints).toHaveLength(10);
+      for(const step of r.checkpoints.slice(1)) expect(step).toMatchObject({unmatchedRequestLines:[2],
+        firstMatched:{matched:0,totalMicroUsd:null,requestLines:[]}});
+    });
+    it.each(["request gap","unrelated bill gap","between rounds","extra request","extra bill","changed request","changed bill"])(
+      "rejects %s even when the endpoints agree",async fault => {
+        const a=await pair("succeeded","alpha"), b=await pair("failed","bravo"), c=await pair("failed","charlie");
+        const d=await pair("cancelled","delta"), changed=await pair("cancelled","bravo",9);
+        changed.request.request.requestedBy="other";
+        const old=await archive([a,b],"request"), next=await archive([b,d,a],"request");
+        const earlier=await archive([a,c],"sql"), sql=await archive([b,d,c,a],"sql");
+        const args=[...history(next,old,"request"),...history(sql,earlier)];
+        const base=JSON.parse((await invoke(...args,"--require-settled")).stdout);
+        expect(base.requiresReview).toBe(false);
+        const mid=await archive(fault==="request gap"?[a]:fault==="extra request"?[a,b,c]:
+          fault==="changed request"?[changed,a]:[a,b],"request");
+        const bills=await archive(fault==="unrelated bill gap"?[a]:fault==="extra bill"?[a,c,await pair("failed","extra")]:
+          fault==="changed bill"?[a,c,changed]:[a,c],"sql");
+        const first=fault==="between rounds"?checkpoint(next,earlier):[];
+        await expect(invoke("--explain",...args,...first,...checkpoint(mid,bills)))
+          .rejects.toMatchObject({code:1,signal:null,stdout:"",stderr:"Evidence history mismatch\n"});
+      });
+    it.each(["request pin","SQL batch","SQL pin"])("reads and checks each intermediate %s",async fault => {
+      const a=await pair(), req=await archive([a],"request"), sql=await archive([a],"sql");
+      const mid=await archive([a],"request"), bills=await archive([a],"sql",true);
+      if(fault==="request pin") mid.pin=sql.pin;
+      if(fault==="SQL pin") bills.pin=req.pin;
+      if(fault==="SQL batch") await writeFile(bills.batches[0],"\n",{flag:"a"});
+      await expect(invoke(...history(req,req,"request"),...history(sql,sql),...checkpoint(mid,bills)))
+        .rejects.toMatchObject({code:1,signal:null,stdout:"",stderr:"Unreadable or invalid evidence input\n"});
+    });
+    it("rejects incomplete, unpaired, misplaced or excessive inputs before reading files",async () => {
+      const req=["--request-history","p","l","q","o","t","r"], sql=["--sql-history","p","l","q","o","b"];
+      const mid=["--checkpoint","p","l","--bills","q","o"];
+      for (const args of [[...req,...mid],[...req,...mid,...sql],[...req,"--settled","p","l","b",...mid],
+        ["--pinned-inventory","p","l","t","r",...sql,...mid],[...req,...sql,...mid.slice(0,-1)],
+        [...req,...sql,...mid,"--batches"],[...req,...sql,...mid,"stray"],[...req,...sql,...Array(9).fill(mid).flat()]]) {
+        await expect(invoke(...args)).rejects.toMatchObject({code:2,signal:null,stdout:"",stderr:expect.stringContaining("Usage:")});
       }
     });
   });

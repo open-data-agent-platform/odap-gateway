@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { canonicalControlJson } from "../lib/control-objects";
 import { auxiliaryEvidence } from "./fixtures/auxiliary-evidence";
 import { syntheticCancellationEvidence } from "./fixtures/cancellation-evidence";
+import { settlement } from "./fixtures/settled-history";
 import { postgresDenialScope, syntheticPostgresDenialJson } from "./fixtures/postgresql-denial-evidence";
 import { syntheticPostgresEvidenceJson } from "./fixtures/postgresql-evidence";
 
@@ -171,6 +172,28 @@ describe("portable evidence verifier", () => {
     expect(JSON.parse(result.stdout)).toMatchObject({ settlements: null, cancellationConfirmed: false,
       requestContinuity: { retained: 1, addedRequestLines: [], previousInventoryDigest: "sha256:" + sha256(row + "\r\n") } });
     await writeFile(join(recipient, "old"), row + "\n");
+    await expect(invoke(...args)).rejects.toMatchObject({ code: 1, signal: null, stdout: "" });
+  });
+
+  it("checks paired checkpoints from pinned lists and only the final exports offline", async () => {
+    const request = canonicalControlJson(await syntheticCancellationEvidence());
+    const sql = canonicalControlJson(await settlement("unrelated"));
+    for (const [name, id, bytes, audience] of [["req", "i", request, "fixture"], ["sql", "unrelated", sql, null]] as const) {
+      const row = JSON.stringify([id, "sha256:" + sha256(bytes), audience]);
+      await writeFile(join(recipient, name + ".json"), bytes);
+      for (const suffix of ["0", "1", "2"]) {
+        const list = row + ["", "\r\n", "\n"][Number(suffix)];
+        await writeFile(join(recipient, name + suffix), list);
+        await writeFile(join(recipient, name + suffix + ".pin"), "sha256:" + sha256(list));
+      }
+    }
+    const args = ["verify-cancellation-evidence", "--request-history", "req2.pin", "req2", "req0.pin", "req0", "t", "req.json",
+      "--sql-history", "sql2.pin", "sql2", "sql0.pin", "sql0", "sql.json",
+      "--checkpoint", "req1.pin", "req1", "--bills", "sql1.pin", "sql1"];
+    const report = JSON.parse((await invoke(...args)).stdout);
+    expect(report.checkpoints).toHaveLength(3);
+    expect(report.checkpoints[1]).toMatchObject({unmatchedRequestLines:[1], firstMatched:{totalMicroUsd:null}});
+    await writeFile(join(recipient, "sql1"), sql);
     await expect(invoke(...args)).rejects.toMatchObject({ code: 1, signal: null, stdout: "" });
   });
 
