@@ -52,6 +52,29 @@ No provider query runs. The clients are SQLite bindings for the control
 store, not independent agent implementations. These checks do not establish
 live service behavior, third-party reproduction, or protocol certification.
 
+## PostgreSQL request and approval parity
+
+Run the request path separately from the final claim suite:
+
+```sh
+node node_modules/vitest/vitest.mjs run --dir tests --environment node --pool=forks --maxWorkers=1 tests/postgresql-request-parity.test.ts
+```
+
+Expect exit 0 and eight passing tests: two submission directions (REST to
+MCP review and MCP to REST review), two MCP negotiation modes, and two
+outcomes. The clients use the loopback HTTP host and distinct synthetic
+reader and owner identities. The owner's expected action is fixed before
+submission, not taken from the server's reply.
+
+| Submitted request | Expected result after closing the host and reopening the local store |
+| --- | --- |
+| 2026, followed by a 2025 retry under the same ID | Original action retained. Wrong requester and year refused. One matching approval and contract despite a repeat approval. Prepared values bind tenant-a and 2026. |
+| 2025, reviewed as 2026 | Request retained with its own digest. No approval or contract, and dispatch preparation refused. |
+
+These are two client transports for one PostgreSQL control implementation.
+They stop before claiming or sending a query. They do not prove execution,
+result equivalence across engines or independent reproduction.
+
 ## After a cancellation request
 
 Run the companion history suite from the same checkout:
