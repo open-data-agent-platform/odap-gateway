@@ -1,7 +1,8 @@
 # Portable evidence verifier
 
-Use Node.js 22 or later for all five export types, or [Python 3.11 or
-later](#python-only-denial-check) for PostgreSQL missing-release denials.
+Use Node.js 22 or later for all five export types, or Python 3.11 or later for
+[PostgreSQL missing-release denials](#python-only-denial-check) and
+[auxiliary cost snapshots](#python-only-auxiliary-cost-check).
 The recipient needs just the chosen tool, evidence, expected scope and
 independently retained evidence checksum. No npm install, Gateway, database,
 service credentials or provider connection is needed on that machine.
@@ -19,11 +20,12 @@ npm run evidence:bundle
 cd dist/evidence-verifier
 sha256sum -c odap-evidence.cjs.sha256
 sha256sum -c verify-postgresql-denial.py.sha256
+sha256sum -c verify-auxiliary-cost-evidence.py.sha256
 ```
 
 The same checksum command works in the extracted artifact directory. On
-Windows use `Get-FileHash .\odap-evidence.cjs -Algorithm SHA256` or
-`Get-FileHash .\verify-postgresql-denial.py -Algorithm SHA256`. Compare
+Windows use `Get-FileHash .\odap-evidence.cjs -Algorithm SHA256`, substituting
+the chosen script name when checking a Python tool. Compare
 the digest against a trusted build before running the tool. An adjacent
 checksum alone detects transfer damage, not substitution of both files.
 Keep the included Apache-2.0 license when redistributing the tool.
@@ -135,3 +137,31 @@ of the recorded denial, not issuer identity, omitted action values, actual
 non-execution, permission to act or completeness of the denial history.
 Agreement between the two tools is an engineering check, not independent
 attestation.
+
+## Python-only auxiliary cost check
+
+Use the single [Python script](../scripts/verify-auxiliary-cost-evidence.py)
+from a reviewed commit or verified artifact. No other script or package is
+needed. Supply the exact UTF-8 bytes of the auxiliary export (not a response
+wrapper), the expected tenant and intent, and a separately retained pin for
+each snapshot. Each pin is `sha256:` plus 64 lowercase hex digits, optionally
+followed by one LF or CRLF.
+
+```sh
+python3 -I -S verify-auxiliary-cost-evidence.py current.json TENANT INTENT current.sha256
+python3 -I -S verify-auxiliary-cost-evidence.py --explain current.json TENANT INTENT current.sha256 --previous old.json old.sha256
+```
+
+Only `odap.gateway.local.auxiliary-costs.v1` is accepted (4 MiB and 1,024
+components per snapshot). A pending reservation contributes its upper bound
+to `pendingReservedMicroUsd`, not to `settledActualMicroUsd`. A final bill of
+zero counts as settled. Sums are decimal strings in micro-USD.
+
+With `--previous`, new bills for previously pending components appear in
+`lateSettlements`, separately from `addedComponents`. New events must have
+higher sequence numbers than all earlier events and cannot predate the latest
+earlier timestamp. Removing those additions must reproduce the earlier
+snapshot exactly. A changed prior bill or missing component fails the whole
+check, with no partial totals. JSON and exit codes match the Node command;
+`--explain` adds a summary on stderr. This checks only the listed model and
+tool costs, not SQL charges, workflow completeness or provider authenticity.

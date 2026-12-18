@@ -1,6 +1,8 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildDetachedVerifier } from "./fixtures/detached-verifier";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
@@ -11,7 +13,31 @@ import { reserveAuxiliaryCost, settleAuxiliaryCost } from "../lib/auxiliary-cost
 import { exportAuxiliaryCostEvidence } from "../lib/auxiliary-cost-evidence-export";
 
 let dir: string, bundle: string, pin: string, json: string;
-let invoke: Awaited<ReturnType<typeof buildDetachedVerifier>>;
+const exec = promisify(execFile);
+const script = "verify-auxiliary-cost-evidence.py";
+let node: Awaited<ReturnType<typeof buildDetachedVerifier>>;
+let python: string;
+
+// Exercise both detached tools on exactly the same files, including SQLite exports.
+async function invoke(...args: string[]) {
+  const normalize = (s: string) => s.replaceAll("\r\n", "\n");
+  const outcome = (run: Promise<{ stdout: string; stderr: string }>) => run.then(
+    ({ stdout, stderr }) => ({ code: 0, stdout: normalize(stdout), stderr: normalize(stderr) }),
+    ({ code, signal, stdout, stderr }) => {
+      expect(signal).toBeNull();
+      expect([1, 2]).toContain(code);
+      if (code === 2) expect(stderr).toMatch(/^Usage: verify-auxiliary-cost-evidence/);
+      return { code, stdout: normalize(stdout), stderr: code === 2 ? "usage" : normalize(stderr) };
+    },
+  );
+  const expected = await outcome(node(...args));
+  const actual = await outcome(exec(python, ["-I", "-S", "-B", script, ...args], {
+    cwd: join(dir, "python only"), env: { NODE_ENV: "test", SystemRoot: process.env.SystemRoot, PATH: "" }, timeout: 10000,
+  }));
+  expect(actual).toEqual(expected);
+  if (expected.code !== 0) throw Object.assign(new Error("Verifier rejected input"), expected);
+  return expected;
+}
 
 async function retain(name: string, text: string) {
   const file = join(dir, name + ".json"), digest = await sha256Text(text);
@@ -45,13 +71,55 @@ describe("detached auxiliary evidence CLI",() => {
   beforeAll(async () => {
     dir=await mkdtemp(join(tmpdir(),"odap-aux-cli-"));bundle=join(dir,"bundle.json");pin=join(dir,"pin.sha256");
     json=canonicalControlJson(auxiliaryEvidence()); await writeFile(bundle,json);await writeFile(pin,await sha256Text(json));
-    invoke=await buildDetachedVerifier(dir,"verify-auxiliary-cost-evidence");
+    node = await buildDetachedVerifier(dir, "verify-auxiliary-cost-evidence");
+    const runtime = process.env.ODAP_TEST_PYTHON || (process.platform === "win32" ? "python" : "python3");
+    python = (await exec(runtime, ["-I", "-S", "-c", "import sys; print(sys.executable)"])).stdout.trim();
+    await exec(process.execPath, [resolve("scripts/build-evidence-verifier.mjs")], { cwd: dir });
+    await mkdir(join(dir, "python only"));
+    await copyFile(join(dir, "dist/evidence-verifier", script), join(dir, "python only", script));
   },30000);
   afterAll(async () => {await rm(dir,{recursive:true,force:true});});
   it("runs outside the checkout with an explicit pin and limited claims",async () => {
     const result=await invoke(bundle,"t","i",pin);expect(result.stderr).toBe("");
     expect(JSON.parse(result.stdout)).toMatchObject({consistent:true,issuerAuthenticated:false,completeWorkflowCost:false,settledActualMicroUsd:"12"});
     expect(JSON.parse(result.stdout)).not.toHaveProperty("history");
+  });
+  it("explains unknown holds without disclosing identifiers or changing the report", async () => {
+    const held = await capture("reserved", component("private-tool", 1, null));
+    const args = [held.file, "t", "i", held.pin, "--previous", held.file, held.pin];
+    const result = await invoke("--explain", ...args);
+    expect(result.stdout).toEqual((await invoke(...args)).stdout);
+    expect(result.stderr).toContain("0 settled, 1 pending.");
+    expect(result.stderr).toContain("History: unchanged.");
+    expect(result.stderr).not.toMatch(/private-tool|owner|sha256|reserved.json/);
+  });
+  it("accepts year zero and enforces the UTF-16 identity limit", async () => {
+    const data = auxiliaryEvidence(), c = data.components[0];
+    c.reservedAt = c.reservationEvents[0].recordedAt = "0000-02-29T00:00:00.000Z";
+    data.intent.principalId = "\u{1f4bb}".repeat(512);
+    const valid = await retain("boundary", canonicalControlJson(data));
+    expect(JSON.parse((await invoke(valid.file, "t", "i", valid.pin)).stdout).consistent).toBe(true);
+    data.intent.principalId += "x";
+    const invalid = await retain("overflow", canonicalControlJson(data));
+    await expect(invoke(invalid.file, "t", "i", invalid.pin)).rejects.toMatchObject({ code: 1, stdout: "" });
+  });
+  it.each([
+    ["duplicate key", json => json.replace('"kind":"model"', '"kind":"model","kind":"model"')],
+    ["amount as boolean", json => json.replace('"actualMicroUsd":12', '"actualMicroUsd":true')],
+    ["unsafe integer", json => json.replace('"actualMicroUsd":12', '"actualMicroUsd":9007199254740992')],
+    ["negative zero", json => json.replace('"actualMicroUsd":12', '"actualMicroUsd":-0')],
+    ["extra field", json => json.replace('"sequence":1', '"sequence":1,"unknown":1')],
+    ["reused sequence", json => json.replace('"sequence":2', '"sequence":1')],
+    ["orphan audit", json => json.replace('"objectId":"model-1"', '"objectId":"tool-1"')],
+    ["invalid UTC", json => json.replaceAll("00:00:00.000Z", "24:00:00.000Z")],
+    ["trailing newline", json => json + "\n"],
+  ] satisfies [string, (json: string) => string][])("rejects pinned %s", async (_name, mutate) => {
+    const raw = mutate(json);
+    expect(raw).not.toBe(json);
+    const invalid = await retain("invalid", raw);
+    await expect(invoke("--explain", invalid.file, "t", "i", invalid.pin)).rejects.toMatchObject({
+      code: 1, stdout: "", stderr: "Unreadable or invalid evidence input\n",
+    });
   });
   it("reconciles late zero charges and newly recorded tools across real SQLite exports", async () => {
     const file = join(dir, "cost.db");

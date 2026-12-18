@@ -34,10 +34,14 @@ async function writeTool(file, bytes) {
   return { file, bytes: bytes.length, sha256 };
 }
 
-const pythonName = "verify-postgresql-denial.py";
-const source = await readFile(join(root, "scripts", pythonName), "utf8");
+async function packagePython(file) {
+  const source = await readFile(join(root, "scripts", file), "utf8");
+  return writeTool(file, Buffer.from(source.replaceAll("\r\n", "\n")));
+}
+
 await mkdir(directory, { recursive: true });
 await copyFile(join(root, "LICENSE"), join(directory, "LICENSE"));
 const node = await writeTool("odap-evidence.cjs", outputFiles[0].contents);
-const python = await writeTool(pythonName, Buffer.from(source.replaceAll("\r\n", "\n")));
-console.log(JSON.stringify({ ...node, python }));
+const python = await packagePython("verify-postgresql-denial.py");
+const auxiliary = await packagePython("verify-auxiliary-cost-evidence.py");
+console.log(JSON.stringify({ ...node, python, auxiliary }));

@@ -131,6 +131,8 @@ jobs:
             dist/evidence-verifier/odap-evidence.cjs.sha256
             dist/evidence-verifier/verify-postgresql-denial.py
             dist/evidence-verifier/verify-postgresql-denial.py.sha256
+            dist/evidence-verifier/verify-auxiliary-cost-evidence.py
+            dist/evidence-verifier/verify-auxiliary-cost-evidence.py.sha256
             dist/evidence-verifier/LICENSE
           if-no-files-found: error
           retention-days: 14
