@@ -25,7 +25,7 @@ npm ci
 node node_modules/vitest/vitest.mjs run --dir tests --environment node --pool=forks --maxWorkers=1 tests/claim-parity.test.ts --reporter=json --outputFile=claim-parity.json
 ```
 
-Require process exit 0 and 42 passed tests with none skipped. Inspect the
+Require process exit 0 and 50 passed tests with none skipped. Inspect the
 individual names and statuses under `testResults[].assertionResults`.
 After dependency installation the test uses no provider or production credentials.
 
@@ -93,6 +93,27 @@ foreign keys and inspect the stored state through the recovery APIs.
 Even a discarded reply matching the durable record must not trigger a
 send. A separate replay check must refuse any committed claim. These are
 local process exits, not machine power loss or provider failures.
+
+### Authorization changes before recovery
+
+Eight cases apply a change after the writer exits but **before** the
+first recovery API call. Each path tests both sides of the commit and
+two separate changes: the owner retires the semantic release, or the
+tenant deactivates the requesting reader. A fresh connection must refuse
+another claim in every case, including when the original write rolled back.
+
+| Writer exited | BigQuery operator | PostgreSQL source owner |
+| --- | --- | --- |
+| Before commit | Cannot recover a job from the preparation receipt | Sees no submission, attempt or export |
+| After commit | Recovers the original job reference and pending receipt, without a settlement | Sees the original unresolved attempt and can export its pending evidence |
+
+The inactive PostgreSQL requester cannot inspect the request. For a
+committed claim, also disabling the operator or source owner must block
+that principal's recovery or export. Restoring that membership must
+return the same job reference and receipt or the same evidence bytes
+and digest. The release stays retired or the reader stays inactive.
+Receipt payloads must not change, and the local sender must never run.
+Reading historical evidence does not renew permission to execute.
 
 ## PostgreSQL request and approval parity
 

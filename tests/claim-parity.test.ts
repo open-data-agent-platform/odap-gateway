@@ -8,7 +8,8 @@ import type { D1Database, D1Value } from "../lib/d1";
 import { handoffDelegatedRead } from "../lib/delegated-handoff";
 import { DelegatedClaimUnavailableError, readDelegatedRecovery } from "../lib/delegated-job-recovery";
 import { prepareDelegatedJob } from "../lib/delegated-job-preparation";
-import { claimPostgresRead, inspectPostgresRead } from "../lib/postgresql-control";
+import { claimPostgresRead, inspectPostgresRead, PostgresControlDenied } from "../lib/postgresql-control";
+import { exportPostgresEvidence } from "../lib/postgresql-evidence-export";
 import { retireSemanticRelease } from "../lib/semantic-candidate-storage";
 import { installedDelegationFixture } from "./fixtures/delegation";
 import { heldClaim, InterruptedWriter, interruptions } from "./fixtures/held-claim";
@@ -17,6 +18,20 @@ import { postgresBarrier } from "./fixtures/postgresql";
 import { pgAccess, pgRun } from "./fixtures/postgresql-control";
 import { initializePostgresLocalFixture } from "./fixtures/postgresql-local-store";
 import { action, digest, preparePostgresRevenue } from "./fixtures/claim-parity";
+
+type AuthorityChange = "retired" | "inactive";
+
+async function membership(db: D1Database, tenant: string, principal: string, active: boolean) {
+  const result = await pgRun(db, "UPDATE control_memberships SET active=? WHERE tenant_id=? AND principal_id=? AND active=?",
+    [Number(active), tenant, principal, Number(!active)]);
+  expect(result.meta?.changes).toBe(1);
+}
+
+async function restrictRead(db: D1Database, tenantId: string, releaseId: string, change: AuthorityChange) {
+  if (change === "inactive") return membership(db, tenantId, "google:reader", false);
+  const owner = { db, tenantId, principalId: "google:owner" };
+  expect((await retireSemanticRelease(owner, releaseId, "retired")).status).toBe("retired");
+}
 
 async function bigQuery(db: D1Database) {
   const f = await installedDelegationFixture(db);
@@ -31,13 +46,20 @@ async function bigQuery(db: D1Database) {
   const send = vi.fn(async () => {});
   return {
     table: "dispatch_claims", tenant: "t", releaseId: "released", contractId, send, pendingAtPreparation: true,
-    async recover(client: D1Database, committed: boolean) {
-      const recovery = readDelegatedRecovery({ ...operator, db: client }, subject.audience, intentId);
+    async recover(client: D1Database, committed: boolean, change?: AuthorityChange) {
+      const recovery = () => readDelegatedRecovery({ ...operator, db: client }, subject.audience, intentId);
       if (committed) {
         const { jobReference, receiptId } = prepared!.preparation;
-        expect(await recovery).toEqual({ jobReference, receiptId, observation: null });
+        const pending = { jobReference, receiptId, observation: null };
+        expect(await recovery()).toEqual(pending);
+        if (change) {
+          await membership(client, operator.tenantId, operator.principalId, false);
+          await expect(recovery()).rejects.toBeInstanceOf(DelegatedClaimUnavailableError);
+          await membership(client, operator.tenantId, operator.principalId, true);
+          expect(await recovery()).toEqual(pending);
+        }
       } else {
-        await expect(recovery).rejects.toBeInstanceOf(DelegatedClaimUnavailableError);
+        await expect(recovery()).rejects.toBeInstanceOf(DelegatedClaimUnavailableError);
       }
       expect(await client.prepare("SELECT count(*) n FROM cost_settlements").first("n")).toBe(0);
     },
@@ -61,12 +83,30 @@ async function postgres(db: D1Database) {
   const { contractId, row } = await preparePostgresRevenue(db);
   return {
     table: "postgresql_read_claims", tenant: "tenant-a", releaseId: "release", contractId, send: null, pendingAtPreparation: false,
-    async recover(client: D1Database, committed: boolean) {
-      expect(await inspectPostgresRead(pgAccess(client), "request")).toMatchObject({
+    async recover(client: D1Database, committed: boolean, change?: AuthorityChange) {
+      const owner = pgAccess(client, "owner");
+      if (change === "inactive") {
+        await expect(inspectPostgresRead(pgAccess(client), "request")).rejects.toBeInstanceOf(PostgresControlDenied);
+      }
+      expect(await inspectPostgresRead(change ? owner : pgAccess(client), "request")).toMatchObject({
+        releaseRetired: change === "retired",
         state: committed ? "observation-required" : "not-submitted",
         intent_id: committed ? "writer" : null, receiptIds: committed ? ["pg-pending-writer"] : [],
         used_attempts: Number(committed), unresolved_claims: Number(committed), monetaryCost: "unpriced",
       });
+      if (!change) return;
+      const evidence = () => exportPostgresEvidence(owner, "request");
+      if (!committed) {
+        await expect(evidence()).rejects.toThrow("PostgreSQL evidence unavailable");
+        return;
+      }
+      const saved = await evidence();
+      expect(JSON.parse(saved.json)).toMatchObject({ intentId: "writer", observation: null, failure: null,
+        contract: { id: contractId, actionDigest: digest }, release: { id: "release" } });
+      await membership(client, owner.tenantId, owner.principalId, false);
+      await expect(evidence()).rejects.toThrow("PostgreSQL evidence unavailable");
+      await membership(client, owner.tenantId, owner.principalId, true);
+      expect(await evidence()).toEqual(saved);
     },
     async revoke() { expect(await revokeContract(pgAccess(db, "owner"), contractId, "withdrawn")).toBe(true); },
     claim(client: D1Database, foreign: boolean, id: string) {
@@ -97,7 +137,7 @@ type Decision = typeof decisions[number];
 type Fixture = Awaited<ReturnType<typeof postgres | typeof bigQuery>>;
 type Interruption = typeof interruptions[number];
 
-async function interruptedWrite(f: Fixture, file: string, phase: Interruption) {
+async function interruptedWrite(f: Fixture, file: string, phase: Interruption, change?: AuthorityChange) {
   // The writer is the only process with a connection. Reopen the actual WAL,
   // not a copy made by a surviving host after a graceful checkpoint.
   const writer = atInsert(jobTransactionalDatabase(() => file), f.table, (sql, values) =>
@@ -120,7 +160,12 @@ async function interruptedWrite(f: Fixture, file: string, phase: Interruption) {
     } else {
       expect(failure.output).toBeUndefined();
     }
-    await f.recover(fresh.db, committed);
+    // Apply the change before the first recovery API call, not before the interrupted write.
+    const receipts = async () => (await fresh.db.prepare("SELECT payload FROM evidence_receipts ORDER BY id").all()).results;
+    const before = await receipts();
+    if (change) await restrictRead(fresh.db, f.tenant, f.releaseId, change);
+    await f.recover(fresh.db, committed, change);
+    expect(await receipts()).toEqual(before);
     if (f.send) expect(f.send).not.toHaveBeenCalled();
   } finally { fresh.close(); }
 }
@@ -178,7 +223,7 @@ beforeAll(async () => {
 afterAll(async () => { if (dir) await rm(dir, { recursive: true, force: true }); });
 
 describe.each([["BigQuery", bigQuery], ["PostgreSQL", postgres]] as const)("%s final claim", (_name, setup) => {
-  async function run(scenario: Scenario | Decision | Interruption, driver: "node" | "python") {
+  async function run(scenario: Scenario | Decision | Interruption, driver: "node" | "python", change?: AuthorityChange) {
     const file = join(dir, crypto.randomUUID() + ".db");
     await copyFile(join(dir, "schema.db"), file);
     const store = openPostgresSqliteControl(file);
@@ -198,13 +243,7 @@ describe.each([["BigQuery", bigQuery], ["PostgreSQL", postgres]] as const)("%s f
           if (arrivals === 2) barrier.resolve();
           await barrier.promise;
         } else if (scenario === "revoked") await f.revoke();
-        else if (scenario === "retired") {
-          const owner = { db, tenantId: tenant, principalId: "google:owner" };
-          expect((await retireSemanticRelease(owner, releaseId, "retired")).status).toBe("retired");
-        } else if (scenario === "inactive") {
-          const result = await pgRun(db, "UPDATE control_memberships SET active=0 WHERE tenant_id=? AND principal_id='google:reader'", [tenant]);
-          expect(result.meta?.changes).toBe(1);
-        }
+        else if (scenario === "retired" || scenario === "inactive") await restrictRead(db, tenant, releaseId, scenario);
       };
       const clock = ["before", "at", "past"].includes(scenario) ? "first-" + scenario + "-contract-expiry" : undefined;
       const python = jobTransactionalDatabase(() => file);
@@ -219,7 +258,7 @@ describe.each([["BigQuery", bigQuery], ["PostgreSQL", postgres]] as const)("%s f
         : Number(["allowed", "before", "race", "commit", "lost-ack", "rollback"].includes(scenario));
       if (interruption) {
         store.close();
-        await interruptedWrite(f, file, interruption);
+        await interruptedWrite(f, file, interruption, change);
       } else if (decision) {
         await underLock(f, file, db, decision);
       } else {
@@ -232,7 +271,7 @@ describe.each([["BigQuery", bigQuery], ["PostgreSQL", postgres]] as const)("%s f
 
       const reopened = openPostgresSqliteControl(file);
       try {
-        if (expected) expect(await f.claim(reopened.db, false, "retry")).toBe(false);
+        if (expected || change) expect(await f.claim(reopened.db, false, "retry")).toBe(false);
         const claims = await reopened.db.prepare("SELECT tenant_id, intent_id FROM " + f.table).bind().all();
         expect(claims.results).toHaveLength(expected);
         const receipts = await reopened.db.prepare(`SELECT tenant_id, contract_id, release_id, json_extract(payload,'$.outcome') outcome,
@@ -257,4 +296,8 @@ describe.each([["BigQuery", bigQuery], ["PostgreSQL", postgres]] as const)("%s f
   it("admits exactly one of two prepared clients", () => run("race", "node"), 30000);
   it.each(decisions)("held write: %s", decision => run(decision, "python"), 30000);
   it.each(interruptions)("writer interruption: %s", phase => run(phase, "python"), 30000);
+  for (const phase of ["exit-before-commit", "exit-after-commit"] as const) {
+    it.each(["retired", "inactive"] as const)("authority after exit: " + phase + " then %s",
+      change => run(phase, "python", change), 30000);
+  }
 });
