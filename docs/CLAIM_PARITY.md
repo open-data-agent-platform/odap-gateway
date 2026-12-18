@@ -25,7 +25,7 @@ npm ci
 node node_modules/vitest/vitest.mjs run --dir tests --environment node --pool=forks --maxWorkers=1 tests/claim-parity.test.ts --reporter=json --outputFile=claim-parity.json
 ```
 
-Require process exit 0 and 50 passed tests with none skipped. Inspect the
+Require process exit 0 and 68 passed tests with none skipped. Inspect the
 individual names and statuses under `testResults[].assertionResults`.
 After dependency installation the test uses no provider or production credentials.
 
@@ -114,6 +114,32 @@ return the same job reference and receipt or the same evidence bytes
 and digest. The release stays retired or the reader stays inactive.
 Receipt payloads must not change, and the local sender must never run.
 Reading historical evidence does not renew permission to execute.
+
+### Interrupted terminal writes
+
+In 18 further cases the original claim **has** been acknowledged. The
+BigQuery sender has run once locally; the PostgreSQL path has spent one
+attempt. A new writer runs the actual observation or failure insert using
+synthetic terminal metadata. It exits before commit, after commit or after
+also flushing a complete reply. None of these exits is an acknowledgement.
+
+| Synthetic input | BigQuery after commit | PostgreSQL after commit |
+| --- | --- | --- |
+| Success | Succeeded observation | Succeeded observation and receipt |
+| Failure | Failed observation | Failed receipt with SQLSTATE 42501 |
+| Interruption | Cancelled observation for reason `stopped` | Failed receipt with SQLSTATE 57014, not proof of cancellation |
+
+Before commit, reopening must recover exactly the prior pending state.
+After commit, the local record must survive even if the reply was lost.
+BigQuery keeps the pending receipt and the full reservation: an observation
+of zero billed bytes is not settlement. PostgreSQL keeps the pending receipt
+and adds one terminal receipt, clears the unresolved count and still reports
+unpriced cost. The attempt is never refunded.
+
+Each case retries the claim **before** retiring the release. It must fail
+without another send. After retirement, the operator must recover the same
+BigQuery status or the owner must export identical PostgreSQL evidence.
+This checks local storage and recovery, not a live provider outcome.
 
 ## PostgreSQL request and approval parity
 

@@ -127,11 +127,17 @@ else:
                            (future if v == "now" else v,)).fetchone()[0])
     sql, params = json.loads(sys.argv[3])
     cursor = db.execute(sql, params)
-    if mode == "hold-claim":
-        # Do not expose the RETURNING row to the sender before commit.
-        (claim,) = cursor.fetchall()
+    if mode == "hold-write":
+        # The BigQuery observation uses run(), not INSERT ... RETURNING.
+        if sql.startswith("INSERT INTO bigquery_terminal_observations"):
+            if cursor.rowcount != 1:
+                raise RuntimeError("observation not inserted")
+            reply = {"success": True, "meta": {"changes": cursor.rowcount}}
+        else:
+            (row,) = cursor.fetchall()
+            reply = dict(row)
         if not db.in_transaction:
-            raise RuntimeError("claim not held")
+            raise RuntimeError("write not held")
         print("held", flush=True)
         decision = input()
         # Skip Python cleanup and SQLite close. Only the recovery tests
@@ -141,7 +147,7 @@ else:
         if decision in ("exit-after-commit", "exit-after-reply"):
             db.commit()
             if decision == "exit-after-reply":
-                print(json.dumps(dict(claim)), flush=True)
+                print(json.dumps(reply), flush=True)
             os._exit(79)
         if decision == "rollback":
             db.rollback()
@@ -149,7 +155,7 @@ else:
             db.commit()
         else:
             raise ValueError("unknown transaction decision")
-        result = dict(claim) if decision == "commit" else None
+        result = reply if decision == "commit" else None
     elif mode in edges or mode in ("first", "readonly-first", "first-after-expiry", "readonly-first-after-expiry", "first-at-scan-expiry"):
         row = cursor.fetchone()
         result = dict(row) if row is not None else None

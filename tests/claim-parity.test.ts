@@ -4,15 +4,16 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { openPostgresSqliteControl, PostgresControlStoreError } from "../integrations/postgresql/sqlite-control";
 import { revokeContract } from "../lib/contract-lifecycle";
-import type { D1Database, D1Value } from "../lib/d1";
+import type { D1Database, D1Result, D1Value } from "../lib/d1";
 import { handoffDelegatedRead } from "../lib/delegated-handoff";
-import { DelegatedClaimUnavailableError, readDelegatedRecovery } from "../lib/delegated-job-recovery";
+import { DelegatedClaimUnavailableError, observeDelegatedClaim, readDelegatedRecovery } from "../lib/delegated-job-recovery";
 import { prepareDelegatedJob } from "../lib/delegated-job-preparation";
-import { claimPostgresRead, inspectPostgresRead, PostgresControlDenied } from "../lib/postgresql-control";
+import { claimPostgresRead, inspectPostgresRead, observePostgresRead, PostgresControlDenied } from "../lib/postgresql-control";
 import { exportPostgresEvidence } from "../lib/postgresql-evidence-export";
+import { recordPostgresFailure } from "../lib/postgresql-terminal";
 import { retireSemanticRelease } from "../lib/semantic-candidate-storage";
 import { installedDelegationFixture } from "./fixtures/delegation";
-import { heldClaim, InterruptedWriter, interruptions } from "./fixtures/held-claim";
+import { heldWrite, InterruptedWriter, interruptions } from "./fixtures/held-claim";
 import { jobSqlite, jobTransactionalDatabase } from "./fixtures/job-sqlite";
 import { postgresBarrier } from "./fixtures/postgresql";
 import { pgAccess, pgRun } from "./fixtures/postgresql-control";
@@ -20,6 +21,8 @@ import { initializePostgresLocalFixture } from "./fixtures/postgresql-local-stor
 import { action, digest, preparePostgresRevenue } from "./fixtures/claim-parity";
 
 type AuthorityChange = "retired" | "inactive";
+const terminals = ["success", "failure", "interrupted"] as const;
+type Terminal = typeof terminals[number];
 
 async function membership(db: D1Database, tenant: string, principal: string, active: boolean) {
   const result = await pgRun(db, "UPDATE control_memberships SET active=? WHERE tenant_id=? AND principal_id=? AND active=?",
@@ -43,9 +46,31 @@ async function bigQuery(db: D1Database) {
   expect(prepared?.replay).toBe(false);
   await f.sql("INSERT INTO control_tenants VALUES('peer','Peer')");
   await f.sql("INSERT INTO control_memberships VALUES('peer','google:operator','owner',1),('peer','google:reader','reader',1)");
-  const send = vi.fn(async () => {});
+  const send = vi.fn<(body: string) => Promise<void>>(async () => {});
   return {
     table: "dispatch_claims", tenant: "t", releaseId: "released", contractId, send, pendingAtPreparation: true,
+    terminalTable: () => "bigquery_terminal_observations",
+    async observe(client: D1Database, terminal: Terminal) {
+      const job = JSON.parse(send.mock.calls[0][0]);
+      const reason = terminal === "interrupted" ? "stopped" : "invalidQuery";
+      return observeDelegatedClaim({ ...operator, db: client }, subject.audience, intentId, async ref => {
+        expect(ref).toEqual(job.jobReference);
+        return Response.json({ jobReference: ref, configuration: { ...job.configuration, jobType: "QUERY" },
+          status: { state: "DONE", ...(terminal === "success" ? {} : { errorResult: { reason } }) },
+          statistics: { query: { totalBytesBilled: "0" } } });
+      });
+    },
+    async inspectTerminal(client: D1Database, terminal: Terminal, committed: boolean) {
+      const result = await readDelegatedRecovery({ ...operator, db: client }, subject.audience, intentId);
+      const { jobReference, receiptId } = prepared!.preparation;
+      const state = { success: "succeeded", failure: "failed", interrupted: "cancelled" }[terminal];
+      expect(result).toMatchObject({ jobReference, receiptId, observation: committed
+        ? { state, billedBytes: 0, observedBy: operator.principalId } : null });
+      expect(await client.prepare("SELECT count(*) n FROM cost_settlements").first("n")).toBe(0);
+      const reserved = await client.prepare("SELECT reserved_units FROM control_budgets WHERE tenant_id='t' AND id='b'").first("reserved_units");
+      expect(reserved).toBe(80); // seedAdmittedDelegation's policy
+      return result;
+    },
     async recover(client: D1Database, committed: boolean, change?: AuthorityChange) {
       const recovery = () => readDelegatedRecovery({ ...operator, db: client }, subject.audience, intentId);
       if (committed) {
@@ -83,6 +108,29 @@ async function postgres(db: D1Database) {
   const { contractId, row } = await preparePostgresRevenue(db);
   return {
     table: "postgresql_read_claims", tenant: "tenant-a", releaseId: "release", contractId, send: null, pendingAtPreparation: false,
+    terminalTable: (terminal: Terminal) => terminal === "success" ? "postgresql_read_observations" : "postgresql_terminal_failures",
+    observe(client: D1Database, terminal: Terminal) {
+      return terminal === "success"
+        ? observePostgresRead(pgAccess(client), "request", "writer", "succeeded")
+        : recordPostgresFailure(pgAccess(client), "request", "writer", row.statement_digest, terminal === "failure" ? "42501" : "57014");
+    },
+    async inspectTerminal(client: D1Database, terminal: Terminal, committed: boolean) {
+      const owner = pgAccess(client, "owner");
+      const success = terminal === "success";
+      const code = committed && !success ? (terminal === "failure" ? "42501" : "57014") : null;
+      const final = success ? "pg-observed-writer" : "pg-failed-writer";
+      expect(await inspectPostgresRead(owner, "request")).toMatchObject({
+        state: committed ? (success ? "succeeded" : "failed") : "observation-required",
+        used_attempts: 1, unresolved_claims: committed ? 0 : 1, monetaryCost: "unpriced",
+        intent_id: "writer", terminal_sql_state: code, receiptIds: committed ? ["pg-pending-writer", final] : ["pg-pending-writer"],
+      });
+      const evidence = await exportPostgresEvidence(owner, "request");
+      expect(JSON.parse(evidence.json)).toMatchObject({ intentId: "writer", cancellation: null,
+        contract: { id: contractId, actionDigest: digest }, release: { id: "release" },
+        observation: success && committed ? { outcome: "succeeded" } : null,
+        failure: code ? { sqlState: code, statementDigest: row.statement_digest } : null });
+      return evidence;
+    },
     async recover(client: D1Database, committed: boolean, change?: AuthorityChange) {
       const owner = pgAccess(client, "owner");
       if (change === "inactive") {
@@ -115,7 +163,7 @@ async function postgres(db: D1Database) {
   };
 }
 
-// Pause after compilation but before the unmodified INSERT ... SELECT ... RETURNING.
+// Keep the adapter's original SQL and bound values, including run() writes.
 type Insert = (sql: string, values: D1Value[], proceed: () => Promise<unknown>) => Promise<unknown>;
 function atInsert(db: D1Database, table: string, insert: Insert): D1Database {
   return { prepare(sql) {
@@ -125,6 +173,8 @@ function atInsert(db: D1Database, table: string, insert: Insert): D1Database {
       const bound = statement.bind(...values);
       return { ...bound, async first<T>() {
         return insert(sql, values, () => bound.first()) as Promise<T | null>;
+      }, async run<T>() {
+        return insert(sql, values, () => bound.run()) as Promise<D1Result<T>>;
       } };
     } };
   } };
@@ -141,7 +191,7 @@ async function interruptedWrite(f: Fixture, file: string, phase: Interruption, c
   // The writer is the only process with a connection. Reopen the actual WAL,
   // not a copy made by a surviving host after a graceful checkpoint.
   const writer = atInsert(jobTransactionalDatabase(() => file), f.table, (sql, values) =>
-    heldClaim(file, sql, values, phase, async () => {}));
+    heldWrite(file, sql, values, phase, async () => {}));
   const failure = await f.claim(writer, false, "writer").catch((error: unknown) => error);
   if (!(failure instanceof InterruptedWriter)) throw new Error("Writer did not reach the requested exit", { cause: failure });
   const committed = phase !== "exit-before-commit";
@@ -175,7 +225,7 @@ async function underLock(f: Fixture, file: string, db: D1Database, decision: Dec
   const python = jobTransactionalDatabase(() => file);
   let collisions = 0;
   const writer = atInsert(python, f.table, (sql, values) =>
-    heldClaim(file, sql, values, decision === "rollback-revoke" ? "rollback" : decision, async () => {
+    heldWrite(file, sql, values, decision === "rollback-revoke" ? "rollback" : decision, async () => {
       const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
       const observer = new DatabaseSync(file);
       try {
@@ -287,6 +337,57 @@ describe.each([["BigQuery", bigQuery], ["PostgreSQL", postgres]] as const)("%s f
         expect(network).not.toHaveBeenCalled();
       } finally { reopened.close(); }
     } finally { network.mockRestore(); store.close(); }
+  }
+
+  // The claim is already durable here. Only the transaction that records
+  // synthetic provider evidence is interrupted, never the test runner.
+  for (const outcome of terminals) {
+    it.each(interruptions)("terminal write: " + outcome + " at %s", async phase => {
+      const file = join(dir, crypto.randomUUID() + ".db");
+      await copyFile(join(dir, "schema.db"), file);
+      const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network request"));
+      const store = openPostgresSqliteControl(file);
+      try {
+        const f = await setup(store.db);
+        expect(await f.claim(store.db, false, "writer")).toBe(true);
+        const before = await f.inspectTerminal(store.db, outcome, false);
+        const pending = await store.db.prepare("SELECT id,payload FROM evidence_receipts").first();
+        expect(pending).toBeTruthy();
+        store.close();
+
+        const table = f.terminalTable(outcome);
+        const writer = atInsert(jobTransactionalDatabase(() => file), table, (sql, values) =>
+          heldWrite(file, sql, values, phase, async () => {}));
+        const error = await f.observe(writer, outcome).catch((cause: unknown) => cause);
+        if (!(error instanceof InterruptedWriter)) throw new Error("Missing terminal writer exit", { cause: error });
+        const committed = phase !== "exit-before-commit";
+        if (committed) expect((await stat(file + "-wal")).size).toBeGreaterThan(32);
+
+        const fresh = openPostgresSqliteControl(file);
+        try {
+          const { db } = fresh;
+          const count = (name: string) => db.prepare("SELECT count(*) n FROM " + name).first("n");
+          expect(await count(table)).toBe(Number(committed));
+          expect(await count(f.table)).toBe(1);
+          expect(await count("evidence_receipts")).toBe(!f.send && committed ? 2 : 1);
+          expect(await db.prepare("SELECT id,payload FROM evidence_receipts WHERE id=?").bind(pending!.id).first()).toEqual(pending);
+          expect((await db.prepare("PRAGMA foreign_key_check").all()).results).toEqual([]);
+          // Check the original grant before retirement so that retirement
+          // cannot mask a second claim allowed by a lost acknowledgement.
+          expect(await f.claim(db, false, "retry")).toBe(false);
+          const saved = await f.inspectTerminal(db, outcome, committed);
+          if (!committed) expect(saved).toEqual(before);
+          if (phase === "exit-after-reply") {
+            expect(JSON.parse(error.output ?? "")).toEqual(f.send ? { success: true, meta: { changes: 1 } } : { intent_id: "writer" });
+          } else expect(error.output).toBeUndefined();
+          await restrictRead(db, f.tenant, f.releaseId, "retired");
+          expect(await f.inspectTerminal(db, outcome, committed)).toEqual(saved);
+          expect(await count(f.table)).toBe(1);
+          if (f.send) expect(f.send).toHaveBeenCalledTimes(1);
+          expect(network).not.toHaveBeenCalled();
+        } finally { fresh.close(); }
+      } finally { network.mockRestore(); store.close(); }
+    }, 30000);
   }
 
   for (const driver of ["node", "python"] as const) {
