@@ -4,25 +4,21 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createPostgresGateway } from "../integrations/postgresql/gateway";
 import { openPostgresSqliteControl } from "../integrations/postgresql/sqlite-control";
 import { exportCancellationEvidence } from "../lib/cancellation-evidence-export";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
-import { handleCoverageToolRequest } from "../lib/coverage-mcp";
 import type { D1Database } from "../lib/d1";
 import { requestDelegatedCancellation } from "../lib/delegated-cancellation";
 import { claimPostgresRead, observePostgresRead, requestPostgresRead } from "../lib/postgresql-control";
 import { exportPostgresDenialEvidence } from "../lib/postgresql-denial-evidence-export";
 import { exportPostgresEvidence } from "../lib/postgresql-evidence-export";
 import { exportSettledEvidence } from "../lib/settled-evidence-export";
-import worker from "../worker";
-import { cancellationEvidenceRequest } from "./fixtures/cancellation-evidence-request-cases";
 import { action, digest, preparePostgresRevenue } from "./fixtures/claim-parity";
-import { recoveryCookie, recoveryEnv } from "./fixtures/delegated-recovery-request-cases";
+import { captureResponses } from "./fixtures/receipt-clients";
 import { installedDelegationFixture } from "./fixtures/delegation";
-import { pgAccess } from "./fixtures/postgresql-control";
+import { pgAccess, pgRun } from "./fixtures/postgresql-control";
 import { initializePostgresLocalFixture } from "./fixtures/postgresql-local-store";
-import { evidenceRequest, settleEvidenceFixture } from "./fixtures/settled-evidence-request-cases";
+import { settleEvidenceFixture } from "./fixtures/settled-evidence-request-cases";
 
 const exec = promisify(execFile);
 const tool = "odap-evidence.cjs";
@@ -34,20 +30,15 @@ async function bigQuery(db: D1Database) {
   const f = await installedDelegationFixture(db);
   const job = await f.seedAmbiguousDelegation(async () => {});
   const owner = { tenantId: "t", principalId: "google:operator", db };
-  const env = recoveryEnv(db), audience = env.ODAP_DELEGATION_AUDIENCE;
+  const audience = "test-gateway";
   const { intentId } = job;
   async function capture(kind: "cancellation" | "settled", id: number): Promise<Capture> {
     const bundle = kind === "cancellation" ? await exportCancellationEvidence(owner, audience, intentId)
       : await exportSettledEvidence(owner, intentId, audience);
     if (!bundle) throw new Error("Missing " + kind + " export");
-    const makeRequest = kind === "cancellation" ? cancellationEvidenceRequest : evidenceRequest;
-    const request = makeRequest(await recoveryCookie(), intentId);
-    const response = await worker.fetch(request, env, { waitUntil: () => undefined });
-    expect(response.status).toBe(200);
-    const reply = await handleCoverageToolRequest(request, env, { jsonrpc: "2.0", id, method: "tools/call",
-      params: { name: "odap_" + kind + "_evidence", arguments: { tenantId: "t", intentId } } });
-    return { command: "verify-" + kind + "-evidence", rest: await response.text(), mcp: JSON.stringify(reply),
-      scope: ["t", intentId, audience], id, ...bundle };
+    const pair = await captureResponses(dir, db, { kind, tenant: "t", resource: intentId, id });
+    expect(pair.status).toBe(200);
+    return { command: "verify-" + kind + "-evidence", scope: ["t", intentId, audience], ...pair, ...bundle };
   }
   expect(await requestDelegatedCancellation(owner, audience, intentId)).toMatchObject({ state: "requested" });
   const request = await capture("cancellation", 46);
@@ -56,27 +47,15 @@ async function bigQuery(db: D1Database) {
 }
 
 async function postgres(db: D1Database, attemptId?: string): Promise<Capture> {
-  const origin = "https://gateway.test", id = "47";
-  const host = createPostgresGateway({ origin, env: recoveryEnv(db), resolve: async () => { throw new Error("No provider"); } });
-  const headers = { Origin: origin, Cookie: await recoveryCookie("owner"), "Content-Type": "application/json" };
-  async function call(path: string, body: unknown) {
-    const reply = await host(new Request(origin + "/postgresql/tenant-a/" + path, {
-      method: "POST", headers, body: JSON.stringify(body)
-    }));
-    expect(reply.status).toBe(200);
-    return reply.text();
-  }
-  const input = attemptId ? { attemptId } : { requestId: "request" };
-  const kind = attemptId ? "denial" : "evidence";
-  const rest = await call("export-" + kind, input);
-  const mcp = await call("mcp", { jsonrpc: "2.0", id, method: "tools/call",
-    params: { name: "postgresql_export_" + kind, arguments: input } });
+  const pair = await captureResponses(dir, db, { kind: attemptId ? "denial" : "read",
+    tenant: "tenant-a", resource: attemptId ?? "request", id: "47" });
+  expect(pair.status).toBe(200);
   if (attemptId) {
     const bundle = await exportPostgresDenialEvidence(pgAccess(db, "owner"), attemptId);
-    return { command: "verify-postgresql-denial", rest, mcp, id, scope: ["tenant-a", attemptId], ...bundle };
+    return { command: "verify-postgresql-denial", scope: ["tenant-a", attemptId], ...pair, ...bundle };
   }
   const bundle = await exportPostgresEvidence(pgAccess(db, "owner"), "request");
-  return { command: "verify-postgresql-evidence", rest, mcp, id, scope: ["tenant-a", "request", "intent"], ...bundle };
+  return { command: "verify-postgresql-evidence", scope: ["tenant-a", "request", "intent"], ...pair, ...bundle };
 }
 
 beforeAll(async () => {
@@ -93,6 +72,7 @@ beforeAll(async () => {
     ({ request: cancellation, final: settled } = await bigQuery(db));
     expect(JSON.parse(cancellation.json).actionDigest).toBe(digest);
     const { row } = await preparePostgresRevenue(db);
+    await pgRun(db, "INSERT INTO control_memberships VALUES('tenant-b','google:operator','owner',1)");
     await expect(requestPostgresRead(pgAccess(db), { requestId: "refused", releaseId: "absent",
       action: { profile: "odap.metric-read.v1", ...action } })).rejects.toThrow();
     const attempt = await db.prepare("SELECT attempt_id FROM missing_release_denials WHERE tenant_id='tenant-a'").first<string>("attempt_id");
@@ -107,6 +87,25 @@ beforeAll(async () => {
   } finally { store.close(); }
 }, 30000);
 afterAll(async () => { if (dir) await rm(dir, { recursive: true, force: true }); });
+
+it.each(["settled", "cancellation", "read", "denial"] as const)(
+  "both clients with the same owner role in another tenant receive no %s export", async kind => {
+    const store = openPostgresSqliteControl(join(dir, "control.db"));
+    try {
+      const source = { settled, cancellation, read: terminal, denial: denied }[kind];
+      const delegated = kind === "settled" || kind === "cancellation";
+      const pair = await captureResponses(dir, store.db, {
+        kind, resource: source.scope[1], tenant: "tenant-b", id: source.id
+      });
+      const error = { ok: false, code: delegated ? "tenant_access_denied" : "postgresql_operation_unavailable" };
+      expect(pair.status).toBe(delegated ? 403 : 409);
+      expect(JSON.parse(pair.rest)).toEqual(error);
+      expect(JSON.parse(pair.mcp)).toEqual({ jsonrpc: "2.0", id: source.id, result: {
+        isError: true, content: [{ type: "text", text: delegated ? JSON.stringify(error)
+          : "PostgreSQL operation unavailable; inspect the request before retrying." }]
+      } });
+    } finally { store.close(); }
+  }, 25000);
 
 async function check(c: Capture, linked?: Capture) {
   const save = async (value: string) => {

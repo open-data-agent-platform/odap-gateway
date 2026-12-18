@@ -150,11 +150,30 @@ the entire check. The request is never proof of cancellation
 If state changed between captures, the tool rejects the mismatch rather
 than choosing a winner. Preserve both and inspect their history. Do not
 retry the original execution. Exit 1 means the inputs could not be verified;
-exit 2 means invalid usage. Reproduce with synthetic handler outputs:
+exit 2 means invalid usage. Reproduce locally with the repository's pinned
+Node runtime, installed dependencies, Python 3.12 (standard library only)
+and permission to bind ephemeral loopback ports:
 
 ```sh
 node node_modules/vitest/vitest.mjs run --environment node --pool=forks --maxWorkers=1 tests/evidence-responses.test.ts
 ```
 
-The regression uses the Worker and PostgreSQL host hooks locally. It does
-not count as two independent Agent implementations.
+The regression runs separate Node REST and Python MCP clients against
+the same synthetic records. Neither client gets a database path, export
+or expected digest. The Node client reads the mounted Worker through a
+test HTTP bridge or the PostgreSQL HTTP host. The Python client negotiates
+MCP, lists tools and requests each export over coverage stdio (2025-06-18)
+or the PostgreSQL host's stateless Streamable HTTP endpoint (2025-11-25).
+For a single SSE message it preserves the JSON-RPC data, not the event
+framing. The offline verifier runs separately on the captured replies.
+
+| Evidence read | Matching responses | Same owner in another tenant |
+| --- | --- | --- |
+| BigQuery cancellation request and final settlement | Two pairs for one dispatch | HTTP 403 and MCP tool error for each |
+| PostgreSQL read before and after observation | Two pairs, checked for continuity | HTTP 409 and MCP tool error for the final read |
+| PostgreSQL missing-release denial | One pair for the recorded attempt | HTTP 409 and MCP tool error |
+
+Only receipt retrieval uses these two clients. Setup and provider observations
+are synthetic, not part of a networked execution benchmark. The clients
+share a test operator and do not constitute independent external replication,
+production authentication or two third-party Agent integrations.
