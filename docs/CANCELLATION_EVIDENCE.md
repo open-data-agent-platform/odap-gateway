@@ -291,9 +291,48 @@ The per-step amounts partition the final total; do not add them to it.
 
 For example, if the middle list already includes all three requests but
 still lists only the first bill, unmatched lines are `[1]`, `[1,3]`, then
-`[3]`. Only the last step determines strict review. Missing checkpoints
-cannot be detected: keep an independent record of the expected sequence.
-This does not verify event times, cancellation or archive completeness.
+`[3]`. Only the last step determines strict review. Without a separate
+record of the expected sequence, an entire checkpoint could be left out.
+
+## Require the registered handoffs
+
+Keep an independent register of expected handoffs, **including both
+endpoints**, in delivery order. Record each row when its two list pins
+are retained, not by copying the verifier's own output. Each JSON Lines
+row is an array of three strings:
+`[tenantId,requestInventoryDigest,sqlInventoryDigest]`. Use the full
+`sha256:` digests of the two lists (or their indexes), not export or
+batch digests. Pin the exact register bytes, including line endings,
+separately from the deliveries. Use 2 to 10 rows, at most 64 KiB.
+
+```sh
+node odap-evidence.cjs verify-cancellation-evidence --explain \
+  --request-history now.sha256 now.jsonl old.sha256 old.jsonl TENANT \
+  second.request.json first.request.json third.request.json \
+  --sql-history bills.sha256 bills.jsonl old-bills.sha256 old-bills.jsonl \
+  first.sql.json second.sql.json \
+  --checkpoint mid.sha256 mid.jsonl --bills mid-bills.sha256 mid-bills.jsonl \
+  --checkpoint-order order.sha256 order.jsonl \
+  --previous-order prior.sha256 prior.jsonl --require-settled
+```
+
+Here the request and SQL lists pair up as `old / old-bills`,
+`mid / mid-bills`, then `now / bills`. For two endpoints only, omit
+`--checkpoint` and its `--bills` inputs. Repeated pairs count as separate
+rounds. Equal pairs cannot be distinguished from each other.
+
+Omit `--previous-order` for the first check. On later checks, supply a
+separately pinned prior register to require its rows to remain an exact
+prefix. The prior file may use different line endings. A register mismatch,
+including an omitted, inserted or substituted pair, exits 1 with no report.
+When all pairs match, `checkpointOrder` reports `digest` and `listed`, plus
+`previousDigest`, `retained` and `appended` when comparing registers. A
+missing final settlement under `--require-settled` still produces a review
+report and exit 1.
+
+This checks the sequence against the supplied register only. It cannot
+establish real capture order (`captureOrderVerified: false`), detect rounds
+never registered, authenticate the issuer or prove cancellation.
 
 ## Check a tenant snapshot
 

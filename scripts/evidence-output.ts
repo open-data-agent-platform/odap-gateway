@@ -21,6 +21,7 @@ type Report = {
   | { verifiedRequests: number; requiresReview: boolean;
       requestContinuity?: { retained: number; addedRequestLines: number[] };
       checkpoints?: { firstMatched: { matched: number }; unmatchedRequestLines: number[] }[];
+      checkpointOrder?: { listed: number; retained?: number; appended?: number };
       settlements: null | { matched: number; outcomes: Outcomes; totalMicroUsd: string | null;
         unmatchedRequestLines: number[]; continuity?: unknown } }
   | { state: string }
@@ -50,6 +51,7 @@ function describe(r: Report) {
   if ("verifiedRequests" in r) {
     const s = r.settlements;
     const requests = r.requestContinuity;
+    const order = r.checkpointOrder;
     return [
       "BigQuery cancellation requests: " + r.verifiedRequests + ". " + noConfirmation,
       requestTiming,
@@ -59,6 +61,8 @@ function describe(r: Report) {
           s.unmatchedRequestLines.length + ".",
         s.totalMicroUsd === null ? "Matched cost unknown." : "Matched SQL cost: " + s.totalMicroUsd + " micro-USD.",
         ...(s.continuity ? ["Earlier SQL inventory retained."] : []),
+        ...(order ? ["Checkpoint register: " + order.listed + " rounds matched. Capture times and order not verified."] : []),
+        ...(order?.retained !== undefined ? ["Previous register: " + order.retained + " retained; " + order.appended + " appended."] : []),
         ...(r.checkpoints ?? []).map((step, i) => "Checkpoint " + (i + 1) + ": first matches " +
           step.firstMatched.matched + ", unmatched requests " + step.unmatchedRequestLines.length + "."),
       ] : ["No settlement inventory supplied."]),

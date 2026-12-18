@@ -197,6 +197,29 @@ describe("portable evidence verifier", () => {
     await expect(invoke(...args)).rejects.toMatchObject({ code: 1, signal: null, stdout: "" });
   });
 
+  it("verifies registered checkpoint order without reading outside the recipient directory", async () => {
+    const req = canonicalControlJson(await syntheticCancellationEvidence());
+    const sql = canonicalControlJson(await settlement("separate"));
+    const files = { "r.json": req, "s.json": sql,
+      requests: JSON.stringify(["i", "sha256:" + sha256(req), "fixture"]),
+      bills: JSON.stringify(["separate", "sha256:" + sha256(sql), null]) };
+    for (const [file, bytes] of Object.entries(files)) await writeFile(join(recipient,file), bytes);
+    const requestPin = "sha256:" + sha256(files.requests), billPin = "sha256:" + sha256(files.bills);
+    await writeFile(join(recipient,"requests.pin"), requestPin);
+    await writeFile(join(recipient,"bills.pin"), billPin);
+    const row = JSON.stringify(["t", requestPin, billPin]) + "\n";
+    await writeFile(join(recipient,"order"), row.repeat(3));
+    await writeFile(join(recipient,"order.pin"), "sha256:" + sha256(row.repeat(3)));
+    const endpoints = ["verify-cancellation-evidence","--request-history","requests.pin","requests","requests.pin","requests","t","r.json",
+      "--sql-history","bills.pin","bills","bills.pin","bills","s.json"];
+    const tail = ["--checkpoint-order","order.pin","order","--require-settled"];
+    const gap = await invoke(...endpoints,...tail).catch(e=>e);
+    expect(gap).toMatchObject({code:1, signal:null, stdout:"", stderr:"Evidence history mismatch\n"});
+    const pending = await invoke(...endpoints,"--checkpoint","requests.pin","requests","--bills","bills.pin","bills",...tail).catch(e=>e);
+    expect(pending).toMatchObject({code:1, signal:null, stderr:""});
+    expect(JSON.parse(pending.stdout)).toMatchObject({requiresReview:true, checkpointOrder:{listed:3,captureOrderVerified:false}});
+  });
+
   it("rejects missing or unknown commands without printing the supplied path", async () => {
     for (const args of [[], ["../private-file"], ["constructor"], ["--help", "extra"]]) {
       await expect(invoke(...args)).rejects.toMatchObject({

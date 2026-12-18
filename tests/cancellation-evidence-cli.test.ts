@@ -195,6 +195,103 @@ describe("standalone cancellation request verifier",() => {
       }
     });
   });
+  describe("registered checkpoint order", () => {
+    type Round = [Archive, Archive];
+    async function register(rounds: Round[], tenant = "t", ending = "\n") {
+      const rows = [];
+      for (const [req, sql] of rounds) {
+        rows.push(JSON.stringify([tenant, await readFile(req.pin,"utf8"), await readFile(sql.pin,"utf8")]));
+      }
+      const list = join(dir,crypto.randomUUID()+".jsonl");
+      const bytes = rows.join(ending)+ending, digest = await sha256Text(bytes);
+      await writeFile(list,bytes);
+      await writeFile(list+".pin",digest);
+      return { list, digest, paths: [list+".pin",list] };
+    }
+
+    async function snapshots() {
+      const a = await pair("cancelled","alpha",3), b = await pair("failed","bravo",0);
+      const req = await archive([a,b],"request"), rev = await archive([b,a],"request",true);
+      const sql = await archive([b,a],"sql"), idx = await archive([a,b],"sql",true);
+      const start: Round = [req,sql], mid: Round = [rev,sql], end: Round = [rev,idx];
+      const endpoints = [...history(rev,req,"request"),...history(idx,sql)];
+      return { start, mid, end, endpoints };
+    }
+
+    it("detects a wholly omitted round even when both endpoints and strict settlement pass", async () => {
+      const { start, mid, end, endpoints } = await snapshots();
+      const order = await register([start,mid,end]);
+      const baseline = JSON.parse((await invoke(...endpoints,"--require-settled")).stdout);
+      expect(baseline.requiresReview).toBe(false);
+      expect(baseline).not.toHaveProperty("checkpointOrder");
+      await expect(invoke("--explain",...endpoints,"--checkpoint-order",...order.paths,"--require-settled"))
+        .rejects.toMatchObject({code:1,signal:null,stdout:"",stderr:"Evidence history mismatch\n"});
+    });
+    it("allows two endpoints, repeated rounds and an independently retained prefix", async () => {
+      const { start, mid, end, endpoints } = await snapshots();
+      const two = await register([start,end]);
+      const short = JSON.parse((await invoke(...endpoints,"--checkpoint-order",...two.paths)).stdout);
+      expect(short.checkpoints).toHaveLength(2);
+      expect(short.checkpointOrder).toEqual({digest:two.digest,listed:2,captureOrderVerified:false});
+      const earlier = await register([start,mid],"t","\r\n");
+      const order = await register([start,mid,mid,end]);
+      const result = await invoke("--explain",...endpoints,...checkpoint(...mid),...checkpoint(...mid),
+        "--checkpoint-order",...order.paths,"--previous-order",...earlier.paths,"--require-settled");
+      const report = JSON.parse(result.stdout);
+      expect(report.checkpointOrder).toEqual({digest:order.digest,listed:4,captureOrderVerified:false,
+        previousDigest:earlier.digest,retained:2,appended:2});
+      expect(report.archiveCompletenessVerified).toBe(false);
+      expect(report.checkpoints.map((s:{firstMatched:{totalMicroUsd:string|null}})=>s.firstMatched.totalMicroUsd))
+        .toEqual(["3",null,null,null]);
+      expect(result.stderr).toContain("Checkpoint register: 4 rounds matched");
+      expect(result.stderr).not.toMatch(/sha256:|alpha|bravo|jsonl/);
+    });
+    it.each(["insert","swap","wrong bill","wrong request","previous branch","truncated","tenant"])(
+      "rejects %s despite valid inventory contents and per-list pins", async fault => {
+        const { start, mid, end, endpoints } = await snapshots();
+        const other: Round = [start[0],end[1]];
+        const order = await register([start,mid,other,end],fault==="tenant"?"peer":"t");
+        const rounds: Round[] = [mid,other];
+        if (fault==="insert") rounds.unshift(mid);
+        if (fault==="swap") rounds.reverse();
+        if (fault==="wrong bill") rounds[0] = end;
+        if (fault==="wrong request") rounds[0] = start;
+        const previous = fault==="previous branch" ? await register([start,other])
+          : fault==="truncated" ? await register([start,mid,other,end,end]) : undefined;
+        const inputs = [...endpoints,...rounds.flatMap(r=>checkpoint(...r))];
+        expect(JSON.parse((await invoke(...inputs)).stdout).settlements.matched).toBe(2);
+        await expect(invoke(...inputs,"--checkpoint-order",...order.paths,
+          ...(previous?["--previous-order",...previous.paths]:[])))
+          .rejects.toMatchObject({code:1,signal:null,stdout:""});
+      });
+    it.each(["changed bytes","wrong previous pin","one row","extra column","wrong digest type"])(
+      "withholds all results for %s", async fault => {
+        const { start, end, endpoints } = await snapshots();
+        const order = await register([start,end]);
+        const previous = await register(fault==="one row"?[start]:[start,end],"t","\r\n");
+        if (fault==="changed bytes") await writeFile(order.list," ",{flag:"a"});
+        if (fault==="wrong previous pin") previous.paths[0] = order.paths[0];
+        if (fault==="extra column" || fault==="wrong digest type") {
+          const lines = (await readFile(order.list,"utf8")).trimEnd().split("\n");
+          const row = JSON.parse(lines[0]);
+          if (fault==="extra column") row.push("unexpected"); else row[1] = [row[1]];
+          const bytes = JSON.stringify(row)+"\n"+lines[1];
+          await writeFile(order.list,bytes);
+          await writeFile(order.paths[0],await sha256Text(bytes));
+        }
+        await expect(invoke("--explain",...endpoints,"--checkpoint-order",...order.paths,"--previous-order",...previous.paths))
+          .rejects.toMatchObject({code:1,signal:null,stdout:"",stderr:expect.not.stringContaining("jsonl")});
+      });
+    it("requires paired histories and one well-formed order option before opening files", async () => {
+      const req = ["--request-history","p","q","o","l","t","a"], sql = ["--sql-history","p","q","o","l","b"];
+      const order = ["--checkpoint-order","p","l"], both = [...req,...sql];
+      for (const args of [[...req,...order],[...both,...order,...order],[...both,...order.slice(0,2)],
+        [...both,"--previous-order","p","l"],[...both,...order,"--previous-order","p"],[...both,...order,"extra"],
+        [...both,...order,"--checkpoint","p","l","--bills","p","l"]]) {
+        await expect(invoke(...args)).rejects.toMatchObject({code:2,signal:null,stdout:"",stderr:expect.stringContaining("Usage:")});
+      }
+    });
+  });
   describe("paired checkpoints",() => {
     it("counts only first matches, even when the bill arrives first and the lists are regrouped",async () => {
       const a=await pair("failed","alpha",Number.MAX_SAFE_INTEGER), b=await pair("cancelled","bravo",7);

@@ -137,7 +137,10 @@ checks that even previously unmatched requests remain in the current list.
 Combine with `--sql-history` to distinguish newly listed requests from
 newly listed settlements. Add [intermediate checkpoints](CANCELLATION_EVIDENCE.md#check-intermediate-handoffs)
 to catch rows that disappeared and later returned, and count each charge
-only when its request and bill first appear together. With `--require-settled`,
+only when its request and bill first appear together. To detect a missing
+**whole round**, supply a [separately pinned register](CANCELLATION_EVIDENCE.md#require-the-registered-handoffs)
+with `--checkpoint-order`; `--previous-order` checks that a prior register
+was retained as a prefix. With `--require-settled`,
 unmatched requests produce **REVIEW REQUIRED**, JSON with `requiresReview:
 true` and exit 1. Do not treat the presence of a report as success.
 
