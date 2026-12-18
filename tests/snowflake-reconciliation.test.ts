@@ -4,6 +4,7 @@ import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { retainedSeriesChecks } from "./fixtures/retained-series";
 
 const dir = mkdtempSync(join(tmpdir(), "snowflake-offline-"));
 copyFileSync("integrations/snowflake/reconcile.py", join(dir, "reconcile.py"));
@@ -51,7 +52,7 @@ function seriesPin(input: ReturnType<typeof pair>, extras: string[]) {
 }
 
 function run(input: ReturnType<typeof pair>, exit: number,
-  options: { raw?: string; stale?: "requests" | "observations"; extras?: string[]; series?: string | null } = {}) {
+  options: { raw?: string; stale?: "requests" | "observations"; extras?: string[]; series?: string | null; flags?: string[] } = {}) {
   const { expected, observed } = input;
   const left = JSON.stringify(expected);
   const right = options.raw ?? JSON.stringify(observed);
@@ -70,7 +71,7 @@ function run(input: ReturnType<typeof pair>, exit: number,
     "-I", "-B", "-S", "reconcile.py", "requests.json", "observations.json",
     "--requests-sha256", options.stale === "requests" ? sha("old") : sha(left),
     "--observations-sha256", options.stale === "observations" ? sha("old") : sha(right),
-    ...args,
+    ...args, ...(options.flags ?? []),
   ], { cwd: dir, encoding: "utf8", timeout: 10000, windowsHide: true });
   expect(result.error).toBeUndefined();
   expect(result.signal).toBeNull();
@@ -79,6 +80,7 @@ function run(input: ReturnType<typeof pair>, exit: number,
   expect(result.stdout).not.toContain("private-");
   expect(result.stdout).not.toContain(expected.requests[0]?.definitionDigest ?? "no-digest");
   expect(result.stdout).not.toContain("supplement-");
+  expect(result.stdout).not.toMatch(/[0-9a-f]{64}/);
   const report = JSON.parse(result.stdout);
   expect(report).toMatchObject({
     profile: "odap-snowflake-correlation/v1",
@@ -245,6 +247,24 @@ describe("standalone Snowflake metadata correlation", () => {
 });
 
 describe("pinned Snowflake supplements", () => {
+  const cohort = pair();
+  const late = { ...cohort.observed.queries.pop()!, observedAt: at(44), outcome: "fail" };
+  const batches = [JSON.stringify(delivery(42)), JSON.stringify(delivery(44, { queries: [late] }))];
+  retainedSeriesChecks(batches, files => seriesPin(cohort, files),
+    (extras, exit, flags, series = seriesPin(cohort, extras)) => run(cohort, exit, { extras, flags, series }));
+
+  it("retained delivery series binds receiver deadlines and keeps late contradictions visible", () => {
+    const input = structuredClone(cohort);
+    const flags = ["--retain-series", "1", seriesPin(input, [])];
+    input.expected.requests[0].dueAt = at(21);
+    expect(run(input, 1, { extras: batches, flags }).reason).toBe("retained_series");
+    const changed = { ...cohort.observed.queries[0], observedAt: at(45), outcome: "fail" };
+    const extras = [...batches, JSON.stringify(delivery(45, { queries: [changed] }))];
+    const result = run(cohort, 1, { extras, flags });
+    expect(result.results[0].errors).toContain("ambiguous_query");
+    expect(result).not.toHaveProperty("seriesContinuity");
+  });
+
   it("joins late evidence in either order and counts replays without resetting the deadline", () => {
     const input = pair();
     const [first, second] = input.observed.queries.splice(0);

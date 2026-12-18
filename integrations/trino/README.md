@@ -254,6 +254,36 @@ across files. A previously missing completion can now match, but a different
 terminal state or changed statistics for the same query are a conflict,
 not a correction. No listener delivery can supply a missing client ID.
 
+### Compare with a retained delivery
+
+Preserve the count and series digest from the previous review outside
+the incoming files. To check that a three-file series extends an earlier
+two-file series for the same client:
+
+```sh
+python3 -I -B -S integrations/trino/observe.py client.json listener.json \
+  --client-sha256 "$CLIENT_SHA256" --listener-sha256 "$LISTENER_SHA256" \
+  --supplement late-1.json --supplement late-2.json --series-sha256 "$SERIES_SHA256" \
+  --retain-series 2 "$PRIOR_SERIES_SHA256"
+```
+
+Count listener files before deduplication (1 to 64), including empty and
+replayed deliveries. Supply the option once. The earlier pin uses the same
+frame with the original client digest and first two listener digests.
+Both pins must match. A shorter or changed prefix gives `conflict` with
+reason `retained_series`, without any rows.
+
+On `matched` or `insufficient`, `seriesContinuity` reports the old
+`previousStatus`, `retainedBatches` and `appendedBatches`. It partitions
+the original zero-based attempt indexes into `retainedMatches`,
+`newMatches`, `unresolved` and `denied`. A matched failure or cancellation
+is still a match. Incomplete statistics remain unresolved even when the
+terminal outcome is known. Denials never count as completed queries.
+The comparison neither retries the probe nor authenticates delivery order.
+
+See the [Snowflake counterpart and shared test command](../snowflake/README.md#compare-with-a-retained-delivery).
+Compare the grouping rule, not row numbers across unrelated cohorts.
+
 From a checkout with test dependencies installed, run
 `npx vitest run --dir tests tests/trino-observation.test.ts tests/trino-ledger.test.ts`.
 Set `ODAP_TEST_PYTHON` to

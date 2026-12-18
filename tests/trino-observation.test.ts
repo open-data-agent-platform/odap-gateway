@@ -4,6 +4,7 @@ import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { retainedSeriesChecks } from "./fixtures/retained-series";
 
 const dir = mkdtempSync(join(tmpdir(), "trino-probe-"));
 copyFileSync("integrations/trino/observe.py", join(dir, "observe.py"));
@@ -90,14 +91,14 @@ function seriesPin(client: string, batches: string[]) {
   return sha(JSON.stringify(["odap-trino-listeners/v1", sha(client), batches.map(sha)]));
 }
 
-function series(client: string, batches: string[], exit: number, pin: string | null = seriesPin(client, batches)) {
+function series(client: string, batches: string[], exit: number, pin: string | null = seriesPin(client, batches), flags: string[] = []) {
   const files = ["fixed.json", ...batches.map((_, i) => "batch-" + i + ".json")];
   const contents = [client, ...batches];
   files.forEach((file, i) => writeFileSync(join(dir, file), contents[i]));
   const stdout = invoke(["observe.py", files[0], files[1],
     "--client-sha256", sha(client), "--listener-sha256", sha(batches[0]),
     ...files.slice(2).flatMap(file => ["--supplement", file]),
-    ...(pin === null ? [] : ["--series-sha256", pin])], exit);
+    ...(pin === null ? [] : ["--series-sha256", pin]), ...flags], exit);
   files.forEach((file, i) => expect(readFileSync(join(dir, file), "utf8")).toBe(contents[i]));
   expect(stdout).not.toContain("private-");
   expect(stdout).not.toMatch(/[0-9a-f]{64}/);
@@ -113,6 +114,31 @@ describe("pinned Trino listener supplements", () => {
   const fixed = JSON.stringify({ ...scope, attempts: [attempt(1)] });
   const success = listener(event(1));
   const cancelled = event(1, { name: "USER_CANCELED", code: 3 });
+
+  const cohort = JSON.stringify({ ...scope, attempts: [attempt(1), attempt(2)] });
+  const deliveries = (extras: string[]) => [success, ...extras];
+  retainedSeriesChecks([listener(), listener(event(2, { name: "USER_CANCELED", code: 3 }))],
+    files => seriesPin(cohort, deliveries(files)),
+    (extras, exit, flags, pin) => series(cohort, deliveries(extras), exit, pin, flags));
+
+  it("retained delivery series binds original client bytes and never clears a conflicting event", () => {
+    const flags = ["--retain-series", "1", seriesPin(fixed, [success])];
+    expect(series(fixed + "\n", [success], 1, undefined, flags).reason).toBe("retained_series");
+    const result = series(fixed, [success, listener(cancelled)], 1, undefined, flags);
+    expect(result.results[0].reason).toBe("ambiguous_completion");
+    expect(result).not.toHaveProperty("seriesContinuity");
+  });
+
+  it("retained delivery series excludes denials and incomplete statistics from matches", () => {
+    const denied = { ...attempt(3), decision: "denied", calls: 0, queryId: null };
+    const client = JSON.stringify({ ...scope, attempts: [attempt(1), attempt(2), denied] });
+    const partial = event(2);
+    partial.statistics.complete = false;
+    const flags = ["--retain-series", "1", seriesPin(client, [listener()])];
+    const result = series(client, [listener(), listener(cancelled, partial)], 2, undefined, flags);
+    expect(result.seriesContinuity).toEqual({ previousStatus: "insufficient", retainedBatches: 1, appendedBatches: 1,
+      retainedMatches: [], newMatches: [0], unresolved: [1], denied: [2] });
+  });
 
   it("recovers missing completions in separate deliveries without changing the client or counting replays twice", () => {
     const attempts = [attempt(1), attempt(2), attempt(3)];

@@ -128,6 +128,39 @@ export, plus the original 4 MiB receiver limit.
   A changed outcome is a conflict, not a correction. The reader never
   submits a query or rewrites the original files.
 
+### Compare with a retained delivery
+
+Keep the export count and series digest from the last review separately
+from the next delivery. A replacement history with its own new digest
+can match the current check alone. For example, if the earlier review
+covered the first export and one supplement, run:
+
+```sh
+python3 -I -B -S integrations/snowflake/reconcile.py requests.json observations.json \
+  --requests-sha256 "$REQUESTS_SHA256" --observations-sha256 "$OBSERVATIONS_SHA256" \
+  --supplement late-1.json --supplement late-2.json --series-sha256 "$SERIES_SHA256" \
+  --retain-series 2 "$PRIOR_SERIES_SHA256"
+```
+
+The earlier pin uses the same frame and request bytes with just the first
+two export digests. Count all exports, including empty ones, not requests
+or observations. Supply this option once (1 to 64 files). Both pins must
+match. A shortened or rewritten prefix yields `conflict` with reason
+`retained_series` and no rows. A retained pin cannot replace the current pin.
+
+For comparable batches (`matched` or `insufficient`), `seriesContinuity`
+reports `previousStatus`, `retainedBatches`, `appendedBatches` and four
+lists of zero-based receiver indexes: `retainedMatches`, `newMatches`,
+`unresolved` and `denied`. The last is always empty here: Snowflake
+correlation cannot establish pre-dispatch denial. Matches include failed
+queries. The previous review uses its original cutoff; the current result
+uses the latest one. Unlinked queries can still make the batch insufficient.
+These are evidence changes, not new executions or proof of archive completeness.
+
+The [Trino reader](../trino/README.md#compare-with-a-retained-delivery)
+uses the same grouping rule, not the same digest or row identities.
+Run the shared cases with `npx vitest run --dir tests tests/snowflake-reconciliation.test.ts tests/trino-observation.test.ts -t "retained delivery series"`.
+
 To reproduce the synthetic checks from a checkout with test dependencies
 installed, run `npx vitest run tests/snowflake-reconciliation.test.ts`.
 The suite runs the script alone in a temporary directory with isolated

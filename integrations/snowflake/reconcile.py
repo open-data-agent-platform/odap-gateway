@@ -220,9 +220,9 @@ def reconcile(expected, export, *, supplements=()):
                   unexpectedRequests=extra, unexpectedViews=unexpected_views, unlinkedQueries=orphans)
 
 
-def reconcile_files(args):
+def reconcile_files(args, *, retain_series=None):
     require(len(args.supplement) < MAX_BATCHES)
-    if args.supplement and args.series_sha256 is None:
+    if (args.supplement or retain_series) and args.series_sha256 is None:
         return report("unsupported", reason="series_pin_required")
     expected = load(args.requests, args.requests_sha256)
     first = _read(args.observations, LIMIT)
@@ -239,12 +239,43 @@ def reconcile_files(args):
         remaining -= len(data)
         extras.append(data)
         pins.append(hashlib.sha256(data).hexdigest())
-    frame = ["odap-snowflake-exports/v1", args.requests_sha256, pins]
-    encoded = json.dumps(frame, separators=(",", ":")).encode("ascii")
-    if hashlib.sha256(encoded).hexdigest() != args.series_sha256:
+
+    def series_pin(batch_pins):
+        frame = ["odap-snowflake-exports/v1", args.requests_sha256, batch_pins]
+        return hashlib.sha256(json.dumps(frame, separators=(",", ":")).encode("ascii")).hexdigest()
+
+    if series_pin(pins) != args.series_sha256:
         return report("conflict", reason="series_pin")
-    result = reconcile(expected, _decode(first), supplements=[_decode(data) for data in extras])
+    retained = 0
+    if retain_series:
+        require(len(retain_series) == 1)
+        count, previous_pin = retain_series[0]
+        require(re.fullmatch(r"[1-9][0-9]?", count) and int(count) <= MAX_BATCHES)
+        require(re.fullmatch(r"[0-9a-f]{64}", previous_pin))
+        retained = int(count)
+        if retained > len(pins) or series_pin(pins[:retained]) != previous_pin:
+            return report("conflict", reason="retained_series")
+
+    initial = _decode(first)
+    supplements = [_decode(data) for data in extras]
+    result = reconcile(expected, initial, supplements=supplements)
     result["observationBatches"] = len(pins)
+    if retained and result["status"] != "conflict":
+        # Re-evaluate at the old cutoff, without reopening any export.
+        prior = reconcile(expected, initial, supplements=supplements[:retained - 1])
+        if prior["status"] == "conflict":
+            return report("conflict", reason="retained_series")
+        groups: dict[str, list[int]] = {
+            "retainedMatches": [], "newMatches": [], "unresolved": [], "denied": []
+        }
+        for before, after in zip(prior["results"], result["results"], strict=True):
+            if after["status"] == "insufficient":
+                group = "unresolved"
+            else:
+                group = "retainedMatches" if before["status"] == "matched" else "newMatches"
+            groups[group].append(after["index"])
+        result["seriesContinuity"] = dict(retainedBatches=retained, appendedBatches=len(pins) - retained,
+                                          previousStatus=prior["status"], **groups)
     return result
 
 
@@ -257,9 +288,11 @@ def main():
     parser.add_argument("--supplement", action="append", default=[], metavar="FILE",
                         help="append a later metadata export in cutoff order (repeatable)")
     parser.add_argument("--series-sha256", help="trusted receiver and ordered export series pin")
+    parser.add_argument("--retain-series", nargs=2, action="append", metavar=("COUNT", "SHA256"),
+                        help="check a prior series count and pin against the start of this series")
     args = parser.parse_args()
     try:
-        result = reconcile_files(args)
+        result = reconcile_files(args, retain_series=args.retain_series)
     except (OSError, ValueError, RecursionError):
         result = report("unsupported", reason="input")
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))

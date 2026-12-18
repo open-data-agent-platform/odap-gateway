@@ -264,10 +264,10 @@ def observe(client, listener):
 
 
 def observe_files(
-    client_path, client_pin, listener_path, listener_pin, extras, series_pin
+    client_path, client_pin, listener_path, listener_pin, extras, series_pin, *, retain_series=None
 ):
     require(len(extras) < MAX_BATCHES)
-    if extras and series_pin is None:
+    if (extras or retain_series) and series_pin is None:
         return report("unsupported", reason="series_pin_required")
     client = load(client_path, client_pin)
     if client is None:
@@ -278,6 +278,7 @@ def observe_files(
     batches = [_read(listener_path, LIMIT)]
     if hashlib.sha256(batches[0]).hexdigest() != listener_pin:
         return report("conflict", reason="pin")
+    retained = 0
     if series_pin is not None:
         remaining = LIMIT - len(batches[0])
         pins = [listener_pin]
@@ -286,22 +287,56 @@ def observe_files(
             remaining -= len(raw)
             batches.append(raw)
             pins.append(hashlib.sha256(raw).hexdigest())
-        frame = ["odap-trino-listeners/v1", client_pin, pins]
-        encoded = json.dumps(frame, separators=(",", ":")).encode("ascii")
-        if hashlib.sha256(encoded).hexdigest() != series_pin:
+        def digest(batch_pins):
+            frame = ["odap-trino-listeners/v1", client_pin, batch_pins]
+            encoded = json.dumps(frame, separators=(",", ":")).encode("ascii")
+            return hashlib.sha256(encoded).hexdigest()
+
+        if digest(pins) != series_pin:
             return report("conflict", reason="series_pin")
+        if retain_series:
+            require(len(retain_series) == 1)
+            count, previous_pin = retain_series[0]
+            require(re.fullmatch(r"[1-9][0-9]?", count) and int(count) <= MAX_BATCHES)
+            require(re.fullmatch(r"[0-9a-f]{64}", previous_pin))
+            retained = int(count)
+            if retained > len(pins) or digest(pins[:retained]) != previous_pin:
+                return report("conflict", reason="retained_series")
 
     listener = _decode(batches[0])
     events = envelope(listener, "events")
-    for raw in batches[1:]:
+    # Remember the boundary before deduplication, including empty deliveries.
+    boundary = len(events)
+    for number, raw in enumerate(batches[1:], 2):
         extra = _decode(raw)
         more = envelope(extra, "events")
         if any(listener[key] != extra[key] for key in SCOPE):
             return report("conflict", reason="scope")
         events.extend(more)
+        if number == retained:
+            boundary = len(events)
     result = observe(client, listener)
     if series_pin is not None:
         result["listenerBatches"] = len(batches)
+    if retained and result["status"] != "conflict":
+        prior = observe(client, {**listener, "events": events[:boundary]})
+        if prior["status"] == "conflict":
+            return report("conflict", reason="retained_series")
+        groups: dict[str, list[int]] = {
+            "retainedMatches": [], "newMatches": [], "unresolved": [], "denied": []
+        }
+        for before, after in zip(prior["results"], result["results"], strict=True):
+            if after.get("recordedOutcome") == "denied":
+                group = "denied"
+            elif after["status"] == "insufficient":
+                group = "unresolved"
+            else:
+                group = "retainedMatches" if before["status"] == "matched" else "newMatches"
+            groups[group].append(after["index"])
+        result["seriesContinuity"] = dict(
+            retainedBatches=retained, appendedBatches=len(batches) - retained,
+            previousStatus=prior["status"], **groups,
+        )
     return result
 
 
@@ -321,6 +356,10 @@ def main():
     parser.add_argument(
         "--series-sha256", help="trusted client and listener series pin"
     )
+    parser.add_argument(
+        "--retain-series", nargs=2, action="append", metavar=("COUNT", "SHA256"),
+        help="check a prior series count and pin against the start of this series",
+    )
     args = parser.parse_args()
     try:
         result = observe_files(
@@ -330,6 +369,7 @@ def main():
             args.listener_sha256,
             args.supplement,
             args.series_sha256,
+            retain_series=args.retain_series,
         )
     except (OSError, ValueError, RecursionError):
         result = report("unsupported", reason="input")
