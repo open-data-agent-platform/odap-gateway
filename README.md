@@ -1,25 +1,29 @@
+# ODAP Gateway
+
+> **ODAP — The Open Governance Protocol for Enterprise AI Agents.**
+>
+> **Any Agent. Any Data Platform. Verifiable Governance.**
+>
+> 任何智能体，任何数据平台，治理皆可验证。
+
+[ODAP Gateway](https://googlesql.com/gateway) is the reference implementation
+for governed data access. When an agent asks for a metric, a reviewer should
+be able to check which definition it used, who approved the request and what
+the data platform reported. The Gateway connects those questions through a
+**Semantic Release**, an **Approval Contract** and an **Evidence Receipt**.
+
+[About ODAP](https://googlesql.com/odap) · [Verify evidence offline](docs/EVIDENCE_VERIFIER.md) · [Explore integrations](integrations/README.md)
+
+**Preview 0.3.0-preview.1.** This preview covers BigQuery workflows and a
+bounded PostgreSQL connector on a separate Node host. It is not a completed Gateway acceptance
+or a configured production warehouse integration. APIs remain subject to change.
+[Release notes](docs/RELEASE_0_3_0_PREVIEW_1.md) describe the tested scope and limitations.
+
 <p align="center">
   <img src="assets/demo.gif" alt="ODAP Gateway workflow overview: natural language to governed BigQuery SQL with pre-execution cost estimate and approval flow" width="820">
 </p>
 
 <p align="center"><em>Illustrative workflow using demo data, not a recording of production execution.</em></p>
-
-# ODAP Gateway
-
-**A reference implementation of the [ODAP Five Musts](https://github.com/open-data-agent-platform/awesome-odap/blob/main/RUBRIC.md): governed data access for AI agents, with BigQuery workflows and a bounded PostgreSQL Node host.**
-
-**Preview 0.3.0-preview.1.** This release contains local and authenticated
-control workflows; it is not a completed Gateway acceptance or a configured
-production warehouse integration. APIs remain subject to change.
-
-[Release notes](docs/RELEASE_0_3_0_PREVIEW_1.md) summarize PostgreSQL scope,
-reproducible verification and the remaining production boundaries.
-
-> ODAP (Open Data Agent Platform) is an open, CC0 standard: when an AI agent
-> touches enterprise data, it must pass through a gateway that is **Open,
-> Semantic, Governed, Auditable, and Cost-controlled.**
-> Standard and rubric: [awesome-odap](https://github.com/open-data-agent-platform/awesome-odap) |
-> Manifesto: [googlesql.com/odap/manifesto](https://googlesql.com/odap/manifesto)
 
 ## What it does
 
@@ -41,9 +45,11 @@ See [deployment boundaries](docs/WORKERS_DEPLOYMENT.md) and
 
 ## Standard conformance
 
-This codebase is mapped clause-by-clause against the ODAP Scoring Rubric v1.0,
-including what is **not** implemented yet. See
-[ODAP_CLAUSE_MAPPING.md](ODAP_CLAUSE_MAPPING.md). Honest gaps > green checkmarks.
+The [ODAP Manifesto](https://googlesql.com/odap/manifesto) defines the
+**Five Musts**: Open, Semantic, Governed, Auditable and Cost-controlled.
+The [clause mapping](ODAP_CLAUSE_MAPPING.md) compares the July 2026 v0.1.0
+implementation with [Rubric v1.0](https://github.com/open-data-agent-platform/awesome-odap/blob/main/RUBRIC.md).
+It is a historical assessment, not a certification of this preview.
 
 ## Stack
 
