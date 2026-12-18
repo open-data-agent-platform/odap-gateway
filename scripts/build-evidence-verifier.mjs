@@ -1,11 +1,16 @@
 import { createHash } from "node:crypto";
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
+import { build, version } from "esbuild";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const directory = resolve("dist/evidence-verifier");
+const source = async file => (await readFile(join(root, file), "utf8")).replaceAll("\r\n", "\n");
+const lock = await source("package-lock.json");
+if (JSON.parse(lock).packages["node_modules/esbuild"].version !== version) {
+  throw new Error("Expected the locked esbuild version");
+}
 const { outputFiles, metafile } = await build({
   absWorkingDir: root,
   entryPoints: ["scripts/evidence-verifier.mjs"],
@@ -26,22 +31,27 @@ if (outputFiles.length !== 1 || Object.values(metafile.outputs).some(
 )) {
   throw new Error("Expected a single offline verifier with only filesystem and path imports");
 }
-async function writeTool(file, bytes) {
-  const output = join(directory, file);
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
-  await writeFile(output, bytes);
-  await writeFile(output + ".sha256", sha256 + "  " + file + "\n");
-  return { file, bytes: bytes.length, sha256 };
+const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
+async function emit(file, bytes) {
+  await writeFile(join(directory, file), bytes);
+  return { file, bytes: Buffer.byteLength(bytes), sha256: sha256(bytes) };
 }
 
-async function packagePython(file) {
-  const source = await readFile(join(root, "scripts", file), "utf8");
-  return writeTool(file, Buffer.from(source.replaceAll("\r\n", "\n")));
+const files = [];
+async function writeTool(file, bytes) {
+  const tool = await emit(file, bytes);
+  files.push(tool, await emit(file + ".sha256", tool.sha256 + "  " + file + "\n"));
+  return tool;
 }
 
 await mkdir(directory, { recursive: true });
-await copyFile(join(root, "LICENSE"), join(directory, "LICENSE"));
+files.push(await emit("LICENSE", await source("LICENSE")));
 const node = await writeTool("odap-evidence.cjs", outputFiles[0].contents);
-const python = await packagePython("verify-postgresql-denial.py");
-const auxiliary = await packagePython("verify-auxiliary-cost-evidence.py");
-console.log(JSON.stringify({ ...node, python, auxiliary }));
+const python = await writeTool("verify-postgresql-denial.py", await source("scripts/verify-postgresql-denial.py"));
+const auxiliary = await writeTool("verify-auxiliary-cost-evidence.py", await source("scripts/verify-auxiliary-cost-evidence.py"));
+const manifest = await emit("build.json", JSON.stringify({
+  format: "odap-evidence-package-v1", license: "Apache-2.0",
+  builder: { node: process.version, esbuild: version, lockSha256: sha256(lock) },
+  files,
+}, null, 2) + "\n");
+console.log(JSON.stringify({ ...node, python, auxiliary, manifest }));

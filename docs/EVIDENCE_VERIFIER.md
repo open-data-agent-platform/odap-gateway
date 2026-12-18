@@ -17,6 +17,43 @@ development dependencies installed (`npm ci`), run:
 
 ```sh
 npm run evidence:bundle
+```
+
+### Check the entire distribution
+
+Before transferring the package, retain the SHA-256 of **build.json** from
+the `sha256sum` line in the successful main run's **Package offline evidence
+verifier** step for that commit, or the `manifest.sha256` output of your own
+trusted build. Use the 64 lowercase hex digits, not the ZIP digest, a
+`sha256:` prefix or a value supplied with the download.
+
+Obtain [check-evidence-package.mjs](../scripts/check-evidence-package.mjs)
+separately from the reviewed revision. Extract the artifact into an empty,
+private directory. Keep the checker and evidence outside it, and prevent
+changes between verification and use. With Node.js 22 or later, run:
+
+```sh
+node check-evidence-package.mjs ./unpacked-verifier EXPECTED_SHA256
+```
+
+Require exit 0 and `matched: true`. The checker reads but never executes
+the package. It checks the manifest and seven files (`filesChecked: 7`):
+three tools, their checksum files and the license. Missing, linked, changed
+or extra entries fail the check. A mismatch or read error exits 1; invalid
+usage exits 2. Neither emits a success report. The comparison does not
+authenticate the issuer (`issuerAuthenticated: false`) or check your evidence.
+
+For reproducibility, `build.json` records the build's Node.js and esbuild
+versions and SHA-256 of the UTF-8 `package-lock.json` with CRLF normalized
+to LF. Use the same revision and versions to compare whole builds.
+
+### Check a single tool
+
+For a Python-only recipient or an older artifact without `build.json`,
+retain the chosen tool's digest independently from a trusted build. These
+commands check individual files, not the whole distribution:
+
+```sh
 cd dist/evidence-verifier
 sha256sum -c odap-evidence.cjs.sha256
 sha256sum -c verify-postgresql-denial.py.sha256

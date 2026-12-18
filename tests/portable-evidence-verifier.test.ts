@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFile, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, link, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -17,15 +17,18 @@ const name = "odap-evidence.cjs";
 const sha256 = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 let builder: string, recipient: string;
 
-function invoke(...args: string[]) {
+function detached(...args: string[]) {
   // Only the recipient directory is readable. Also remove the built-in network clients.
   return exec(process.execPath, [
     process.allowedNodeEnvironmentFlags.has("--permission") ? "--permission" : "--experimental-permission",
     "--no-global-search-paths", "--allow-fs-read=" + recipient,
     "--import=data:text/javascript,delete%20globalThis.fetch%3Bdelete%20globalThis.WebSocket",
-    name, ...args,
+    ...args,
   ], { cwd: recipient, env: { NODE_ENV: "test", SystemRoot: process.env.SystemRoot }, timeout: 10000 });
 }
+
+const invoke = (...args: string[]) => detached(name, ...args);
+const checker = "check-evidence-package.mjs";
 
 const scenarios = [
   { command: "verify-settled-evidence", scope: ["t", "i"],
@@ -51,6 +54,7 @@ describe("portable evidence verifier", () => {
     recipient = await mkdtemp(join(tmpdir(), "odap recipient "));
     await exec(process.execPath, [script], { cwd: builder });
     await copyFile(join(builder, "dist/evidence-verifier", name), join(recipient, name));
+    await copyFile(join("scripts", checker), join(recipient, checker));
   }, 30000);
   afterAll(async () => {
     for (const dir of [builder, recipient]) if (dir) await rm(dir, { recursive: true, force: true });
@@ -59,18 +63,91 @@ describe("portable evidence verifier", () => {
   it("rebuilds identical bytes and supplies the tool checksum separately", async () => {
     const dir = join(builder, "dist/evidence-verifier");
     const original = await readFile(join(recipient, name));
-    await exec(process.execPath, [script], { cwd: builder });
+    const manifest = await readFile(join(dir, "build.json"));
+    const { stdout } = await exec(process.execPath, [script], { cwd: builder });
+    expect(await readFile(join(dir, "build.json"))).toEqual(manifest);
+    expect(JSON.parse(stdout).manifest).toEqual({ file: "build.json", bytes: manifest.length, sha256: sha256(manifest) });
     const scripts = ["verify-auxiliary-cost-evidence.py", "verify-postgresql-denial.py"];
-    expect((await readdir(dir)).sort()).toEqual(["LICENSE", ...[name, ...scripts].flatMap(file => [file, file + ".sha256"])]);
+    expect((await readdir(dir)).sort()).toEqual(["LICENSE", "build.json", ...[name, ...scripts].flatMap(file => [file, file + ".sha256"])]);
     for (const python of scripts) {
       const source = (await readFile(join("scripts", python), "utf8")).replaceAll("\r\n", "\n");
       expect(await readFile(join(dir, python), "utf8")).toBe(source);
       expect(await readFile(join(dir, python + ".sha256"), "utf8")).toBe(sha256(source) + "  " + python + "\n");
     }
-    expect(await readFile(join(dir, "LICENSE"), "utf8")).toBe(await readFile("LICENSE", "utf8"));
+    expect(await readFile(join(dir, "LICENSE"), "utf8")).toBe((await readFile("LICENSE", "utf8")).replaceAll("\r\n", "\n"));
     expect(sha256(await readFile(join(dir, name)))).toBe(sha256(original));
     expect(await readFile(join(dir, name + ".sha256"), "utf8")).toBe(sha256(original) + "  " + name + "\n");
   }, 30000);
+
+  describe("pinned distribution", () => {
+    const rejected = { code: 1, signal: null, stdout: "", stderr: "Unreadable or mismatched evidence package\n" };
+    async function unpack() {
+      const dir = await mkdtemp(join(recipient, "unpacked "));
+      await cp(join(builder, "dist/evidence-verifier"), dir, { recursive: true });
+      const manifest = await readFile(join(dir, "build.json"));
+      const pin = sha256(manifest);
+      return { dir, pin, manifest, check: () => detached(checker, dir, pin) };
+    }
+
+    it("checks only the unpacked directory and reports the locked builder", async () => {
+      const { pin, check } = await unpack();
+      const lock = (await readFile("package-lock.json", "utf8")).replaceAll("\r\n", "\n");
+      const { stdout, stderr } = await check();
+      expect(stderr).toBe("");
+      expect(JSON.parse(stdout)).toEqual({ matched: true, manifestSha256: pin, filesChecked: 7,
+        builder: { node: process.version, esbuild: JSON.parse(lock).packages["node_modules/esbuild"].version,
+          lockSha256: sha256(lock) }, issuerAuthenticated: false });
+    });
+
+    it("requires a separate tool-package digest, not an evidence pin", async () => {
+      const { dir, pin } = await unpack();
+      for (const args of [[], ["sha256:" + pin]]) {
+        await expect(detached(checker, dir, ...args)).rejects.toMatchObject({ code: 2, signal: null, stdout: "" });
+      }
+      await expect(detached(checker, dir, "0".repeat(64))).rejects.toMatchObject(rejected);
+    });
+
+    it("rejects a changed tool and matching sidecar even if the list is also replaced", async () => {
+      const { dir, manifest, check } = await unpack();
+      const replacements = new Map([[name, "other build\n"], [name + ".sha256", sha256("other build\n") + "  " + name + "\n"]]);
+      const data = JSON.parse(manifest.toString());
+      for (const [file, content] of replacements) {
+        await writeFile(join(dir, file), content);
+        const entry = data.files.find((item: { file: string }) => item.file === file);
+        Object.assign(entry, { bytes: Buffer.byteLength(content), sha256: sha256(content) });
+      }
+      await expect(check()).rejects.toMatchObject(rejected);
+      await writeFile(join(dir, "build.json"), JSON.stringify(data, null, 2) + "\n");
+      await expect(check()).rejects.toMatchObject(rejected);
+    });
+
+    it("does not accept a pinned manifest with a different file list or an inconsistent sidecar", async () => {
+      const { dir, manifest } = await unpack();
+      const data = JSON.parse(manifest.toString());
+      const verify = async () => {
+        const bytes = JSON.stringify(data, null, 2) + "\n";
+        await writeFile(join(dir, "build.json"), bytes);
+        await expect(detached(checker, dir, sha256(bytes))).rejects.toMatchObject(rejected);
+      };
+      data.files[0].file = "../LICENSE";
+      await verify();
+      data.files[0].file = "LICENSE";
+      const sidecar = data.files.find((item: { file: string }) => item.file === name + ".sha256");
+      const changed = "0".repeat(64) + "  " + name + "\n";
+      await writeFile(join(dir, sidecar.file), changed);
+      sidecar.sha256 = sha256(changed);
+      await verify();
+    });
+
+    it.each(["missing", "extra", "linked", "changed"] as const)("refuses %s package content", async fault => {
+      const { dir, check } = await unpack();
+      if (fault === "missing") await rm(join(dir, "LICENSE"));
+      if (fault === "extra") await writeFile(join(dir, "unlisted.txt"), "unlisted");
+      if (fault === "linked") await link(join(dir, name), join(recipient, "alias.cjs"));
+      if (fault === "changed") await writeFile(join(dir, "verify-postgresql-denial.py"), "different\n");
+      await expect(check()).rejects.toMatchObject(rejected);
+    });
+  });
 
   it("lists only supported commands and forwards per-command help", async () => {
     const { stdout } = await invoke("--help");
