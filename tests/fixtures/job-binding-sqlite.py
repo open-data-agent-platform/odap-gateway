@@ -110,16 +110,23 @@ elif mode in ("setup", "setup-v6", "setup-v8", "setup-v9", "setup-v10", "setup-v
     db.execute("INSERT INTO execution_intents VALUES('t','i','c','b','s','user',?,20,'now')", (digest,))
     result = None
 else:
-    if mode in ("run-after-expiry", "first-after-expiry", "readonly-first-after-expiry", "run-after-price-expiry", "first-at-scan-expiry"):
+    edges = {"first-before-contract-expiry": "-0.001 seconds",
+             "first-at-contract-expiry": "+0 seconds",
+             "first-past-contract-expiry": "+0.001 seconds"}
+    if mode in edges or mode in ("run-after-expiry", "first-after-expiry", "readonly-first-after-expiry", "run-after-price-expiry", "first-at-scan-expiry"):
         clock = sqlite3.connect(":memory:")
         future = "2090-01-01" if mode == "run-after-price-expiry" else "2100-01-01"
         if mode == "first-at-scan-expiry":
             future = db.execute("SELECT valid_until FROM bigquery_scan_policies").fetchone()[0]
+        elif mode in edges:
+            (expires,) = db.execute("SELECT json_extract(payload,'$.expiresAt') FROM approval_contracts").fetchall()
+            future = clock.execute("SELECT strftime('%Y-%m-%dT%H:%M:%fZ',?,?)", (expires[0], edges[mode])).fetchone()[0]
+            assert future is not None
         db.create_function("julianday", 1, lambda v: clock.execute("SELECT julianday(?)",
                            (future if v == "now" else v,)).fetchone()[0])
     sql, params = json.loads(sys.argv[3])
     cursor = db.execute(sql, params)
-    if mode in ("first", "readonly-first", "first-after-expiry", "readonly-first-after-expiry", "first-at-scan-expiry"):
+    if mode in edges or mode in ("first", "readonly-first", "first-after-expiry", "readonly-first-after-expiry", "first-at-scan-expiry"):
         row = cursor.fetchone()
         result = dict(row) if row is not None else None
     else:

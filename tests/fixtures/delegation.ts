@@ -86,7 +86,7 @@ export function delegationFixture(file: () => string, enrolled: () => CryptoKeyP
     await migrate("apply-agent-delegations");
     await sql("INSERT INTO agent_verification_keys VALUES(?,'reporter','k1',?,1)", [tenant,hex(await crypto.subtle.exportKey("raw",enrolled().publicKey))]);
   }
-  async function seedAdmittedDelegation() {
+  async function seedAdmittedDelegation(scanMinutes: 5 | 15 = 5) {
     await migrate("setup-v19");
     await setupGrant("t");
     await migrateAndEnroll();
@@ -99,7 +99,7 @@ export function delegationFixture(file: () => string, enrolled: () => CryptoKeyP
     const contractId = (await issued.json() as { issuance: { contractId: string } }).issuance.contractId;
     await migrate("apply-delegated-budget");
     await sql(`INSERT INTO bigquery_scan_policies VALUES('t','orders','p1','demo-project','US','on_demand',5000000,
-      100000000,strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes'),'fixture')`);
+      100000000,strftime('%Y-%m-%dT%H:%M:%fZ','now',?),'fixture')`, ["+" + scanMinutes + " minutes"]);
     await sql("INSERT INTO delegated_budget_policies VALUES('t','orders','p1','b',80)");
     const admitted = await post("t/budget-admissions", { contractId }, "reader");
     expect(admitted.status).toBe(201);
