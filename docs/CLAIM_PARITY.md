@@ -25,7 +25,7 @@ npm ci
 node node_modules/vitest/vitest.mjs run --dir tests --environment node --pool=forks --maxWorkers=1 tests/claim-parity.test.ts --reporter=json --outputFile=claim-parity.json
 ```
 
-Require process exit 0 and 36 passed tests with none skipped. Inspect the
+Require process exit 0 and 42 passed tests with none skipped. Inspect the
 individual names and statuses under `testResults[].assertionResults`.
 After dependency installation the test uses no provider or production credentials.
 
@@ -54,7 +54,7 @@ live service behavior, third-party reproduction, or protocol certification.
 
 ### While the claim is uncommitted
 
-Eight of the 36 cases hold the actual claim transaction open in Python
+Eight cases hold the actual claim transaction open in Python
 after the insert returns a row. A separate connection must see neither
 the claim nor any new receipt, and must report `SQLITE_BUSY` on a write
 attempt. The competing client uses Python for preflight reads and the
@@ -73,6 +73,26 @@ failure. The extra attempt is an explicit test of the durable guard, not
 an automatic resend. For PostgreSQL, each retained claim uses one budget
 attempt and remains pending observation. A rollback must leave no such
 claim or receipt. The BigQuery preparation receipt survives either way.
+
+### Recovery after writer exit
+
+Six cases close the original connection and interrupt the sole Python
+writer on a temporary SQLite control store. It exits without closing the
+database, either before commit, after commit, or after also flushing the
+complete result. The parent must **reject** the write in all three cases.
+Only the injected writer uses exit code 79. A different exit, timeout,
+signal or diagnostic fails the case. The test runner must still exit 0.
+
+| Point of interruption | BigQuery recovery | PostgreSQL recovery |
+| --- | --- | --- |
+| Before commit | Preparation receipt only; no recoverable claim | Not submitted; no receipt or attempt used |
+| After commit, with or without a reply | Original job and pending receipt; no observation or settlement | One attempt, one unresolved claim and its pending receipt |
+
+The tests reopen the original database with its write-ahead log, check
+foreign keys and inspect the stored state through the recovery APIs.
+Even a discarded reply matching the durable record must not trigger a
+send. A separate replay check must refuse any committed claim. These are
+local process exits, not machine power loss or provider failures.
 
 ## PostgreSQL request and approval parity
 

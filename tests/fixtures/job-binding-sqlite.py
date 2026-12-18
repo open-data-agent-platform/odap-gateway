@@ -1,6 +1,7 @@
 """One SQLite connection per call to exercise recovery across fresh processes."""
 import json
 import hashlib
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -133,6 +134,15 @@ else:
             raise RuntimeError("claim not held")
         print("held", flush=True)
         decision = input()
+        # Skip Python cleanup and SQLite close. Only the recovery tests
+        # request these exits, on a disposable control store.
+        if decision == "exit-before-commit":
+            os._exit(79)
+        if decision in ("exit-after-commit", "exit-after-reply"):
+            db.commit()
+            if decision == "exit-after-reply":
+                print(json.dumps(dict(claim)), flush=True)
+            os._exit(79)
         if decision == "rollback":
             db.rollback()
         elif decision in ("commit", "lost-ack"):

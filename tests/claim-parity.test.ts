@@ -1,4 +1,4 @@
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -6,11 +6,12 @@ import { openPostgresSqliteControl, PostgresControlStoreError } from "../integra
 import { revokeContract } from "../lib/contract-lifecycle";
 import type { D1Database, D1Value } from "../lib/d1";
 import { handoffDelegatedRead } from "../lib/delegated-handoff";
+import { DelegatedClaimUnavailableError, readDelegatedRecovery } from "../lib/delegated-job-recovery";
 import { prepareDelegatedJob } from "../lib/delegated-job-preparation";
 import { claimPostgresRead, inspectPostgresRead } from "../lib/postgresql-control";
 import { retireSemanticRelease } from "../lib/semantic-candidate-storage";
 import { installedDelegationFixture } from "./fixtures/delegation";
-import { heldClaim } from "./fixtures/held-claim";
+import { heldClaim, InterruptedWriter, interruptions } from "./fixtures/held-claim";
 import { jobSqlite, jobTransactionalDatabase } from "./fixtures/job-sqlite";
 import { postgresBarrier } from "./fixtures/postgresql";
 import { pgAccess, pgRun } from "./fixtures/postgresql-control";
@@ -23,12 +24,23 @@ async function bigQuery(db: D1Database) {
   const { contractId, delegationId, intentId } = await f.seedAdmittedDelegation(15);
   const operator = { db, tenantId: "t", principalId: "google:operator" };
   const subject = { principalId: "google:reader", agentId: "reporter", audience: f.env.ODAP_DELEGATION_AUDIENCE };
-  expect((await prepareDelegatedJob(operator, subject.audience, intentId))?.replay).toBe(false);
+  const prepared = await prepareDelegatedJob(operator, subject.audience, intentId);
+  expect(prepared?.replay).toBe(false);
   await f.sql("INSERT INTO control_tenants VALUES('peer','Peer')");
   await f.sql("INSERT INTO control_memberships VALUES('peer','google:operator','owner',1),('peer','google:reader','reader',1)");
   const send = vi.fn(async () => {});
   return {
     table: "dispatch_claims", tenant: "t", releaseId: "released", contractId, send, pendingAtPreparation: true,
+    async recover(client: D1Database, committed: boolean) {
+      const recovery = readDelegatedRecovery({ ...operator, db: client }, subject.audience, intentId);
+      if (committed) {
+        const { jobReference, receiptId } = prepared!.preparation;
+        expect(await recovery).toEqual({ jobReference, receiptId, observation: null });
+      } else {
+        await expect(recovery).rejects.toBeInstanceOf(DelegatedClaimUnavailableError);
+      }
+      expect(await client.prepare("SELECT count(*) n FROM cost_settlements").first("n")).toBe(0);
+    },
     async revoke() { expect((await f.revoke(delegationId)).status).toBe(200); },
     async claim(client: D1Database, foreign: boolean, id: string) {
       const access = { ...operator, db: client, tenantId: foreign ? "peer" : "t" };
@@ -49,6 +61,13 @@ async function postgres(db: D1Database) {
   const { contractId, row } = await preparePostgresRevenue(db);
   return {
     table: "postgresql_read_claims", tenant: "tenant-a", releaseId: "release", contractId, send: null, pendingAtPreparation: false,
+    async recover(client: D1Database, committed: boolean) {
+      expect(await inspectPostgresRead(pgAccess(client), "request")).toMatchObject({
+        state: committed ? "observation-required" : "not-submitted",
+        intent_id: committed ? "writer" : null, receiptIds: committed ? ["pg-pending-writer"] : [],
+        used_attempts: Number(committed), unresolved_claims: Number(committed), monetaryCost: "unpriced",
+      });
+    },
     async revoke() { expect(await revokeContract(pgAccess(db, "owner"), contractId, "withdrawn")).toBe(true); },
     claim(client: D1Database, foreign: boolean, id: string) {
       return claimPostgresRead(pgAccess(client, "reader", foreign ? "tenant-b" : "tenant-a"), row, id);
@@ -76,6 +95,35 @@ type Scenario = typeof checks[number] | "before" | "at" | "past" | "race";
 const decisions = ["commit", "lost-ack", "rollback", "rollback-revoke"] as const;
 type Decision = typeof decisions[number];
 type Fixture = Awaited<ReturnType<typeof postgres | typeof bigQuery>>;
+type Interruption = typeof interruptions[number];
+
+async function interruptedWrite(f: Fixture, file: string, phase: Interruption) {
+  // The writer is the only process with a connection. Reopen the actual WAL,
+  // not a copy made by a surviving host after a graceful checkpoint.
+  const writer = atInsert(jobTransactionalDatabase(() => file), f.table, (sql, values) =>
+    heldClaim(file, sql, values, phase, async () => {}));
+  const failure = await f.claim(writer, false, "writer").catch((error: unknown) => error);
+  if (!(failure instanceof InterruptedWriter)) throw new Error("Writer did not reach the requested exit", { cause: failure });
+  const committed = phase !== "exit-before-commit";
+  if (committed) expect((await stat(file + "-wal")).size).toBeGreaterThan(32);
+  const fresh = openPostgresSqliteControl(file);
+  try {
+    expect(await fresh.db.prepare("SELECT count(*) n FROM " + f.table).first("n")).toBe(Number(committed));
+    expect((await fresh.db.prepare("PRAGMA foreign_key_check").all()).results).toEqual([]);
+    if (phase === "exit-after-reply") {
+      // Inspect the discarded output only after recovery, never as an acknowledgement.
+      const saved = f.send
+        ? await fresh.db.prepare("SELECT compiled_body_digest AS digest FROM dispatch_claims").first()
+        : await fresh.db.prepare("SELECT intent_id FROM postgresql_read_claims").first();
+      expect(saved).toEqual(f.send ? { digest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/) } : { intent_id: "writer" });
+      expect(JSON.parse(failure.output ?? "")).toEqual(saved);
+    } else {
+      expect(failure.output).toBeUndefined();
+    }
+    await f.recover(fresh.db, committed);
+    if (f.send) expect(f.send).not.toHaveBeenCalled();
+  } finally { fresh.close(); }
+}
 
 async function underLock(f: Fixture, file: string, db: D1Database, decision: Decision) {
   const rollback = decision === "rollback" || decision === "rollback-revoke";
@@ -130,7 +178,7 @@ beforeAll(async () => {
 afterAll(async () => { if (dir) await rm(dir, { recursive: true, force: true }); });
 
 describe.each([["BigQuery", bigQuery], ["PostgreSQL", postgres]] as const)("%s final claim", (_name, setup) => {
-  async function run(scenario: Scenario | Decision, driver: "node" | "python") {
+  async function run(scenario: Scenario | Decision | Interruption, driver: "node" | "python") {
     const file = join(dir, crypto.randomUUID() + ".db");
     await copyFile(join(dir, "schema.db"), file);
     const store = openPostgresSqliteControl(file);
@@ -166,8 +214,13 @@ describe.each([["BigQuery", bigQuery], ["PostgreSQL", postgres]] as const)("%s f
         return proceed();
       }), scenario === "foreign", id);
       const decision = decisions.find(d => d === scenario);
-      const expected = ["allowed", "before", "race", "commit", "lost-ack", "rollback"].includes(scenario) ? 1 : 0;
-      if (decision) {
+      const interruption = interruptions.find(phase => phase === scenario);
+      const expected = interruption ? Number(interruption !== "exit-before-commit")
+        : Number(["allowed", "before", "race", "commit", "lost-ack", "rollback"].includes(scenario));
+      if (interruption) {
+        store.close();
+        await interruptedWrite(f, file, interruption);
+      } else if (decision) {
         await underLock(f, file, db, decision);
       } else {
         const outcomes = scenario === "race" ? await Promise.all([attempt(python, "one"), attempt(db, "two")])
@@ -189,7 +242,7 @@ describe.each([["BigQuery", bigQuery], ["PostgreSQL", postgres]] as const)("%s f
           expect(receipt).toMatchObject({ tenant_id: tenant, contract_id: contractId, release_id: releaseId, outcome: "pending" });
           if (expected) expect(claims.results).toEqual([{ tenant_id: tenant, intent_id: receipt.intent_id }]);
         }
-        if (f.send) expect(f.send).toHaveBeenCalledTimes(scenario === "lost-ack" ? 0 : expected);
+        if (f.send) expect(f.send).toHaveBeenCalledTimes(interruption || scenario === "lost-ack" ? 0 : expected);
         // A peer with the same role must not consume the original tenant's authorization.
         if (scenario === "foreign") expect(await f.claim(reopened.db, false, "original")).toBe(true);
         expect(network).not.toHaveBeenCalled();
@@ -203,4 +256,5 @@ describe.each([["BigQuery", bigQuery], ["PostgreSQL", postgres]] as const)("%s f
   it.each(["before", "at", "past"] as const)("python: %s approval expiry", edge => run(edge, "python"), 30000);
   it("admits exactly one of two prepared clients", () => run("race", "node"), 30000);
   it.each(decisions)("held write: %s", decision => run(decision, "python"), 30000);
+  it.each(interruptions)("writer interruption: %s", phase => run(phase, "python"), 30000);
 });
