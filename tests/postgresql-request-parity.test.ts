@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { startPostgresHttpHost } from "../integrations/postgresql/server";
 import { openPostgresSqliteControl } from "../integrations/postgresql/sqlite-control";
-import { PostgresControlDenied, preparePostgresDispatch } from "../lib/postgresql-control";
+import type { D1Database } from "../lib/d1";
+import { claimPostgresRead, PostgresControlDenied, preparePostgresDispatch } from "../lib/postgresql-control";
 import { action, digest, publishPostgresRevenue } from "./fixtures/claim-parity";
 import { recoveryCookie, recoveryEnv } from "./fixtures/delegated-recovery-request-cases";
 import { pgAccess } from "./fixtures/postgresql-control";
@@ -13,7 +14,7 @@ import { postgresHttpRequest } from "./fixtures/postgresql-http";
 import { initializePostgresLocalFixture } from "./fixtures/postgresql-local-store";
 import { connectPostgresMcpFixture } from "./fixtures/postgresql-mcp";
 
-const origin = "https://gateway.test", prefix = "/postgresql/tenant-a/";
+const origin = "https://gateway.test";
 const ids = { requestId: "read-1", releaseId: "release" };
 const submitted = { profile: "odap.metric-read.v1", ...action };
 // Independent review input, deliberately not copied from the server or the sender.
@@ -24,54 +25,63 @@ const changed = { ...submitted, parameters: { year: 2025 } };
 const hash = (bytes: string) => "sha256:" + createHash("sha256").update(bytes).digest("hex");
 
 type Channel = "rest" | "mcp";
-type Call = (via: Channel, command: "request" | "approve-read", input: Record<string, unknown>) =>
+type Call = (via: Channel, command: "request" | "approve-read" | "stop" | "inspect",
+  input: Record<string, unknown>, tenant?: "tenant-a" | "tenant-b") =>
   Promise<Record<string, unknown> | null>;
+
+async function withHost<T>(db: D1Database, modern: boolean, run: (call: Call) => Promise<T>) {
+  const provider = vi.fn(async () => { throw new Error("No database transport expected"); });
+  const host = await startPostgresHttpHost({ origin, port: 0, env: recoveryEnv(db), resolve: provider });
+  try {
+    return await run(async (via, command, input, tenant = "tenant-a") => {
+      const prefix = "/postgresql/" + tenant + "/";
+      const subject = command === "request" || command === "inspect" ? "reader" : "owner";
+      const headers = { Origin: origin, Cookie: await recoveryCookie(subject) };
+      if (via === "rest") {
+        const response = await postgresHttpRequest(host.address, prefix + command, input,
+          { ...headers, Host: "gateway.test" }).result;
+        const body = JSON.parse(response.data);
+        if (response.status === 409) {
+          expect(body).toEqual({ ok: false, code: "postgresql_operation_unavailable" });
+          return null;
+        }
+        expect(response.status).toBe(200);
+        expect(body.ok).toBe(true);
+        return body.result;
+      }
+      const connection = await connectPostgresMcpFixture(host.address, origin, prefix + "mcp-stream", headers, modern);
+      try {
+        const result = await connection.client.callTool({
+          name: "postgresql_" + command.replace("-", "_"), arguments: input,
+        });
+        const content = result.content as { type: string; text: string }[];
+        expect(content).toHaveLength(1);
+        expect(content[0].type).toBe("text");
+        if (result.isError) {
+          expect(content[0].text).toBe("PostgreSQL operation unavailable; inspect the request before retrying.");
+          return null;
+        }
+        return JSON.parse(content[0].text);
+      } finally { await connection.close(); }
+    });
+  } finally {
+    expect(await host.close()).toEqual({ drained: true });
+    expect(provider).not.toHaveBeenCalled();
+  }
+}
 
 async function exercise(modern: boolean, run: (call: Call) => Promise<string | null>) {
   expect(hash(canonical)).toBe(digest);
   const dir = await mkdtemp(join(tmpdir(), "odap-request-"));
   const file = join(dir, "control.db");
-  const provider = vi.fn(async () => { throw new Error("No database transport expected"); });
   try {
     initializePostgresLocalFixture(file);
     const store = openPostgresSqliteControl(file);
     let contract: string | null;
     try {
       await publishPostgresRevenue(store.db);
-      const host = await startPostgresHttpHost({ origin, port: 0, env: recoveryEnv(store.db), resolve: provider });
-      try {
-        contract = await run(async (via, command, input) => {
-          const headers = { Origin: origin, Cookie: await recoveryCookie(command === "request" ? "reader" : "owner") };
-          if (via === "rest") {
-            const response = await postgresHttpRequest(host.address, prefix + command, input,
-              { ...headers, Host: "gateway.test" }).result;
-            const body = JSON.parse(response.data);
-            if (response.status === 409) {
-              expect(body).toEqual({ ok: false, code: "postgresql_operation_unavailable" });
-              return null;
-            }
-            expect(response.status).toBe(200);
-            expect(body.ok).toBe(true);
-            return body.result;
-          }
-          const connection = await connectPostgresMcpFixture(host.address, origin, prefix + "mcp-stream", headers, modern);
-          try {
-            const result = await connection.client.callTool({
-              name: "postgresql_" + command.replace("-", "_"), arguments: input,
-            });
-            const content = result.content as { type: string; text: string }[];
-            expect(content).toHaveLength(1);
-            expect(content[0].type).toBe("text");
-            if (result.isError) {
-              expect(content[0].text).toBe("PostgreSQL operation unavailable; inspect the request before retrying.");
-              return null;
-            }
-            return JSON.parse(content[0].text);
-          } finally { await connection.close(); }
-        });
-      } finally { expect(await host.close()).toEqual({ drained: true }); }
+      contract = await withHost(store.db, modern, run);
     } finally { store.close(); }
-    expect(provider).not.toHaveBeenCalled();
 
     // Reopen after both transports have closed. Responses alone cannot prove
     // which request, contract and bound values survived a conflicting retry.
@@ -107,9 +117,110 @@ async function exercise(modern: boolean, run: (call: Call) => Promise<string | n
   } finally { await rm(dir, { recursive: true, force: true }); }
 }
 
+type Interruption = "before-write" | "after-write" | "claim-during-gap";
+
+async function loseStop(db: D1Database, modern: boolean, channel: Channel, fault: Interruption) {
+  let attempts = 0;
+  const interrupted: D1Database = { prepare(sql) {
+    const statement = db.prepare(sql);
+    if (!sql.startsWith("INSERT INTO postgresql_read_stops")) return statement;
+    return { ...statement, bind(...args) {
+      const bound = statement.bind(...args);
+      return { ...bound, async first() {
+        attempts++;
+        if (fault === "after-write") await bound.first();
+        throw new Error("Synthetic stop interruption");
+      } };
+    } };
+  } };
+  const prepared = await withHost(interrupted, modern, async call => {
+    const reply = await call(channel, "request", { ...ids, action: submitted });
+    expect(reply?.actionDigest).toBe(digest);
+    const approval = await call(channel === "rest" ? "mcp" : "rest", "approve-read", review);
+    const { row } = await preparePostgresDispatch(pgAccess(db), ids.requestId);
+    expect(row.contract_id).toBe(approval?.contractId);
+    expect(await call(channel, "stop", { requestId: ids.requestId })).toBeNull();
+    return row;
+  });
+  expect(attempts).toBe(1);
+  return prepared;
+}
+
+async function recoverStop(modern: boolean, channel: Channel, fault: Interruption) {
+  const dir = await mkdtemp(join(tmpdir(), "odap-stop-"));
+  const file = join(dir, "control.db");
+  const target = { requestId: ids.requestId };
+  const claimed = fault === "claim-during-gap";
+  const committed = fault === "after-write";
+  const other = channel === "rest" ? "mcp" : "rest";
+  try {
+    initializePostgresLocalFixture(file);
+    const original = openPostgresSqliteControl(file);
+    let prepared: Awaited<ReturnType<typeof loseStop>>;
+    try {
+      await publishPostgresRevenue(original.db);
+      prepared = await loseStop(original.db, modern, channel, fault);
+    } finally { original.close(); }
+
+    const reopened = openPostgresSqliteControl(file);
+    try {
+      const { db } = reopened;
+      const reader = pgAccess(db);
+      // The same prepared row must lose to a committed stop, but can still
+      // win if the first write never reached the ledger. No provider is used.
+      if (committed || claimed) expect(await claimPostgresRead(reader, prepared, "gap")).toBe(claimed);
+      const marker = async () => (await db.prepare(
+        "SELECT tenant_id,request_id,stopped_by,stopped_at FROM postgresql_read_stops").bind().all()).results;
+      const before = await marker();
+      expect(before).toHaveLength(committed ? 1 : 0);
+      const final = await withHost(db, modern, async call => {
+        // Both identities also have the same roles in tenant-b.
+        expect(await call(other, "inspect", target, "tenant-b")).toBeNull();
+        expect(await call(other, "stop", target, "tenant-b")).toBeNull();
+        const status = await call(other, "inspect", target);
+        const evidence = {
+          action_digest: digest, contract_id: prepared.contract_id, contractState: claimed ? "consumed" : "authorized",
+          intent_id: claimed ? "gap" : null, receiptIds: claimed ? ["pg-pending-gap"] : [],
+          used_attempts: claimed ? 1 : 0, cancellation_requested_at: null,
+        };
+        expect(status).toMatchObject({ ...evidence, stopped_at: committed ? expect.any(String) : null,
+          state: claimed ? "observation-required" : committed ? "stopped-before-claim" : "not-submitted" });
+        expect(await marker()).toEqual(before);
+        if (!status?.stopped_at) {
+          expect(await call(other, "stop", target)).toEqual({
+            ...target, status: "future-claim-blocked", cancellationConfirmed: false,
+          });
+        }
+        expect(await claimPostgresRead(reader, prepared, "late")).toBe(false);
+        const recovered = await call(channel, "inspect", target);
+        expect(recovered).toMatchObject({
+          ...evidence, stopped_at: expect.any(String), state: claimed ? "observation-required" : "stopped-before-claim",
+        });
+        expect(await call(other, "inspect", target)).toEqual(recovered);
+        return recovered;
+      });
+      const after = await marker();
+      expect(after).toEqual([{ tenant_id: "tenant-a", request_id: ids.requestId,
+        stopped_by: "google:owner", stopped_at: final?.stopped_at }]);
+      if (committed) expect(after).toEqual(before);
+      const claims = await db.prepare("SELECT tenant_id, request_id, intent_id FROM postgresql_read_claims").bind().all();
+      expect(claims.results).toEqual(claimed ? [{ tenant_id: "tenant-a", request_id: ids.requestId, intent_id: "gap" }] : []);
+      const receipts = await db.prepare(`SELECT tenant_id, contract_id, json_extract(payload,'$.outcome') outcome,
+        json_extract(payload,'$.intentId') intent_id FROM evidence_receipts`).bind().all();
+      expect(receipts.results).toEqual(claimed ? [{ tenant_id: "tenant-a", contract_id: prepared.contract_id,
+        outcome: "pending", intent_id: "gap" }] : []);
+    } finally { reopened.close(); }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}
+
 describe.each([false, true])("PostgreSQL request binding (modern MCP=%s)", modern => {
   for (const sender of ["rest", "mcp"] as const) {
     const reviewer = sender === "rest" ? "mcp" : "rest";
+    for (const fault of ["before-write", "after-write", "claim-during-gap"] as const) {
+      it(`${sender} stop interrupted (${fault}), recovered via ${reviewer} after restart`,
+        () => recoverStop(modern, sender, fault));
+    }
+
     it(`${sender} submission survives a conflicting retry and ${reviewer} review`, () => exercise(modern, async call => {
       expect(await call(sender, "request", { ...ids, action: submitted })).toEqual({
         requestId: ids.requestId, state: "awaiting-approval", actionDigest: digest,

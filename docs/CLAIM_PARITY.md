@@ -60,9 +60,9 @@ Run the request path separately from the final claim suite:
 node node_modules/vitest/vitest.mjs run --dir tests --environment node --pool=forks --maxWorkers=1 tests/postgresql-request-parity.test.ts
 ```
 
-Expect exit 0 and eight passing tests: two submission directions (REST to
-MCP review and MCP to REST review), two MCP negotiation modes, and two
-outcomes. The clients use the loopback HTTP host and distinct synthetic
+Expect exit 0 and 20 passing tests. Eight cover two submission directions
+(REST to MCP review and MCP to REST review), two MCP negotiation modes and
+two outcomes. The clients use the loopback HTTP host and distinct synthetic
 reader and owner identities. The owner's expected action is fixed before
 submission, not taken from the server's reply.
 
@@ -71,9 +71,23 @@ submission, not taken from the server's reply.
 | 2026, followed by a 2025 retry under the same ID | Original action retained. Wrong requester and year refused. One matching approval and contract despite a repeat approval. Prepared values bind tenant-a and 2026. |
 | 2025, reviewed as 2026 | Request retained with its own digest. No approval or contract, and dispatch preparation refused. |
 
-These are two client transports for one PostgreSQL control implementation.
-They stop before claiming or sending a query. They do not prove execution,
-result equivalence across engines or independent reproduction.
+The other 12 cover an interrupted owner stop after approval, in both
+directions and both MCP modes. The test injects a storage error before the
+stop insert or after it commits. REST returns a 409 or MCP returns a tool
+error. After restarting the host and reopening the store, the other client
+inspects the request before deciding whether to retry the stop.
+
+| Interruption | Inspection after restart | Recovery and durable evidence |
+| --- | --- | --- |
+| Before insert, no claim | `not-submitted`, no stop | Retry the stop. The prepared claim is refused. No attempt or receipt. |
+| After commit, before acknowledgement | `stopped-before-claim`, stop present | Do not resend. The original stop timestamp survives. No attempt or receipt. |
+| Before insert, prepared claim wins before inspection | `observation-required`, no stop | Stop future claims only. The contract stays consumed, with one attempt and one pending receipt. Cancellation is not confirmed. |
+
+In every case, the same identities with matching roles in another tenant
+cannot inspect or stop the original request. Both clients see the final
+stop, and a late claim is refused. These tests use one PostgreSQL control
+implementation and never contact a query provider. They do not prove
+execution, result equivalence across engines or independent reproduction.
 
 ## After a cancellation request
 
