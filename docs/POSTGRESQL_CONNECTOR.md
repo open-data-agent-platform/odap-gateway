@@ -1072,6 +1072,11 @@ npm run evidence:build
 npm run evidence:verify-postgresql-denial -- denial.json TENANT ATTEMPT expected.sha256
 ```
 
+Alternatively, the [Python-only check](EVIDENCE_VERIFIER.md#python-only-denial-check)
+accepts the same bytes, scope and retained pin without Node.js or a database.
+It also compares a REST denial response with its MCP counterpart using
+`--compare-responses`; the pin still covers the inner export.
+
 The detached denial verifier requires an independently retained pin and exact
 tenant/attempt scope. It accepts at most 16 KiB of canonical UTF-8 JSON and checks
 the receipt's null contract/release links, recorded denial, actor and timestamps.

@@ -60,7 +60,11 @@ describe("portable evidence verifier", () => {
     const dir = join(builder, "dist/evidence-verifier");
     const original = await readFile(join(recipient, name));
     await exec(process.execPath, [script], { cwd: builder });
-    expect((await readdir(dir)).sort()).toEqual(["LICENSE", name, name + ".sha256"]);
+    const python = "verify-postgresql-denial.py";
+    expect((await readdir(dir)).sort()).toEqual(["LICENSE", name, name + ".sha256", python, python + ".sha256"]);
+    const source = (await readFile(join("scripts", python), "utf8")).replaceAll("\r\n", "\n");
+    expect(await readFile(join(dir, python), "utf8")).toBe(source);
+    expect(await readFile(join(dir, python + ".sha256"), "utf8")).toBe(sha256(source) + "  " + python + "\n");
     expect(await readFile(join(dir, "LICENSE"), "utf8")).toBe(await readFile("LICENSE", "utf8"));
     expect(sha256(await readFile(join(dir, name)))).toBe(sha256(original));
     expect(await readFile(join(dir, name + ".sha256"), "utf8")).toBe(sha256(original) + "  " + name + "\n");

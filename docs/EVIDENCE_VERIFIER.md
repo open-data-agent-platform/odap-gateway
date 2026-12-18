@@ -1,8 +1,9 @@
 # Portable evidence verifier
 
-Check a Gateway export on a machine with Node.js 22 or later. The recipient
-needs one runtime file, `odap-evidence.cjs`, plus the evidence, expected scope
-and independently retained evidence checksum. No npm install, Gateway, database,
+Use Node.js 22 or later for all five export types, or [Python 3.11 or
+later](#python-only-denial-check) for PostgreSQL missing-release denials.
+The recipient needs just the chosen tool, evidence, expected scope and
+independently retained evidence checksum. No npm install, Gateway, database,
 service credentials or provider connection is needed on that machine.
 
 ## Obtain the tool
@@ -17,10 +18,12 @@ development dependencies installed (`npm ci`), run:
 npm run evidence:bundle
 cd dist/evidence-verifier
 sha256sum -c odap-evidence.cjs.sha256
+sha256sum -c verify-postgresql-denial.py.sha256
 ```
 
 The same checksum command works in the extracted artifact directory. On
-Windows use `Get-FileHash .\odap-evidence.cjs -Algorithm SHA256`. Compare
+Windows use `Get-FileHash .\odap-evidence.cjs -Algorithm SHA256` or
+`Get-FileHash .\verify-postgresql-denial.py -Algorithm SHA256`. Compare
 the digest against a trusted build before running the tool. An adjacent
 checksum alone detects transfer damage, not substitution of both files.
 Keep the included Apache-2.0 license when redistributing the tool.
@@ -90,3 +93,45 @@ true` and exit 1. Do not treat the presence of a report as success.
 Invalid evidence, transfer errors and incorrect arguments retain their
 usual diagnostics without a partial summary. Omit `--explain` for consumers
 that require empty stderr on success.
+
+## Python-only denial check
+
+Copy `verify-postgresql-denial.py` from the verified artifact or use
+[the standalone source](../scripts/verify-postgresql-denial.py) at a reviewed
+commit. It uses the Python standard library, not a Node subprocess.
+The packaged source uses LF line endings.
+
+```sh
+python3 -I -S verify-postgresql-denial.py denial.json TENANT ATTEMPT expected.sha256
+```
+
+Replace TENANT and ATTEMPT with the expected tenant and full `pg-missing-...`
+attempt ID. Save the [owner export](POSTGRESQL_CONNECTOR.md)'s decoded
+`json` string as UTF-8 without a BOM or trailing newline. Do not pass the
+outer response in this mode, a raw receipt row or a reformatted JSON document. Obtain the
+expected pin separately, not from the response under review.
+
+To compare the [two captured responses](CLAIM_PARITY.md#rest-and-mcp-responses)
+instead, keep the compact REST body and MCP JSON-RPC reply intact. Use the
+original ID as a JSON literal (here, the number 19), not the attempt ID.
+
+```sh
+python3 -I -S verify-postgresql-denial.py --explain --compare-responses denial-rest.json denial-mcp.json 19 TENANT ATTEMPT expected.sha256
+```
+
+The tool checks the wrappers, including the ID type and a single successful
+text block, then compares both decoded exports and their advertised digests.
+It still verifies the inner export against the external pin, tenant and
+attempt. Matching replies alone do not authenticate the transport or issuer.
+For either Python mode, `--explain` is optional and writes a summary to
+stderr without changing the JSON or exit status.
+
+Only `odap.gateway.local.postgresql-denial-evidence.v1` is supported here.
+The tool reconstructs the expected denial, null release and contract links,
+receipt, actor and creation timestamps, checks the exact bytes (16 KiB
+maximum), then compares SHA-256. It uses the same exit codes and success
+report as `verify-postgresql-denial`. A positive report verifies consistency
+of the recorded denial, not issuer identity, omitted action values, actual
+non-execution, permission to act or completeness of the denial history.
+Agreement between the two tools is an engineering check, not independent
+attestation.
