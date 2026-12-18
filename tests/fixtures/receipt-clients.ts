@@ -39,11 +39,13 @@ async function delegatedHost(db: D1Database) {
   } };
 }
 
-export async function captureResponses(root: string, db: D1Database, target: Target,
-  options: { betweenClients?: () => Promise<void>; alternateOwner?: boolean } = {}) {
+type Client = "rest" | "mcp";
+
+async function withClients<T>(root: string, db: D1Database, target: Target, alternateOwner: boolean,
+  collect: (cwd: string, run: (client: Client) => Promise<void>) => Promise<T>) {
   const cwd = await mkdtemp(join(root, "clients-"));
   const delegated = target.kind === "settled" || target.kind === "cancellation";
-  const cookie = await recoveryCookie(options.alternateOwner ? "other-owner" : delegated ? "operator" : "owner");
+  const cookie = await recoveryCookie(alternateOwner ? "other-owner" : delegated ? "operator" : "owner");
   let contacted = false, unexpectedStatement = false;
   const reads: D1Database = { prepare(sql) {
     if (!sql.startsWith("SELECT ")) {
@@ -57,7 +59,7 @@ export async function captureResponses(root: string, db: D1Database, target: Tar
     resolve: async () => { contacted = true; throw new Error("Provider unavailable in fixture"); } });
   const port = Number(new URL(host.address).port);
 
-  async function run(client: "rest" | "mcp") {
+  async function run(client: Client) {
     const pipe = delegated && client === "mcp";
     const python = process.env.ODAP_TEST_PYTHON || (process.platform === "win32" ? "python" : "python3");
     const child = spawn(client === "rest" ? process.execPath : python, client === "rest"
@@ -86,13 +88,32 @@ export async function captureResponses(root: string, db: D1Database, target: Tar
   }
 
   try {
+    return await collect(cwd, run);
+  } finally {
+    if (!(await host.close()).drained || contacted || unexpectedStatement) throw new Error("Expected a drained read-only fixture");
+  }
+}
+
+export async function captureResponses(root: string, db: D1Database, target: Target,
+  options: { betweenClients?: () => Promise<void>; alternateOwner?: boolean } = {}) {
+  return withClients(root, db, target, !!options.alternateOwner, async (cwd, run) => {
     await run("rest");
     // Only the test host may change fixture state; both clients still get SELECTs only.
     await options.betweenClients?.();
     await run("mcp");
     return { rest: await readFile(join(cwd, "rest.json"), "utf8"), mcp: await readFile(join(cwd, "mcp.json"), "utf8"),
       status: Number(await readFile(join(cwd, "status"), "utf8")), id: target.id };
-  } finally {
-    if (!(await host.close()).drained || contacted || unexpectedStatement) throw new Error("Expected a drained read-only fixture");
-  }
+  });
+}
+
+// A fresh host and process for exactly one export. Never repair a pair by
+// silently replacing the other client's retained response.
+export async function recaptureResponse(root: string, db: D1Database, target: Target, client: Client) {
+  return withClients(root, db, target, false, async (cwd, run) => {
+    await run(client);
+    if (client === "rest" && await readFile(join(cwd, "status"), "utf8") !== "200") {
+      throw new Error("REST export unavailable");
+    }
+    return readFile(join(cwd, client + ".json"), "utf8");
+  });
 }

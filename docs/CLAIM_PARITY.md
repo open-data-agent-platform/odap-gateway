@@ -202,7 +202,7 @@ framing. The offline verifier runs separately on the captured replies.
 
 ### Membership changes during retrieval
 
-The same command runs 54 tests in one file. Require exit 0 with no skips.
+The same command runs 64 tests in one file. Require exit 0 with no skips.
 Restrict discovery to `tests` so archived checkouts cannot inflate the count.
 Eight cases change the exporting owner's membership in a **copy** of the
 closed local store. They cover both changes below for each export, using
@@ -239,6 +239,33 @@ inherit that binding, even after the named owner leaves. A missing-release
 denial has no source owner. Every successful pair must reproduce the
 original responses byte for byte, preserve the recorded actors and verify
 against the pre-departure digest. A refusal must yield no offline report.
+
+### Interrupted receipt archives
+
+Ten cases cover partial storage **after successful transport**, not a
+network timeout. The recipient saves only half of one response, first
+testing loss on REST and then on MCP. The verifier must reject each
+partial pair with no report. Keep the intact response and the independent
+pin. Reopen the control store and request only the missing **export** from
+a fresh client. Never resubmit the read or the cancellation.
+
+| Snapshot at recovery | Expected result |
+| --- | --- |
+| BigQuery before settlement | Only the recorded cancellation request; no final cost |
+| BigQuery after settlement | Linked recorded outcome `cancelled`, 12 micro-USD; no provider confirmation |
+| PostgreSQL after a cancellation request | Still awaiting observation; unpriced |
+| PostgreSQL after the observation | Recorded success; unpriced |
+
+These eight recoveries must reproduce the missing bytes. In the other two
+cases a PostgreSQL success arrives between captures. The old and new
+responses cannot form a matching pair under either pin. Check them as
+[ordered history](#ordered-postgresql-responses) with both pins, preserving
+the known order. To obtain a matching final pair, request the other client's
+export separately and verify continuity with the earlier record.
+
+The test uses local SQLite backups and read-only export handlers. It checks
+that each reread leaves the claim, cancellation, outcome and receipt counts
+unchanged, along with recorded BigQuery spend.
 
 Only receipt retrieval uses these two clients. Setup and provider observations
 are synthetic, not part of a networked execution benchmark. The clients

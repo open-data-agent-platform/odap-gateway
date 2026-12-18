@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -14,7 +14,7 @@ import { exportPostgresDenialEvidence } from "../lib/postgresql-denial-evidence-
 import { exportPostgresEvidence } from "../lib/postgresql-evidence-export";
 import { exportSettledEvidence } from "../lib/settled-evidence-export";
 import { action, digest, preparePostgresRevenue } from "./fixtures/claim-parity";
-import { captureResponses } from "./fixtures/receipt-clients";
+import { captureResponses, recaptureResponse } from "./fixtures/receipt-clients";
 import { installedDelegationFixture } from "./fixtures/delegation";
 import { pgAccess, pgRun } from "./fixtures/postgresql-control";
 import { initializePostgresLocalFixture } from "./fixtures/postgresql-local-store";
@@ -25,6 +25,14 @@ const tool = "odap-evidence.cjs";
 let dir: string, recipient: string;
 type Capture = { command: string; rest: string; mcp: string; scope: string[]; id: string | number; json: string; digest: string };
 let cancellation: Capture, settled: Capture, pending: Capture, requested: Capture, terminal: Capture, denied: Capture;
+
+// The writer is still open. Use SQLite backup so committed WAL rows are included.
+async function checkpoint(name: string) {
+  const { DatabaseSync, backup } = process.getBuiltinModule("node:sqlite");
+  const source = new DatabaseSync(join(dir, "control.db"), { readOnly: true });
+  try { await backup(source, join(dir, name + ".db")); }
+  finally { source.close(); }
+}
 
 async function bigQuery(db: D1Database) {
   const f = await installedDelegationFixture(db);
@@ -42,6 +50,7 @@ async function bigQuery(db: D1Database) {
   }
   expect(await requestDelegatedCancellation(owner, audience, intentId)).toMatchObject({ state: "requested" });
   const request = await capture("cancellation", 46);
+  await checkpoint("before-settlement");
   await settleEvidenceFixture({ ...f, ...job, owner, audience }, "stopped", 12);
   return { request, final: await capture("settled", 47) };
 }
@@ -83,6 +92,7 @@ beforeAll(async () => {
     pending = await postgres(db);
     expect(await cancelPostgresRead(pgAccess(db), "request")).toMatchObject({ cancellationConfirmed: false });
     requested = await postgres(db);
+    await checkpoint("before-observation");
     expect(await observePostgresRead(pgAccess(db), "request", "intent", "succeeded")).toBe(true);
     terminal = await postgres(db);
     for (const capture of [settled, pending, requested, terminal]) expect(JSON.parse(capture.json).contract.actionDigest).toBe(digest);
@@ -247,6 +257,91 @@ describe.each(kinds)("%s historical attribution", kind => {
       }[kind]);
     } finally { store.close(); }
   }, 30000);
+});
+
+type Client = "rest" | "mcp";
+
+async function interrupted(c: Capture, lost: Client) {
+  // Both transports completed. Only a prefix made it into the recipient's archive.
+  const prefix = c[lost].slice(0, Math.floor(c[lost].length / 2));
+  const rest = await save(lost === "rest" ? prefix : c.rest);
+  const mcp = await save(lost === "mcp" ? prefix : c.mcp);
+  const partial = { ...c, rest: await readFile(join(recipient, rest), "utf8"),
+    mcp: await readFile(join(recipient, mcp), "utf8") };
+  await expect(check(partial)).rejects.toMatchObject(refusal);
+  return partial;
+}
+
+async function reread(c: Capture, kind: Exclude<Kind, "denial">, client: Client, final: boolean) {
+  const file = final ? "control" : kind === "read" ? "before-observation" : "before-settlement";
+  const store = openPostgresSqliteControl(join(dir, file + ".db"));
+  const { db } = store;
+  const [tenant, resource] = c.scope;
+  const counts = () => db.prepare(kind === "read"
+    ? `SELECT (SELECT count(*) FROM postgresql_read_claims) claims,
+        (SELECT count(*) FROM postgresql_cancellation_requests) requests,
+        (SELECT count(*) FROM postgresql_read_observations) outcomes,
+        (SELECT count(*) FROM evidence_receipts) receipts`
+    : `SELECT (SELECT count(*) FROM dispatch_claims) claims,
+        (SELECT count(*) FROM bigquery_cancellation_requests) requests,
+        (SELECT count(*) FROM cost_settlements) outcomes,
+        (SELECT count(*) FROM evidence_receipts) receipts, spent_units spent
+        FROM control_budgets WHERE tenant_id='t' AND id='b'`).first();
+  try {
+    const before = await counts();
+    expect(before).toMatchObject({ claims: 1, requests: 1, outcomes: Number(final) });
+    if (kind !== "read") expect(before).toMatchObject({ spent: final ? 12 : 0 });
+    const body = await recaptureResponse(dir, db, { kind, tenant, resource, id: c.id }, client);
+    expect(await counts()).toEqual(before);
+    return { ...c, [client]: body };
+  } finally { store.close(); }
+}
+
+describe.each(["rest", "mcp"] as const)("%s archive interruption", lost => {
+  it.each(["request", "settlement"])("recovers only the missing BigQuery %s response", async stage => {
+    const final = stage === "settlement";
+    const source = final ? settled : cancellation;
+    const partial = await interrupted(source, lost);
+    if (final) await expect(check(cancellation, partial)).rejects.toMatchObject(refusal);
+    const recovered = await reread(partial, final ? "settled" : "cancellation", lost, final);
+    expect(recovered[lost]).toBe(source[lost]);
+    if (final) {
+      expect(await check(cancellation, recovered)).toEqual({ ...matched, matchingSettlementBytes: true,
+        scope: "recorded-request-and-settlement-only", requestDigest: cancellation.digest,
+        settlementDigest: settled.digest, recordedOutcome: "cancelled", actualMicroUsd: 12, cancellationConfirmed: false });
+    } else {
+      expect(await check(recovered)).toEqual({ ...matched, scope: "recorded-request-only",
+        cancellationConfirmed: false, digest: cancellation.digest });
+    }
+  }, 25000);
+
+  it.each(["request", "outcome"])("recovers only the missing PostgreSQL %s response", async stage => {
+    const final = stage === "outcome";
+    const source = final ? terminal : requested;
+    const recovered = await reread(await interrupted(source, lost), "read", lost, final);
+    expect(recovered[lost]).toBe(source[lost]);
+    expect(await check(recovered, final ? requested : pending)).toMatchObject({
+      ...matched, history: "extended", digest: source.digest, state: final ? "succeeded" : "observation-required",
+      cancellationConfirmed: false, monetaryCost: "unpriced"
+    });
+  }, 25000);
+
+  it("keeps a later PostgreSQL outcome separate from the retained pending response", async () => {
+    const partial = await interrupted(requested, lost);
+    const mixed = await reread(partial, "read", lost, true);
+    expect(mixed[lost]).toBe(terminal[lost]);
+    await expect(check(mixed)).rejects.toMatchObject(refusal);
+    const later = { ...terminal, rest: mixed.rest, mcp: mixed.mcp };
+    await expect(check(later)).rejects.toMatchObject(refusal);
+    const ordered = lost === "rest" ? await history(later, partial, "mcp-then-rest")
+      : await history(partial, later, "rest-then-mcp");
+    expect(ordered).toMatchObject({ history: "extended", matchingExportBytes: false,
+      previousDigest: requested.digest, digest: terminal.digest, previousState: "observation-required",
+      state: "succeeded", cancellationConfirmed: false, monetaryCost: "unpriced" });
+    const fresh = await reread(later, "read", lost === "rest" ? "mcp" : "rest", true);
+    expect(await check(fresh, requested)).toMatchObject({ ...matched, history: "extended",
+      previousDigest: requested.digest, digest: terminal.digest, state: "succeeded" });
+  }, 25000);
 });
 
 async function replaceExport(c: Capture, value: unknown): Promise<Capture> {
