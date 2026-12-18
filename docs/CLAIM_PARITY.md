@@ -15,7 +15,8 @@ The release IDs, authorization mechanisms and compiled queries are platform-spec
 
 ## Reproduce
 
-From the repository root with Node.js 24 and Python 3.12 on PATH:
+From the repository root with Node.js **24.22.1** (the local store checks
+the exact version) and Python 3.12 on PATH:
 
 ```sh
 npm ci
@@ -48,3 +49,38 @@ BigQuery uses a counted local sender; PostgreSQL stops at the control claim.
 No provider query runs. The clients are SQLite bindings for the control
 store, not independent agent implementations. These checks do not establish
 live service behavior, third-party reproduction, or protocol certification.
+
+## After a cancellation request
+
+Run the companion history suite from the same checkout:
+
+```sh
+node node_modules/vitest/vitest.mjs run --environment node --pool=forks --maxWorkers=1 tests/receipt-continuity.test.ts --reporter=json --outputFile=receipt-continuity.json
+```
+
+Require exit 0 and four passing cases without skips. Each case closes a
+temporary control store after one claim and one cancellation request, then
+copies it **before** recording either outcome. These are alternative local
+histories of the same claim, not two submissions. The test exports through
+the Gateway and runs the [portable verifier](EVIDENCE_VERIFIER.md) in fresh
+processes with read access only to the recipient directory.
+
+| Path | First recorded result | Alternative result | What remains unknown |
+| --- | --- | --- | --- |
+| BigQuery | Cancelled, 12 micro-USD | Succeeded, 12 micro-USD | Whether the request caused a cancellation |
+| BigQuery | Cancelled, 12 micro-USD | Cancelled, 0 micro-USD | Cost before a final bill arrives |
+| PostgreSQL | Failed, SQLSTATE 57014 | Succeeded | Whether the cancellation request took effect |
+| PostgreSQL | Failed, SQLSTATE 57014 | Failed, SQLSTATE 42501 | Monetary cost; both remain unpriced |
+
+The request alone never confirms cancellation. BigQuery withholds a settled
+export while the bill is missing; zero requires an explicit final bill.
+PostgreSQL exports the unresolved claim and never substitutes zero for an
+unknown price. Each branch must verify against the common request and pass
+its own history check. Substituting either terminal branch for the other must
+exit 1 with a history mismatch and empty stdout, even when the outcomes have
+the same label. BigQuery uses `--sql-history` with pinned inventories;
+PostgreSQL uses `--previous` with pinned exports.
+
+The test supplies synthetic pins. Two consistent snapshots cannot tell a
+recipient which branch is authoritative. That requires a prior trusted
+checkpoint outside the incoming files.

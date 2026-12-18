@@ -7,17 +7,14 @@ import { revokeContract } from "../lib/contract-lifecycle";
 import type { D1Database } from "../lib/d1";
 import { handoffDelegatedRead } from "../lib/delegated-handoff";
 import { prepareDelegatedJob } from "../lib/delegated-job-preparation";
-import { claimPostgresRead, preparePostgresDispatch } from "../lib/postgresql-control";
+import { claimPostgresRead } from "../lib/postgresql-control";
 import { retireSemanticRelease } from "../lib/semantic-candidate-storage";
 import { installedDelegationFixture } from "./fixtures/delegation";
 import { jobSqlite, jobTransactionalDatabase } from "./fixtures/job-sqlite";
-import { postgresBarrier, postgresDefinition } from "./fixtures/postgresql";
-import { approvePostgresFixture, pgAccess, pgRun, publishPostgresFixture, seedPostgresControl } from "./fixtures/postgresql-control";
+import { postgresBarrier } from "./fixtures/postgresql";
+import { pgAccess, pgRun } from "./fixtures/postgresql-control";
 import { initializePostgresLocalFixture } from "./fixtures/postgresql-local-store";
-import revenue from "./fixtures/revenue-metric.json";
-
-const action = { target: "orders", metricId: "revenue", parameters: { year: 2026 } };
-const digest = "sha256:6bf52d94ef94d7ed93b16ba97cb4b195332fe45a46d60dec37f99b7c41997f3d";
+import { action, digest, preparePostgresRevenue } from "./fixtures/claim-parity";
 
 async function bigQuery(db: D1Database) {
   const f = await installedDelegationFixture(db);
@@ -48,11 +45,7 @@ async function bigQuery(db: D1Database) {
 }
 
 async function postgres(db: D1Database) {
-  await seedPostgresControl(db);
-  await publishPostgresFixture(db, { ...postgresDefinition, metricId: action.metricId,
-    measure: { ...revenue.measure, type: "DECIMAL" }, filters: revenue.filters });
-  const { contractId } = await approvePostgresFixture(db, "request", { profile: "odap.metric-read.v1", ...action });
-  const { row } = await preparePostgresDispatch(pgAccess(db), "request");
+  const { contractId, row } = await preparePostgresRevenue(db);
   return {
     table: "postgresql_read_claims", tenant: "tenant-a", releaseId: "release", contractId, send: null, pendingAtPreparation: false,
     async revoke() { expect(await revokeContract(pgAccess(db, "owner"), contractId, "withdrawn")).toBe(true); },
