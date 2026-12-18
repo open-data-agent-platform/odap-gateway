@@ -1,5 +1,7 @@
 # Final claim parity: BigQuery and PostgreSQL
 
+To compare two captured exports offline, see [REST and MCP responses](#rest-and-mcp-responses).
+
 Can a prepared read still be claimed when its authorization changes? This
 offline regression suite runs the Gateway's BigQuery delegated handoff and
 PostgreSQL read claim against separate, temporary control databases. Both
@@ -84,3 +86,48 @@ PostgreSQL uses `--previous` with pinned exports.
 The test supplies synthetic pins. Two consistent snapshots cannot tell a
 recipient which branch is authoritative. That requires a prior trusted
 checkpoint outside the incoming files.
+
+## REST and MCP responses
+
+Use the [portable verifier](EVIDENCE_VERIFIER.md) from the same revision
+to compare the **decoded evidence bytes**, not the transport wrappers.
+Capture successful response bodies only, without headers, cookies, request
+logs or credentials. Keep the files private. Obtain the expected scope,
+JSON-RPC ID and a pin for the **inner export** independently of the responses.
+
+| Export | REST body | MCP JSON-RPC reply |
+| --- | --- | --- |
+| Settled delegated BigQuery job | GET `/api/control/{tenant}/settled-evidence/{intent}` | `odap_settled_evidence` |
+| PostgreSQL read | POST `/postgresql/{tenant}/export-evidence` | `postgresql_export_evidence` |
+
+Supply the Gateway's compact UTF-8 JSON as emitted (one optional final
+newline), not a pretty-printed object, an SSE stream, or just the tool's
+text block. Each MCP reply must be a single successful JSON-RPC 2.0 result
+with one text block. The ID argument is a JSON literal: number `47` and
+string `"47"` are different. These examples use numeric IDs:
+
+```sh
+node odap-evidence.cjs verify-settled-evidence --compare-responses rest.json mcp.json 47 TENANT INTENT AUDIENCE expected.sha256
+node odap-evidence.cjs verify-postgresql-evidence --compare-responses rest.json mcp.json 18 TENANT REQUEST INTENT expected.sha256
+```
+
+The tool checks the wrappers, equality of both export strings and digests,
+and the platform's original scope, checksum and evidence rules. An exit of
+0 with `consistent: true` and `matchingExportBytes: true` means the two
+captures agree within that scope. It does not attest how either was
+obtained (`transportAuthenticated: false`), authenticate the issuer or
+prove freshness. A pending PostgreSQL read can match and remain unpriced.
+Append `--previous earlier.json earlier.sha256` to that command to check
+continuity against a retained earlier **export**, not its REST wrapper.
+
+If state changed between captures, the tool rejects the mismatch rather
+than choosing a winner. Preserve both and inspect their history. Do not
+retry the original execution. Exit 1 means the inputs could not be verified;
+exit 2 means invalid usage. Reproduce with synthetic handler outputs:
+
+```sh
+node node_modules/vitest/vitest.mjs run --environment node --pool=forks --maxWorkers=1 tests/evidence-responses.test.ts
+```
+
+The regression uses the Worker and PostgreSQL host hooks locally. It does
+not count as two independent Agent implementations.

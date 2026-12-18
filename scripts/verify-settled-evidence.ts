@@ -1,8 +1,10 @@
 import { settledEvidenceMaxBytes, verifySettledEvidence } from "../lib/settled-evidence";
 import { batchUsage, diagnoseTransfers, loadInventory, parseInventoryFiles, readPin, verifyInventory } from "./settled-inventory";
 import { readEvidenceText as readText } from "./evidence-input";
+import { matchingResponses, readMatchingResponses } from "./evidence-responses";
 
 const usage = "Usage: verify-settled-evidence <bundle.json> <tenant> <intent> <expected.sha256> [--audience <expected-audience>]\n" +
+  "   or: verify-settled-evidence --compare-responses <rest.json> <mcp.json> <rpc-id-json> <tenant> <intent> <audience> <expected.sha256>\n" +
   "   or: verify-settled-evidence --inventory <pins.jsonl> <tenant> <bundle.json> ...\n" +
   "   or: verify-settled-evidence [--diagnose-transfers] --pinned-inventory <expected.sha256> <pins.jsonl> <tenant> <bundle.json> ...\n" +
   "   or: verify-settled-evidence --sql-history <current.sha256> <current.jsonl> <previous.sha256> <previous.jsonl> <tenant> <bundle.json> ...\n" +
@@ -13,6 +15,15 @@ const usage = "Usage: verify-settled-evidence <bundle.json> <tenant> <intent> <e
 async function main(args: string[]) {
   if (args.length === 1 && args[0] === "--help") {
     console.log(usage);
+    return;
+  }
+  if (args[0] === "--compare-responses") {
+    if (args.length !== 8 || args.some(v => !v.trim())) { console.error(usage); process.exitCode = 2; return; }
+    const [, rest, mcp, id, tenantId, intentId, audience, pinFile] = args;
+    const scope = { tenantId, intentId, audience }, pin = await readPin(pinFile);
+    const json = await readMatchingResponses(rest, mcp, id, pin, settledEvidenceMaxBytes, scope);
+    const verified = await verifySettledEvidence(json, scope, pin);
+    console.log(JSON.stringify({ ...verified, ...matchingResponses }));
     return;
   }
   const diagnose = args[0] === "--diagnose-transfers";
