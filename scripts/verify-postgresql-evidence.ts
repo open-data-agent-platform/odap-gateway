@@ -1,13 +1,15 @@
 import { evidenceOutput } from "./evidence-output";
-import { postgresEvidenceMaxBytes, verifyPostgresEvidence } from "../lib/postgresql-evidence";
+import { sha256Text } from "../lib/control-objects";
+import { postgresEvidenceMaxBytes, verifyPostgresEvidence, type PostgresEvidenceScope } from "../lib/postgresql-evidence";
 import { readEvidenceText } from "./evidence-input";
-import { matchingResponses, readMatchingResponses, readResponsePair } from "./evidence-responses";
+import { matchingResponses, parseResponseSeries, readMatchingResponses, readResponse, readResponsePair } from "./evidence-responses";
 import { postgresHistory } from "./postgresql-history";
 
 const { args: input, print } = evidenceOutput(process.argv.slice(2));
 const usage = "Usage: verify-postgresql-evidence <bundle.json> <tenant> <request> <intent> <expected.sha256> [--previous <previous.json> <previous.sha256>]\n" +
   "   or: verify-postgresql-evidence --compare-responses <rest.json> <mcp.json> <rpc-id-json> <tenant> <request> <intent> <expected.sha256> [--previous <previous.json> <previous.sha256>]\n" +
-  "   or: verify-postgresql-evidence --response-history <rest-then-mcp|mcp-then-rest> <rest.json> <rest.sha256> <mcp.json> <mcp.sha256> <rpc-id-json> <tenant> <request> <intent>";
+  "   or: verify-postgresql-evidence --response-history <rest-then-mcp|mcp-then-rest> <rest.json> <rest.sha256> <mcp.json> <mcp.sha256> <rpc-id-json> <tenant> <request> <intent>\n" +
+  "   or: verify-postgresql-evidence --response-series <list.json> <list.sha256> <tenant> <request> <intent> <response1> <response2> <response3> [...]";
 
 async function readPin(path: string) {
   const pin = (await readEvidenceText(path, 128)).replace(/\r?\n$/, "");
@@ -21,6 +23,11 @@ function continuity(previous: string, current: string) {
   return history;
 }
 
+async function verifyResponse(response: Awaited<ReturnType<typeof readResponse>>, scope: PostgresEvidenceScope, pin: string) {
+  if (pin !== response.digest) throw new Error("Evidence checksum mismatch");
+  return { json: response.json, report: await verifyPostgresEvidence(response.json, scope, pin) };
+}
+
 async function responseHistory(args: string[]) {
   const [, order, restFile, restPin, mcpFile, mcpPin, id, tenantId, requestId, intentId] = args;
   if (args.length !== 10 || (order !== "rest-then-mcp" && order !== "mcp-then-rest") || args.some(v => !v.trim())) {
@@ -28,13 +35,8 @@ async function responseHistory(args: string[]) {
   }
   const scope = { tenantId, requestId, intentId };
   const { rest, mcp } = await readResponsePair(restFile, mcpFile, id, postgresEvidenceMaxBytes);
-  async function verify(response: typeof rest, pinFile: string) {
-    const pin = await readPin(pinFile);
-    if (pin !== response.digest) throw new Error("Evidence checksum mismatch");
-    return { json: response.json, report: await verifyPostgresEvidence(response.json, scope, pin) };
-  }
-  const fromRest = await verify(rest, restPin);
-  const fromMcp = await verify(mcp, mcpPin);
+  const fromRest = await verifyResponse(rest, scope, await readPin(restPin));
+  const fromMcp = await verifyResponse(mcp, scope, await readPin(mcpPin));
   // Order is a caller assertion, never inferred by trying both directions.
   const [previous, current] = order === "rest-then-mcp" ? [fromRest, fromMcp] : [fromMcp, fromRest];
   const history = continuity(previous.json, current.json);
@@ -44,9 +46,39 @@ async function responseHistory(args: string[]) {
     previousDigest: previous.report.digest, previousState: previous.report.state });
 }
 
+async function responseSeries(args: string[]) {
+  const [, list, listPin, tenantId, requestId, intentId, ...files] = args;
+  if (files.length < 3 || files.length > 32 || args.some(v => !v.trim())) {
+    console.error(usage); process.exitCode = 2; return;
+  }
+  const manifest = await readEvidenceText(list, 65536);
+  const seriesDigest = await readPin(listPin);
+  if (await sha256Text(manifest) !== seriesDigest) throw new Error("Evidence checksum mismatch");
+  const series = parseResponseSeries(manifest, files.length);
+  const scope = { tenantId, requestId, intentId };
+  const captures = [];
+  let previous: Awaited<ReturnType<typeof verifyResponse>> | undefined;
+  let extensions = 0, matchingExportBytes = true;
+  for (const [index, entry] of series.entries()) {
+    const response = await readResponse(files[index], entry, postgresEvidenceMaxBytes);
+    const current = await verifyResponse(response, scope, entry.digest);
+    // Endpoint agreement alone cannot exclude a rollback in the middle.
+    const change = previous ? continuity(previous.json, current.json) : "initial";
+    if (change === "extended") extensions++;
+    if (previous && previous.json !== current.json) matchingExportBytes = false;
+    captures.push({ transport: entry.transport, digest: current.report.digest, state: current.report.state, change });
+    previous = current;
+  }
+  if (!previous) throw new Error("Missing captures");
+  print({ ...previous.report, scope: "ordered-response-series-only", seriesDigest, captures, extensions,
+    history: extensions ? "extended" : "unchanged", matchingExportBytes,
+    captureOrderVerified: false, transportAuthenticated: false, archiveCompletenessVerified: false });
+}
+
 async function main(args: string[]) {
   if (args.length === 1 && args[0] === "--help") { console.log(usage); return; }
   if (args[0] === "--response-history") return responseHistory(args);
+  if (args[0] === "--response-series") return responseSeries(args);
   const compare = args[0] === "--compare-responses";
   const paths = compare ? args.slice(4) : args.slice(1);
   if ((paths.length !== 4 && !(paths.length === 7 && paths[4] === "--previous")) || args.some(value => !value.trim())) {

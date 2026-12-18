@@ -9,6 +9,8 @@ type Report = {
   history?: string;
   suppliedOrder?: string;
   previousState?: string;
+  captures?: { state: string }[];
+  extensions?: number;
 } & (
   | { outcome: string; actualMicroUsd: number }
   | { verified: number; outcomes: Outcomes; inventoryDigest?: string; continuity?: unknown;
@@ -105,6 +107,8 @@ function explain(report: Report) {
       (report.matchingSettlementBytes ? " Settlement bytes also match." : "") + " Transport not authenticated.");
   }
   if (report.suppliedOrder) lines.push("Capture order: " + report.suppliedOrder + " (supplied, not verified).");
+  if (report.captures) lines.push("Captures: " + report.captures.length + "; extensions: " + report.extensions +
+    ". Capture order supplied, not verified. " + incomplete);
   lines.push("Issuer not authenticated. No independent provider check or current authorization.");
   return lines.join("\n");
 }

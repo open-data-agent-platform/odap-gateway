@@ -264,6 +264,43 @@ authenticates the transport, proves the supplied order or freshness, or
 verifies the provider. PostgreSQL costs remain unpriced. This mode takes
 exactly two responses; do not combine it with `--previous`.
 
+### Pinned PostgreSQL response series
+
+For **3 to 32** captures of one read, check the whole sequence in a
+single invocation. Comparing just the endpoints can miss a cancellation
+request that disappeared from an intermediate response and later returned.
+
+```sh
+node odap-evidence.cjs verify-postgresql-evidence --explain --response-series list.json list.sha256 TENANT REQUEST INTENT first-rest.json second-mcp.json third-rest.json
+```
+
+Supply the response files in capture order. The list is a compact UTF-8
+JSON array (maximum 65,536 bytes, one optional final LF or CRLF). Replace
+each placeholder below with the independently retained **inner export**
+digest, including its `sha256:` prefix. Use the original JSON type for
+each MCP request ID; here it is a string.
+
+```json
+[{"transport":"rest","digest":"FIRST"},{"transport":"mcp","id":"47","digest":"SECOND"},{"transport":"rest","digest":"THIRD"}]
+```
+
+Include both transports, in any recorded order. Do not add paths or
+other fields. Keep the SHA-256 of the **exact list bytes**, including any
+final newline, in a separate trusted record. Supply that value in
+`list.sha256` as `sha256:` followed by 64 lowercase hex digits. Rebuilding
+the list and its pin solely from the files being checked is not evidence
+of their original order or coverage.
+
+Each response must match its entry, scope and evidence rules. Each
+adjacent pair must retain the earlier history. A missing file, altered
+middle response, rollback or fork fails the entire check without a
+partial report. On success, `captures` lists the transport, inner digest,
+recorded state and change at each step. `extensions` counts transitions
+that added receipts, even when the state remained pending.
+`matchingExportBytes` compares **all** exports. The top-level state and
+digest refer to the last one. This checks only the supplied list, not
+real-world chronology, completeness, current permission or execution.
+
 ### Reproduce the client checks
 
 Reproduce locally with the repository's pinned
@@ -291,7 +328,7 @@ framing. The offline verifier runs separately on the captured replies.
 
 ### Membership changes during retrieval
 
-The same command runs 72 tests in one file. Require exit 0 with no skips.
+The same command runs 82 tests in one file. Require exit 0 with no skips.
 Restrict discovery to `tests` so archived checkouts cannot inflate the count.
 Eight cases change the exporting owner's membership in a **copy** of the
 closed local store. They cover both changes below for each export, using

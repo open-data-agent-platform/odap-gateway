@@ -88,7 +88,10 @@ The explanation summarizes the checks on the supplied records, including
 their links and recorded timing. It omits paths, identifiers and digests;
 keep the JSON private. For [paired responses](CLAIM_PARITY.md#rest-and-mcp-responses)
 it separates byte equality from history and does not authenticate capture
-order. Inventory reports cover only listed records. With `--require-settled`,
+order. For three or more captures of one PostgreSQL read, use a
+[pinned response series](CLAIM_PARITY.md#pinned-postgresql-response-series)
+to check every transition, including changes between matching endpoints.
+Inventory reports cover only listed records. With `--require-settled`,
 unmatched requests produce **REVIEW REQUIRED**, JSON with `requiresReview:
 true` and exit 1. Do not treat the presence of a report as success.
 
