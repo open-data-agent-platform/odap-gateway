@@ -98,7 +98,9 @@ JSON-RPC ID and a pin for the **inner export** independently of the responses.
 | Export | REST body | MCP JSON-RPC reply |
 | --- | --- | --- |
 | Settled delegated BigQuery job | GET `/api/control/{tenant}/settled-evidence/{intent}` | `odap_settled_evidence` |
+| Delegated BigQuery cancellation request | GET `/api/control/{tenant}/cancellation-evidence/{intent}` | `odap_cancellation_evidence` |
 | PostgreSQL read | POST `/postgresql/{tenant}/export-evidence` | `postgresql_export_evidence` |
+| PostgreSQL missing-release denial | POST `/postgresql/{tenant}/export-denial` | `postgresql_export_denial` |
 
 Supply the Gateway's compact UTF-8 JSON as emitted (one optional final
 newline), not a pretty-printed object, an SSE stream, or just the tool's
@@ -109,6 +111,7 @@ string `"47"` are different. These examples use numeric IDs:
 ```sh
 node odap-evidence.cjs verify-settled-evidence --compare-responses rest.json mcp.json 47 TENANT INTENT AUDIENCE expected.sha256
 node odap-evidence.cjs verify-postgresql-evidence --compare-responses rest.json mcp.json 18 TENANT REQUEST INTENT expected.sha256
+node odap-evidence.cjs verify-postgresql-denial --compare-responses denial-rest.json denial-mcp.json 19 TENANT ATTEMPT denial.sha256
 ```
 
 The tool checks the wrappers, equality of both export strings and digests,
@@ -117,8 +120,32 @@ and the platform's original scope, checksum and evidence rules. An exit of
 captures agree within that scope. It does not attest how either was
 obtained (`transportAuthenticated: false`), authenticate the issuer or
 prove freshness. A pending PostgreSQL read can match and remain unpriced.
-Append `--previous earlier.json earlier.sha256` to that command to check
-continuity against a retained earlier **export**, not its REST wrapper.
+Only `verify-postgresql-evidence` accepts `--previous earlier.json earlier.sha256`
+to check continuity against a retained earlier **export**, not its REST wrapper.
+
+For a missing-release denial, use the server-assigned **attempt ID**, not
+the requested read ID. The verifier checks the recorded denial and its
+creation event. It does not grant approval, verify the omitted action values,
+or prove that no execution took place elsewhere.
+
+For a cancellation request, use the first command below. To also reconcile
+a later settlement, provide a second pair of responses with its own RPC ID
+and pin:
+
+```sh
+node odap-evidence.cjs verify-cancellation-evidence --compare-responses request-rest.json request-mcp.json 46 TENANT INTENT AUDIENCE request.sha256
+
+node odap-evidence.cjs verify-cancellation-evidence --compare-responses request-rest.json request-mcp.json 46 TENANT INTENT AUDIENCE request.sha256 \
+  --settled-responses final-rest.json final-mcp.json 47 final.sha256
+```
+
+The first command reports only a recorded request. The second checks
+both pairs and their shared dispatch, including the claim and chronology.
+It reports `matchingSettlementBytes: true`, `recordedOutcome` and
+`actualMicroUsd` only after all checks pass. An invalid second pair fails
+the entire check. The request is never proof of cancellation
+(`cancellationConfirmed: false`), even when the recorded outcome is
+`cancelled`. That outcome can still incur a charge.
 
 If state changed between captures, the tool rejects the mismatch rather
 than choosing a winner. Preserve both and inspect their history. Do not

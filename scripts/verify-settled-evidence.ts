@@ -21,7 +21,7 @@ async function main(args: string[]) {
     if (args.length !== 8 || args.some(v => !v.trim())) { console.error(usage); process.exitCode = 2; return; }
     const [, rest, mcp, id, tenantId, intentId, audience, pinFile] = args;
     const scope = { tenantId, intentId, audience }, pin = await readPin(pinFile);
-    const json = await readMatchingResponses(rest, mcp, id, pin, settledEvidenceMaxBytes, scope);
+    const json = await readMatchingResponses(rest, mcp, id, pin, settledEvidenceMaxBytes, { ...scope, kind: "settled" });
     const verified = await verifySettledEvidence(json, scope, pin);
     console.log(JSON.stringify({ ...verified, ...matchingResponses }));
     return;

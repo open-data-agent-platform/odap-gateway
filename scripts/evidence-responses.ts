@@ -1,6 +1,7 @@
+import { cancellationEvidenceScope } from "../lib/cancellation-evidence";
 import { readEvidenceText } from "./evidence-input";
 
-type SettledScope = { tenantId: string; intentId: string; audience: string };
+type DelegatedScope = { kind: "settled" | "cancellation"; tenantId: string; intentId: string; audience: string };
 type Envelope = Record<string, unknown>;
 
 function invalid(): never { throw new Error("Invalid evidence response"); }
@@ -18,12 +19,16 @@ function compact(text: string): unknown {
   return parsed;
 }
 
-function unpack(value: unknown, scope?: SettledScope) {
+function unpack(value: unknown, scope?: DelegatedScope) {
   if (scope) {
     if (!fields(value, ["ok", "evidence"]) || value.ok !== true) invalid();
     const e = value.evidence;
+    const cancellation = scope.kind === "cancellation";
     if (!fields(e, ["tenantId", "intentId", "audience", "json", "digest", "source", "issuerAuthenticated",
-      "providerContacted", "executionAuthorized", "settlementAuthorized"]) ||
+      "providerContacted", "executionAuthorized", "settlementAuthorized",
+      ...(cancellation ? ["scope", "cancellationConfirmed", "cancellationAuthorized"] : [])]) ||
+      (cancellation && (e.scope !== cancellationEvidenceScope || e.cancellationConfirmed !== false ||
+        e.cancellationAuthorized !== false)) ||
       e.tenantId !== scope.tenantId || e.intentId !== scope.intentId || e.audience !== scope.audience ||
       e.source !== "stored-evidence" || e.issuerAuthenticated !== false || e.providerContacted !== false ||
       e.executionAuthorized !== false || e.settlementAuthorized !== false) invalid();
@@ -36,7 +41,7 @@ function unpack(value: unknown, scope?: SettledScope) {
 // Compare decoded export bytes, never the differently wrapped wire messages.
 // The caller must still run the platform verifier with the external pin.
 export async function readMatchingResponses(rest: string, mcp: string, id: string, pin: string,
-  maxBytes: number, scope?: SettledScope) {
+  maxBytes: number, scope?: DelegatedScope) {
   const expected = compact(id);
   if (!(Number.isSafeInteger(expected) || (typeof expected === "string" && expected.trim()))) invalid();
   const read = async (file: string, limit: number) =>

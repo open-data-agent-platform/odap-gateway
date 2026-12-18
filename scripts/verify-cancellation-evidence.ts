@@ -2,9 +2,12 @@ import { join } from "node:path";
 import { cancellationEvidenceMaxBytes, verifyCancellationEvidence } from "../lib/cancellation-evidence";
 import { settledEvidenceMaxBytes, verifySettledEvidence } from "../lib/settled-evidence";
 import { readEvidenceText } from "./evidence-input";
+import { matchingResponses, readMatchingResponses } from "./evidence-responses";
 import { loadInventory, parseInventoryFiles, readPin, readPinnedInventory, SqlInventoryBindings } from "./settled-inventory";
 
 const usage = "Usage: verify-cancellation-evidence <bundle.json> <tenant> <intent> <audience> <expected.sha256> [--settled <settled.json> <settled.sha256>]\n" +
+  "   or: verify-cancellation-evidence --compare-responses <rest.json> <mcp.json> <rpc-id-json> <tenant> <intent> <audience> <expected.sha256> " +
+  "[--settled-responses <rest.json> <mcp.json> <rpc-id-json> <settled.sha256>]\n" +
   "   or: verify-cancellation-evidence --pinned-inventory <requests.sha256> <requests.jsonl> <tenant> <request.json> ... " +
   "[--settled <sql.sha256> <sql.jsonl> <settled.json> ... [--require-settled]]\n" +
   "For continuity replace --settled and its inputs with --sql-history <sql.sha256> <sql.jsonl> <earlier.sha256> <earlier.jsonl> <settled.json> ...\n" +
@@ -120,21 +123,27 @@ async function main(args: string[]) {
     if (report.requiresReview) process.exitCode = 1;
     return;
   }
-  const paired = args.length === 8 && args[5] === "--settled";
-  if ((!paired && args.length !== 5) || args.some(value => !value.trim())) { console.error(usage); process.exitCode = 2; return; }
-  const [bundle,tenantId,intentId,audience,pinFile,,settledFile,settledPinFile] = args;
-  const scope = {tenantId,intentId,audience};
+  const compare = args[0] === "--compare-responses";
+  const paths = args.slice(compare ? 4 : 1);
+  const paired = compare ? paths.length === 9 && paths[4] === "--settled-responses"
+    : paths.length === 7 && paths[4] === "--settled";
+  if ((!paired && paths.length !== 4) || args.some(value => !value.trim())) { console.error(usage); process.exitCode = 2; return; }
+  const [tenantId, intentId, audience, pinFile, , ...settlement] = paths;
+  const scope = { tenantId, intentId, audience };
   const pin = await readPin(pinFile);
-  const json = await readEvidenceText(bundle,cancellationEvidenceMaxBytes);
+  const json = compare ? await readMatchingResponses(args[1], args[2], args[3], pin, cancellationEvidenceMaxBytes,
+    { ...scope, kind: "cancellation" }) : await readEvidenceText(args[0], cancellationEvidenceMaxBytes);
   const request = await verifyCancellationEvidence(json,scope,pin);
-  if (!paired) { console.log(JSON.stringify(request)); return; }
+  if (!paired) { console.log(JSON.stringify(compare ? { ...request, ...matchingResponses } : request)); return; }
 
-  const settledPin = await readPin(settledPinFile);
-  const settledJson = await readEvidenceText(settledFile,settledEvidenceMaxBytes);
+  const settledPin = await readPin(settlement[compare ? 3 : 1]);
+  const settledJson = compare ? await readMatchingResponses(settlement[0], settlement[1], settlement[2], settledPin,
+    settledEvidenceMaxBytes, { ...scope, kind: "settled" }) : await readEvidenceText(settlement[0], settledEvidenceMaxBytes);
   const report = await verifySettledEvidence(settledJson,scope,settledPin);
   matchDispatch(JSON.parse(json), JSON.parse(settledJson), report);
 
   console.log(JSON.stringify({consistent:true,issuerAuthenticated:false,cancellationConfirmed:false,
+    ...(compare ? { ...matchingResponses, matchingSettlementBytes: true } : {}),
     scope:"recorded-request-and-settlement-only",requestDigest:request.digest,settlementDigest:report.digest,
     recordedOutcome:report.outcome,actualMicroUsd:report.actualMicroUsd}));
 }
