@@ -158,6 +158,22 @@ describe("portable evidence verifier", () => {
     }
   });
 
+  it("checks retained request inventories without Gateway or historical bundle paths", async () => {
+    const data = canonicalControlJson(await syntheticCancellationEvidence());
+    const row = JSON.stringify(["i", "sha256:" + sha256(data), "fixture"]);
+    await writeFile(join(recipient, "request.json"), data);
+    for (const [file, bytes] of [["old", row + "\r\n"], ["current", row + "\n"]]) {
+      await writeFile(join(recipient, file), bytes);
+      await writeFile(join(recipient, file + ".pin"), "sha256:" + sha256(bytes));
+    }
+    const args = ["verify-cancellation-evidence", "--request-history", "current.pin", "current", "old.pin", "old", "t", "request.json"];
+    const result = await invoke(...args);
+    expect(JSON.parse(result.stdout)).toMatchObject({ settlements: null, cancellationConfirmed: false,
+      requestContinuity: { retained: 1, addedRequestLines: [], previousInventoryDigest: "sha256:" + sha256(row + "\r\n") } });
+    await writeFile(join(recipient, "old"), row + "\n");
+    await expect(invoke(...args)).rejects.toMatchObject({ code: 1, signal: null, stdout: "" });
+  });
+
   it("rejects missing or unknown commands without printing the supplied path", async () => {
     for (const args of [[], ["../private-file"], ["constructor"], ["--help", "extra"]]) {
       await expect(invoke(...args)).rejects.toMatchObject({

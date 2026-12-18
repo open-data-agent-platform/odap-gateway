@@ -220,6 +220,44 @@ amounts. The top-level settlement totals already include both groups.
 `--require-settled` applies to current matches only. Newly listed receipts
 are not proof of when a provider billed a job or when evidence was collected.
 
+## Retain earlier requests
+
+A current list can omit a previously unmatched request and still have a
+settlement for every remaining row. To guard against this, replace
+`--pinned-inventory` with `--request-history`. Supply the current request
+pin and list, the earlier request pin and list, the tenant, then **only
+the current request exports**. Retain each pin independently of its list.
+
+```sh
+node odap-evidence.cjs verify-cancellation-evidence --explain \
+  --request-history now.sha256 now.jsonl old.sha256 old.jsonl TENANT \
+  second.request.json first.request.json third.request.json \
+  --sql-history bills.sha256 bills.jsonl old-bills.sha256 old-bills.jsonl \
+  first.sql.json second.sql.json --require-settled
+```
+
+Every earlier request must still appear with the same intent, export
+digest and audience. Reordering, regrouping and new requests are allowed.
+An omitted or changed request fails with exit 1 and no report, even if
+the remaining requests all match. For indexed requests, replace the
+request paths with `--batches LIST ...` and/or `--earlier-batches LIST ...`
+in that order, then `--bundles DIR` containing current `N.request.json`
+files. Supply SQL batch arguments separately after the SQL pins and lists.
+
+`requestContinuity` reports the previous inventory digest, retained count
+and `addedRequestLines`. Request history works alone or with `--settled`.
+Only with **both** histories does `settlements.continuity.byRequest` split
+the current requests into `retained` and `added`. Each group lists requests
+whose matching receipt was already listed (`earlierSettlementLines`), is
+new to the SQL list (`addedSettlementLines`) or is absent (`unmatchedLines`).
+These are one-based **current request positions**, not additional charges.
+
+For example, if the old requests were first and second and the old bills
+listed only first, the command above reports newly matched retained line
+1 (second), earlier match 2 (first) and unmatched added line 3 (third).
+It prints the report but exits 1 because of `--require-settled`. The check
+compares list membership, not collection times or provider actions.
+
 ## Check a tenant snapshot
 
 Use a trusted, quiescent [standalone SQLite copy](SETTLED_EVIDENCE.md#recover-listed-receipts-from-a-sqlite-snapshot)

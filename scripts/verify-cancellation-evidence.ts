@@ -4,7 +4,7 @@ import { cancellationEvidenceMaxBytes, verifyCancellationEvidence } from "../lib
 import { settledEvidenceMaxBytes, verifySettledEvidence } from "../lib/settled-evidence";
 import { readEvidenceText } from "./evidence-input";
 import { matchingResponses, readMatchingResponses } from "./evidence-responses";
-import { loadInventory, parseInventoryFiles, readPin, readPinnedInventory, SqlInventoryBindings } from "./settled-inventory";
+import { alignInventory, loadInventory, parseInventoryFiles, readPin, readPinnedInventory, SqlInventoryBindings } from "./settled-inventory";
 
 const { args: input, print } = evidenceOutput(process.argv.slice(2));
 const usage = "Usage: verify-cancellation-evidence <bundle.json> <tenant> <intent> <audience> <expected.sha256> [--settled <settled.json> <settled.sha256>]\n" +
@@ -12,7 +12,8 @@ const usage = "Usage: verify-cancellation-evidence <bundle.json> <tenant> <inten
   "[--settled-responses <rest.json> <mcp.json> <rpc-id-json> <settled.sha256>]\n" +
   "   or: verify-cancellation-evidence --pinned-inventory <requests.sha256> <requests.jsonl> <tenant> <request.json> ... " +
   "[--settled <sql.sha256> <sql.jsonl> <settled.json> ... [--require-settled]]\n" +
-  "For continuity replace --settled and its inputs with --sql-history <sql.sha256> <sql.jsonl> <earlier.sha256> <earlier.jsonl> <settled.json> ...\n" +
+  "For request continuity replace --pinned-inventory and its inputs with --request-history <requests.sha256> <requests.jsonl> <earlier.sha256> <earlier.jsonl> <tenant> <request.json> ...\n" +
+  "For SQL continuity replace --settled and its inputs with --sql-history <sql.sha256> <sql.jsonl> <earlier.sha256> <earlier.jsonl> <settled.json> ...\n" +
   "For indexed inventories replace paths with [--batches LIST ...] [--earlier-batches OLD_LIST ... (history only)] --bundles DIR " +
   "(N.request.json or N.sql.json in current order from 1; at least one index required).";
 
@@ -59,10 +60,33 @@ function summarize(matches: Match[]) {
     totalMicroUsd: matches.length ? total.toString() : null };
 }
 
+// SQL retention and request retention are independent: a new request may
+// already have a matching bill in the earlier SQL inventory.
+function splitByRequest(retained: boolean[], matches: Match[]) {
+  const group = () => ({ earlierSettlementLines: [] as number[], addedSettlementLines: [] as number[], unmatchedLines: [] as number[] });
+  const groups = { retained: group(), added: group() };
+  const bills = new Map(matches.map(m => [m.line, m]));
+  retained.forEach((known, index) => {
+    const target = known ? groups.retained : groups.added;
+    const bill = bills.get(index + 1);
+    if (!bill) target.unmatchedLines.push(index + 1);
+    else if (bill.retained) target.earlierSettlementLines.push(index + 1);
+    else target.addedSettlementLines.push(index + 1);
+  });
+  return groups;
+}
+
 async function reconcile(tenantId: string, requests: Archive, settlements: Archive | undefined, requireSettled: boolean) {
   const { files } = requests;
-  const source = await readPinnedInventory(requests.list, requests.pin, false, Array.isArray(files) ? undefined : files.batches);
+  const indexed = Array.isArray(files) ? undefined : files;
+  const source = await readPinnedInventory(requests.list, requests.pin, false, indexed?.batches);
   if (Array.isArray(files) && files.length !== source.entries.length) throw new Error("Inventory count mismatch");
+  const previous = requests.earlier && await readPinnedInventory(requests.earlier.list, requests.earlier.pin, false, indexed?.earlierBatches);
+  const retained = previous && alignInventory(source.entries, previous.entries, false).map(Boolean);
+  const requestContinuity = previous && retained && {
+    previousInventoryDigest: previous.inventoryDigest, earlierBatches: previous.batches, retained: previous.entries.length,
+    addedRequestLines: retained.flatMap((known, index) => known ? [] : [index + 1]),
+  };
   const waiting = new Map<string, { line: number; recorded: Recorded }>();
   const contracts = new Map<string, string>();
   for (const [i, { intentId, audience, digest }] of source.entries.entries()) {
@@ -77,7 +101,7 @@ async function reconcile(tenantId: string, requests: Archive, settlements: Archi
   }
   const verifiedRequests = waiting.size;
   const common = { scope: "listed-cancellation-requests-only", verifiedRequests, requestInventoryDigest: source.inventoryDigest,
-    requestBatches: source.batches, issuerAuthenticated: false, cancellationConfirmed: false,
+    requestBatches: source.batches, requestContinuity, issuerAuthenticated: false, cancellationConfirmed: false,
     archiveCompletenessVerified: false, requireSettled };
   if (!settlements) return { ...common, settlements: null, requiresReview: false };
 
@@ -98,6 +122,7 @@ async function reconcile(tenantId: string, requests: Archive, settlements: Archi
   if (archive.previousInventoryDigest) {
     const added = matches.filter(m => !m.retained);
     continuity = { previousInventoryDigest: archive.previousInventoryDigest, earlierBatches: archive.earlierBatches,
+      byRequest: retained && splitByRequest(retained, matches),
       retained: summarize(matches.filter(m => m.retained)),
       added: { ...summarize(added), requestLines: added.map(m => m.line).sort((a,b) => a-b) } };
   }
@@ -110,12 +135,14 @@ async function reconcile(tenantId: string, requests: Archive, settlements: Archi
 
 async function main(args: string[]) {
   if (args.length === 1 && args[0] === "--help") { console.log(usage); return; }
-  if (args[0] === "--pinned-inventory") {
+  const history = args[0] === "--request-history";
+  if (args[0] === "--pinned-inventory" || history) {
     const requireSettled = args.at(-1) === "--require-settled";
     if (requireSettled) args = args.slice(0, -1);
-    const tenant = args[3];
-    const split = args.findIndex((v, i) => i >= 4 && (v === "--settled" || v === "--sql-history"));
-    const requests = parseInventory(args.slice(1, 3).concat(args.slice(4, split < 0 ? undefined : split)));
+    const tenantIndex = history ? 5 : 3;
+    const tenant = args[tenantIndex];
+    const split = args.findIndex((v, i) => i > tenantIndex && (v === "--settled" || v === "--sql-history"));
+    const requests = parseInventory(args.slice(1, tenantIndex).concat(args.slice(tenantIndex + 1, split < 0 ? undefined : split)), history);
     const settlements = split < 0 ? undefined : parseInventory(args.slice(split + 1), args[split] === "--sql-history");
     if (!tenant?.trim() || tenant.startsWith("--") || !requests || ((split >= 0 || requireSettled) && !settlements)) {
       console.error(usage); process.exitCode = 2; return;

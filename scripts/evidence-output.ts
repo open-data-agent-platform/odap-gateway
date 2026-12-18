@@ -19,6 +19,7 @@ type Report = {
   | Components
   | { cancellationConfirmed: boolean; recordedOutcome?: string; actualMicroUsd?: number }
   | { verifiedRequests: number; requiresReview: boolean;
+      requestContinuity?: { retained: number; addedRequestLines: number[] };
       settlements: null | { matched: number; outcomes: Outcomes; totalMicroUsd: string | null;
         unmatchedRequestLines: number[]; continuity?: unknown } }
   | { state: string }
@@ -47,9 +48,11 @@ const incomplete = "Only listed records checked; archive completeness not verifi
 function describe(r: Report) {
   if ("verifiedRequests" in r) {
     const s = r.settlements;
+    const requests = r.requestContinuity;
     return [
       "BigQuery cancellation requests: " + r.verifiedRequests + ". " + noConfirmation,
       requestTiming,
+      ...(requests ? ["Earlier requests: " + requests.retained + " retained; " + requests.addedRequestLines.length + " added."] : []),
       ...(s ? [
         "Settlements matched: " + s.matched + " (" + outcomes(s.outcomes) + "). Unmatched requests: " +
           s.unmatchedRequestLines.length + ".",

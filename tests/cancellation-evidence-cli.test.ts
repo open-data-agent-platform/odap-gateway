@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -75,8 +75,9 @@ async function archive(rows: Pair[], role: "request" | "sql", indexed = false) {
 }
 
 type Archive = Awaited<ReturnType<typeof archive>>;
-function history(current: Archive, previous: Archive) {
-  const lists = ["--sql-history",current.pin,current.list,previous.pin,previous.list];
+function history(current: Archive, previous: Archive, role: "request" | "sql" = "sql") {
+  const lists = ["--"+role+"-history",current.pin,current.list,previous.pin,previous.list];
+  if (role === "request") lists.push("t");
   if (!current.batches.length && !previous.batches.length) return [...lists,...current.paths];
   return [...lists,...(current.batches.length ? ["--batches",...current.batches] : []),
     ...(previous.batches.length ? ["--earlier-batches",...previous.batches] : []),"--bundles",current.folder];
@@ -189,6 +190,98 @@ describe("standalone cancellation request verifier",() => {
       }
     });
   });
+  describe("retained request inventories",() => {
+    it("refuses to clear review by omitting an unmatched request from the next list",async () => {
+      const a=await pair("cancelled","paid"), b=await pair("failed","waiting");
+      const old=await archive([a,b],"request"), next=await archive([a],"request");
+      const sql=await archive([a],"sql");
+      const strict=[...sql.args,"--require-settled"];
+      const before=await invoke(...old.args,...strict).catch(e=>e);
+      expect(before).toMatchObject({code:1,signal:null});
+      expect(JSON.parse(before.stdout).settlements.unmatchedRequestLines).toEqual([2]);
+      const current=JSON.parse((await invoke(...next.args,...strict)).stdout);
+      expect(current.requiresReview).toBe(false);
+      expect(current).not.toHaveProperty("requestContinuity");
+      await expect(invoke("--explain",...history(next,old,"request"),...strict))
+        .rejects.toMatchObject({code:1,signal:null,stdout:"",stderr:"Evidence history mismatch\n"});
+    });
+    it("partitions both histories by current request line without double counting costs",async () => {
+      const [a,b,c,d,e,f]=await Promise.all(["alpha","bravo","charlie","delta","echo","foxtrot"]
+        .map((id,i)=>pair("cancelled",id,i+1)));
+      const old=await archive([a,b,c],"request",true), next=await archive([f,b,d,c,a,e],"request");
+      const earlier=await archive([d,a],"sql"), sql=await archive([e,a,b,d],"sql",true);
+      const args=[...history(next,old,"request"),...history(sql,earlier),"--require-settled"];
+      const result=await invoke("--explain",...args).catch(e=>e);
+      expect(result).toMatchObject({code:1,signal:null});
+      expect(result.stderr).toContain("Earlier requests: 3 retained; 3 added.");
+      expect(result.stderr).toContain("Earlier SQL inventory retained.");
+      expect(result.stderr+result.stdout).not.toMatch(/alpha|bravo|charlie|delta|foxtrot|private-|odap_/);
+      const report=JSON.parse(result.stdout);
+      expect(report).toMatchObject({requiresReview:true,issuerAuthenticated:false,cancellationConfirmed:false,
+        archiveCompletenessVerified:false,requestContinuity:{retained:3,addedRequestLines:[1,3,6],
+          previousInventoryDigest:expect.stringMatching(/^sha256:/),earlierBatches:[{firstLine:1,listed:3}]},
+        settlements:{matched:4,totalMicroUsd:"12",unmatchedRequestLines:[1,4],
+          continuity:{retained:{matched:2,totalMicroUsd:"5"},added:{matched:2,totalMicroUsd:"7",requestLines:[2,6]}}}});
+      expect(report.settlements.continuity.byRequest).toEqual({
+        retained:{earlierSettlementLines:[5],addedSettlementLines:[2],unmatchedLines:[4]},
+        added:{earlierSettlementLines:[3],addedSettlementLines:[6],unmatchedLines:[1]}});
+      const one=JSON.parse((await invoke(...history(next,old,"request"),...sql.args)).stdout);
+      expect(one.requestContinuity).toEqual(report.requestContinuity);
+      expect(one.settlements).not.toHaveProperty("continuity");
+      await expect(invoke(...history(next,old,"request"),...history(earlier,sql)))
+        .rejects.toMatchObject({code:1,stdout:"",stderr:"Evidence history mismatch\n"});
+    });
+    it("clears strict review after the pending request receives a verified zero bill",async () => {
+      const a=await pair("cancelled","alpha",0), b=await pair("failed","bravo",2);
+      const old=await archive([a,b],"request"), next=await archive([b,a],"request");
+      const earlier=await archive([b],"sql"), sql=await archive([a,b],"sql");
+      const result=await invoke(...history(next,old,"request"),...history(sql,earlier),"--require-settled");
+      expect(result.stderr).toBe("");
+      expect(JSON.parse(result.stdout)).toMatchObject({requiresReview:false,requireSettled:true,
+        requestContinuity:{retained:2,addedRequestLines:[]},
+        settlements:{matched:2,unmatchedRequestLines:[],totalMicroUsd:"2",continuity:{
+          added:{matched:1,totalMicroUsd:"0"},byRequest:{retained:{addedSettlementLines:[2],unmatchedLines:[]}}}}});
+    });
+    it("accepts reordered requests across index boundaries without requiring old exports",async () => {
+      const rows=await Promise.all(Array.from({length:101},(_,i)=>pair("cancelled","r"+i)));
+      const old=await archive(rows,"request",true), next=await archive([...rows].reverse(),"request",true);
+      await rm(old.paths[0]);
+      const args=history(next,old,"request");
+      const report=JSON.parse((await invoke(...args)).stdout);
+      expect(report).toMatchObject({verifiedRequests:101,settlements:null,
+        requestContinuity:{retained:101,addedRequestLines:[],earlierBatches:[{firstLine:1,listed:100},{firstLine:101,listed:1}]}});
+      await writeFile(old.batches[1],"different");
+      await expect(invoke(...args)).rejects.toMatchObject({code:1,stdout:""});
+    },30000);
+    it.each(["requester","audience","pin","duplicate","bundle"])("withholds the report for changed %s",async fault => {
+      const a=await pair("cancelled","alpha"), b=await pair("failed","bravo");
+      const old=await archive(fault==="duplicate"?[a,a]:[a],"request");
+      if(fault==="requester") a.request.request.requestedBy="changed-owner";
+      if(fault==="audience") {
+        // Keep the export digest identical: only the independently pinned audience differs.
+        const row=JSON.parse(await readFile(old.list,"utf8"));
+        row[2]="another-app";
+        const list=JSON.stringify(row)+"\r\n";
+        await writeFile(old.list,list);
+        await writeFile(old.pin,await sha256Text(list));
+      }
+      const next=await archive([b,a],"request",true);
+      if(fault==="pin") old.pin=next.pin;
+      if(fault==="bundle") await writeFile(next.paths[1],"broken");
+      if(fault==="requester"||fault==="audience") expect(JSON.parse((await invoke(...next.args)).stdout).verifiedRequests).toBe(2);
+      const result=await invoke(...history(next,old,"request")).catch(e=>e);
+      expect(result).toMatchObject({code:1,signal:null,stdout:""});
+      if(fault==="requester"||fault==="audience") expect(result.stderr).toBe("Evidence history mismatch\n");
+      expect(result.stderr).not.toMatch(/alpha|bravo|private-|changed-owner|another-app/);
+    });
+    it("requires both pins, both lists, a tenant and a current request source",async () => {
+      const args=["--request-history","p","l","q","old","t"];
+      for(const input of [args,args.slice(0,4),[...args,"--require-settled"],[...args,"f","--require-settled"],
+        [...args,"--earlier-batches","--bundles","dir"],[...args,"f","--request-history","p","l","q","old","t","f"]]) {
+        await expect(invoke(...input)).rejects.toMatchObject({code:2,signal:null,stdout:""});
+      }
+    });
+  });
   describe("settlement continuity for a fixed request list",() => {
     it("splits retained and new matches in request order, excluding unrelated SQL in both periods",async () => {
       const a=await pair("cancelled","alpha",0), b=await pair("failed","bravo",Number.MAX_SAFE_INTEGER);
@@ -207,6 +300,7 @@ describe("standalone cancellation request verifier",() => {
             retained:{matched:1,totalMicroUsd:"0",cancelledMicroUsd:"0",chargedCancellations:0},
             added:{matched:2,requestLines:[1,4],outcomes:{failed:1,succeeded:0,cancelled:1},chargedCancellations:1,
               cancelledMicroUsd:"12",totalMicroUsd:"9007199254741003"}}}});
+      expect(report.settlements.continuity).not.toHaveProperty("byRequest");
       const strict=await invoke(...args,"--require-settled").catch(e=>e);
       expect(strict).toMatchObject({code:1,stderr:""});
       expect(JSON.parse(strict.stdout)).toEqual({...report,requiresReview:true,requireSettled:true});
