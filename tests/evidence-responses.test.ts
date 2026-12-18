@@ -90,22 +90,29 @@ beforeAll(async () => {
 }, 30000);
 afterAll(async () => { if (dir) await rm(dir, { recursive: true, force: true }); });
 
-it.each(["settled", "cancellation", "read", "denial"] as const)(
+const kinds = ["settled", "cancellation", "read", "denial"] as const;
+type Kind = typeof kinds[number];
+
+function expectDenied(kind: Kind, id: Capture["id"], status: number, rest: string, mcp: string) {
+  const delegated = kind === "settled" || kind === "cancellation";
+  const error = { ok: false, code: delegated ? "tenant_access_denied" : "postgresql_operation_unavailable" };
+  expect(status).toBe(delegated ? 403 : 409);
+  expect(JSON.parse(rest)).toEqual(error);
+  expect(JSON.parse(mcp)).toEqual({ jsonrpc: "2.0", id, result: {
+    isError: true, content: [{ type: "text", text: delegated ? JSON.stringify(error)
+      : "PostgreSQL operation unavailable; inspect the request before retrying." }]
+  } });
+}
+
+it.each(kinds)(
   "both clients with the same owner role in another tenant receive no %s export", async kind => {
     const store = openPostgresSqliteControl(join(dir, "control.db"));
     try {
       const source = { settled, cancellation, read: terminal, denial: denied }[kind];
-      const delegated = kind === "settled" || kind === "cancellation";
       const pair = await captureResponses(dir, store.db, {
         kind, resource: source.scope[1], tenant: "tenant-b", id: source.id
       });
-      const error = { ok: false, code: delegated ? "tenant_access_denied" : "postgresql_operation_unavailable" };
-      expect(pair.status).toBe(delegated ? 403 : 409);
-      expect(JSON.parse(pair.rest)).toEqual(error);
-      expect(JSON.parse(pair.mcp)).toEqual({ jsonrpc: "2.0", id: source.id, result: {
-        isError: true, content: [{ type: "text", text: delegated ? JSON.stringify(error)
-          : "PostgreSQL operation unavailable; inspect the request before retrying." }]
-      } });
+      expectDenied(kind, source.id, pair.status, pair.rest, pair.mcp);
     } finally { store.close(); }
   }, 25000);
 
@@ -144,6 +151,49 @@ async function invoke(args: string[]) {
 
 const refusal = { code: 1, signal: null, stdout: "", stderr: "Unreadable or invalid evidence input\n" };
 const matched = { consistent: true, matchingExportBytes: true, transportAuthenticated: false, issuerAuthenticated: false };
+
+describe.each(kinds)("%s access changes between client reads", kind => {
+  it.each(["inactive", "reader"])("rechecks %s membership and preserves the pinned history", async state => {
+    const source = { settled, cancellation, read: terminal, denial: denied }[kind];
+    const [tenant, resource] = source.scope;
+    const target = { kind, tenant, resource, id: source.id };
+    const principal = kind === "settled" || kind === "cancellation" ? "google:operator" : "google:owner";
+    const file = join(dir, kind + "-" + state + ".db");
+    await copyFile(join(dir, "control.db"), file);
+    const store = openPostgresSqliteControl(file);
+    async function membership(active: number, role: string) {
+      const result = await pgRun(store.db,
+        "UPDATE control_memberships SET active=?, role=? WHERE tenant_id=? AND principal_id=?",
+        [active, role, tenant, principal]);
+      expect(result.meta?.changes).toBe(1);
+    }
+    try {
+      const withdrawn = await captureResponses(dir, store.db, target, () =>
+        state === "inactive" ? membership(0, "owner") : membership(1, "reader"));
+      expect(withdrawn.status).toBe(200);
+      expect(withdrawn.rest).toBe(source.rest);
+      await expect(check({ ...source, ...withdrawn })).rejects.toMatchObject(refusal);
+      // Offline consistency of a previously retained pair does not grant another read.
+      expect(await check(source)).toMatchObject({ ...matched, digest: source.digest });
+
+      const restored = await captureResponses(dir, store.db, target, () => membership(1, "owner"));
+      if (state === "inactive" && (kind === "read" || kind === "denial")) {
+        const error = { ok: false, code: "tenant_access_denied" };
+        expect(restored.status).toBe(403);
+        expect(JSON.parse(restored.rest)).toEqual(error);
+        expect(JSON.parse(withdrawn.mcp)).toEqual(error);
+      } else {
+        expectDenied(kind, source.id, restored.status, restored.rest, withdrawn.mcp);
+      }
+      expect(restored.mcp).toBe(source.mcp);
+      await expect(check({ ...source, ...restored })).rejects.toMatchObject(refusal);
+
+      const fresh = await captureResponses(dir, store.db, target);
+      expect(fresh.status).toBe(200);
+      expect(await check({ ...source, ...fresh })).toMatchObject({ ...matched, digest: source.digest });
+    } finally { store.close(); }
+  }, 30000);
+});
 
 async function replaceExport(c: Capture, value: unknown): Promise<Capture> {
   const json = canonicalControlJson(value), pin = await sha256Text(json);

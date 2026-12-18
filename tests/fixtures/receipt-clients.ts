@@ -39,7 +39,8 @@ async function delegatedHost(db: D1Database) {
   } };
 }
 
-export async function captureResponses(root: string, db: D1Database, target: Target) {
+export async function captureResponses(root: string, db: D1Database, target: Target,
+  betweenClients?: () => Promise<void>) {
   const cwd = await mkdtemp(join(root, "clients-"));
   const delegated = target.kind === "settled" || target.kind === "cancellation";
   const cookie = await recoveryCookie(delegated ? "operator" : "owner");
@@ -86,6 +87,8 @@ export async function captureResponses(root: string, db: D1Database, target: Tar
 
   try {
     await run("rest");
+    // Only the test host may change fixture state; both clients still get SELECTs only.
+    await betweenClients?.();
     await run("mcp");
     return { rest: await readFile(join(cwd, "rest.json"), "utf8"), mcp: await readFile(join(cwd, "mcp.json"), "utf8"),
       status: Number(await readFile(join(cwd, "status"), "utf8")), id: target.id };

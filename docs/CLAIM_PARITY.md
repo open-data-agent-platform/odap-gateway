@@ -200,6 +200,26 @@ framing. The offline verifier runs separately on the captured replies.
 | PostgreSQL read pending, cancellation requested, then observed success | Three pairs, checked for continuity | HTTP 409 and MCP tool error for the final read |
 | PostgreSQL missing-release denial | One pair for the recorded attempt | HTTP 409 and MCP tool error |
 
+### Membership changes during retrieval
+
+The same command runs 46 tests. Require exit 0 with no skips. Eight cases
+change the exporting owner's membership in a **copy** of the closed local
+store. They cover both changes below for each of the four exports, using
+the final successful read for PostgreSQL read evidence.
+
+| Change in the resource tenant | BigQuery | PostgreSQL |
+| --- | --- | --- |
+| Deactivate the owner | REST 403; MCP tool error | REST 403; MCP initialization refused with HTTP 403 |
+| Change the active owner to reader | REST 403; MCP tool error | REST 409; MCP tool error |
+
+The fixture withdraws access after REST and before MCP, then restores it
+between the next two reads. Both mixed pairs must fail offline verification
+without a report. A pair saved **before** withdrawal still verifies while
+access is inactive: checking saved bytes cannot authorize a fresh read.
+After restoration a fresh pair must match the original export pin. Only
+the test host changes membership; the clients make no execution requests.
+An unexpected response, timeout or client failure fails the test.
+
 Only receipt retrieval uses these two clients. Setup and provider observations
 are synthetic, not part of a networked execution benchmark. The clients
 share a test operator and do not constitute independent external replication,

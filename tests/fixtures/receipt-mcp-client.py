@@ -48,6 +48,16 @@ def post(body, initializing, notification):
         conn.request("POST", "/postgresql/" + tenant + "/mcp-stream", body, headers)
         response = conn.getresponse()
         raw = response.read(LIMIT + 1)
+        # An inactive tenant member cannot even initialize this transport.
+        # Preserve the HTTP refusal as-is, never fabricate a JSON-RPC result.
+        if initializing and response.status == 403:
+            if (response.headers.get_content_type() != "application/json"
+                    or response.headers.get("Cache-Control") != "no-store"
+                    or raw != b'{"ok":false,"code":"tenant_access_denied"}'):
+                raise ValueError("Unexpected MCP initialization refusal")
+            with open("mcp.json", "xb") as output:
+                output.write(raw)
+            sys.exit(0)
         if response.status != (202 if notification else 200) or len(raw) > LIMIT:
             raise ValueError("Unexpected MCP HTTP status or size")
         if notification:
