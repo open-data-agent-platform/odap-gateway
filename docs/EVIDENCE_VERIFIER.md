@@ -91,6 +91,9 @@ it separates byte equality from history and does not authenticate capture
 order. For three or more captures of one PostgreSQL read, use a
 [pinned response series](CLAIM_PARITY.md#pinned-postgresql-response-series)
 to check every transition, including changes between matching endpoints.
+With an earlier list and its own trusted checksum,
+[`--series-history`](CLAIM_PARITY.md#compare-two-retained-postgresql-lists)
+also checks that no earlier capture was removed, replaced or reordered.
 Inventory reports cover only listed records. With `--require-settled`,
 unmatched requests produce **REVIEW REQUIRED**, JSON with `requiresReview:
 true` and exit 1. Do not treat the presence of a report as success.

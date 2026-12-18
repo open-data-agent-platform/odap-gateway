@@ -623,6 +623,86 @@ describe("pinned PostgreSQL response series", () => {
       await expect(invoke(wrong)).rejects.toMatchObject({ code: 2, signal: null, stdout: "" });
     }
   });
+
+  describe("retained PostgreSQL series", () => {
+    async function compare(current: string[], earlier: unknown, ending = "\r\n") {
+      const text = JSON.stringify(earlier) + ending;
+      const pin = await sha256Text(text);
+      const args = [tool, terminal.command, "--series-history", current[3], current[4],
+        await save(text), await save(pin), ...current.slice(5)];
+      return { args, pin };
+    }
+
+    it("distinguishes appended captures from new receipts and explains without identifiers", async () => {
+      const { args: current, rows, pin: seriesDigest } = await series([pending, requested, terminal, terminal, terminal]);
+      const { args, pin } = await compare(current, rows.slice(0, 3));
+      const report = await invoke(args);
+      expect(report).toMatchObject({ seriesDigest, extensions: 2, history: "extended",
+        seriesContinuity: { previousSeriesDigest: pin, retainedCaptures: 3, appendedCaptures: 2 },
+        transportAuthenticated: false, archiveCompletenessVerified: false, captureOrderVerified: false });
+      expect(report.captures).toHaveLength(5);
+      expect((await invoke(current)).seriesContinuity).toBeUndefined();
+      args.splice(2, 0, "--explain");
+      const { stdout, stderr } = await runVerifier(args);
+      expect(JSON.parse(stdout)).toEqual(report);
+      expect(stderr).toContain("Earlier list: 3 captures retained; 2 appended.");
+      expect(stderr).not.toMatch(/tenant-a|sha256:|pg-pending|[0-9a-f]{8}-[0-9a-f]{4}/);
+    });
+
+    it("accepts equal entries under separate byte pins including different field order", async () => {
+      const { args, rows, pin } = await series([pending, pending, pending], "mcp");
+      const earlier = rows.map(({ digest, ...entry }) => ({ digest, ...entry }));
+      const retained = await compare(args, earlier);
+      expect(retained.pin).not.toBe(pin);
+      expect(await invoke(retained.args)).toMatchObject({ history: "unchanged", seriesDigest: pin,
+        seriesContinuity: { previousSeriesDigest: retained.pin, retainedCaptures: 3, appendedCaptures: 0 } });
+    });
+
+    it("rejects truncation and a dropped middle capture even with valid endpoints", async () => {
+      const old = await series([pending, requested, terminal, terminal]);
+      const shorter = await series([pending, requested, terminal]);
+      const replaced = await series([pending, terminal, terminal, terminal]);
+      for (const current of [shorter, replaced]) {
+        await invoke(current.args);
+        await expect(invoke((await compare(current.args, old.rows)).args)).rejects.toMatchObject(mismatch);
+      }
+    });
+
+    it("preserves transport, typed MCP id and position even when every export is identical", async () => {
+      const { args, rows } = await series([terminal, terminal, terminal, terminal]);
+      for (const earlier of [[rows[1], rows[0], rows[2]], [rows[0], { ...rows[1], id: 47 }, rows[2]],
+        [rows[0], { ...rows[1], id: "48" }, rows[2]]]) {
+        await expect(invoke((await compare(args, earlier)).args)).rejects.toMatchObject(mismatch);
+      }
+    });
+
+    it("checks both independent pins and validates the old list even if its checksum matches", async () => {
+      const { args, rows } = await series([pending, requested, terminal, terminal]);
+      const retained = await compare(args, rows.slice(0, 3));
+      for (const index of [4, 6]) {
+        const wrong = [...retained.args];
+        wrong[index] = await save("sha256:" + "0".repeat(64));
+        await expect(invoke(wrong)).rejects.toMatchObject(checksum);
+      }
+      for (const bad of [rows.slice(0, 2), [{ ...rows[0], path: "unused" }, ...rows.slice(1)]]) {
+        await expect(invoke((await compare(args, bad)).args)).rejects.toMatchObject(refusal);
+      }
+    });
+
+    it("still verifies retained files, the boundary transition and the suffix before reporting", async () => {
+      const good = await series([pending, requested, requested, terminal]);
+      const { args } = await compare(good.args, good.rows.slice(0, 3));
+      args[10] = args[12];
+      await expect(invoke(args)).rejects.toMatchObject(checksum);
+      for (const items of [[pending, requested, pending, terminal], [pending, requested, requested, pending],
+        [pending, requested, requested, terminal, requested]]) {
+        const current = await series(items);
+        const retained = await compare(current.args, current.rows.slice(0, 3));
+        retained.args.splice(2, 0, "--explain");
+        await expect(runVerifier(retained.args)).rejects.toMatchObject(mismatch);
+      }
+    });
+  });
 });
 
 describe("BigQuery cancellation request and optional settlement", () => {

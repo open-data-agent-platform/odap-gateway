@@ -9,7 +9,8 @@ const { args: input, print } = evidenceOutput(process.argv.slice(2));
 const usage = "Usage: verify-postgresql-evidence <bundle.json> <tenant> <request> <intent> <expected.sha256> [--previous <previous.json> <previous.sha256>]\n" +
   "   or: verify-postgresql-evidence --compare-responses <rest.json> <mcp.json> <rpc-id-json> <tenant> <request> <intent> <expected.sha256> [--previous <previous.json> <previous.sha256>]\n" +
   "   or: verify-postgresql-evidence --response-history <rest-then-mcp|mcp-then-rest> <rest.json> <rest.sha256> <mcp.json> <mcp.sha256> <rpc-id-json> <tenant> <request> <intent>\n" +
-  "   or: verify-postgresql-evidence --response-series <list.json> <list.sha256> <tenant> <request> <intent> <response1> <response2> <response3> [...]";
+  "   or: verify-postgresql-evidence --response-series <list.json> <list.sha256> <tenant> <request> <intent> <response1> <response2> <response3> [...]\n" +
+  "   or: verify-postgresql-evidence --series-history <list.json> <list.sha256> <earlier.json> <earlier.sha256> <tenant> <request> <intent> <response1> <response2> <response3> [...]";
 
 async function readPin(path: string) {
   const pin = (await readEvidenceText(path, 128)).replace(/\r?\n$/, "");
@@ -46,15 +47,35 @@ async function responseHistory(args: string[]) {
     previousDigest: previous.report.digest, previousState: previous.report.state });
 }
 
+async function pinnedSeries(list: string, pinFile: string) {
+  const manifest = await readEvidenceText(list, 65536);
+  const digest = await readPin(pinFile);
+  if (await sha256Text(manifest) !== digest) throw new Error("Evidence checksum mismatch");
+  return { digest, entries: parseResponseSeries(manifest) };
+}
+
+async function retainedPrefix(series: ReturnType<typeof parseResponseSeries>, list: string, pinFile: string) {
+  const { entries, digest } = await pinnedSeries(list, pinFile);
+  // Different list encodings are allowed, but not a change of client or RPC ID type.
+  const retained = entries.every((entry, i) => {
+    const current = series[i];
+    return current && entry.digest === current.digest && (entry.transport === "rest"
+      ? current.transport === "rest" : current.transport === "mcp" && current.id === entry.id);
+  });
+  if (!retained) throw new Error("Evidence history mismatch");
+  return { previousSeriesDigest: digest, retainedCaptures: entries.length, appendedCaptures: series.length - entries.length };
+}
+
 async function responseSeries(args: string[]) {
-  const [, list, listPin, tenantId, requestId, intentId, ...files] = args;
+  const [mode, list, listPin, ...paths] = args;
+  const compare = mode === "--series-history";
+  const [tenantId, requestId, intentId, ...files] = compare ? paths.slice(2) : paths;
   if (files.length < 3 || files.length > 32 || args.some(v => !v.trim())) {
     console.error(usage); process.exitCode = 2; return;
   }
-  const manifest = await readEvidenceText(list, 65536);
-  const seriesDigest = await readPin(listPin);
-  if (await sha256Text(manifest) !== seriesDigest) throw new Error("Evidence checksum mismatch");
-  const series = parseResponseSeries(manifest, files.length);
+  const { entries: series, digest: seriesDigest } = await pinnedSeries(list, listPin);
+  if (series.length !== files.length) throw new Error("Invalid evidence response");
+  const seriesContinuity = compare ? await retainedPrefix(series, paths[0], paths[1]) : undefined;
   const scope = { tenantId, requestId, intentId };
   const captures = [];
   let previous: Awaited<ReturnType<typeof verifyResponse>> | undefined;
@@ -71,6 +92,7 @@ async function responseSeries(args: string[]) {
   }
   if (!previous) throw new Error("Missing captures");
   print({ ...previous.report, scope: "ordered-response-series-only", seriesDigest, captures, extensions,
+    ...(seriesContinuity ? { seriesContinuity } : {}),
     history: extensions ? "extended" : "unchanged", matchingExportBytes,
     captureOrderVerified: false, transportAuthenticated: false, archiveCompletenessVerified: false });
 }
@@ -78,7 +100,7 @@ async function responseSeries(args: string[]) {
 async function main(args: string[]) {
   if (args.length === 1 && args[0] === "--help") { console.log(usage); return; }
   if (args[0] === "--response-history") return responseHistory(args);
-  if (args[0] === "--response-series") return responseSeries(args);
+  if (args[0] === "--response-series" || args[0] === "--series-history") return responseSeries(args);
   const compare = args[0] === "--compare-responses";
   const paths = compare ? args.slice(4) : args.slice(1);
   if ((paths.length !== 4 && !(paths.length === 7 && paths[4] === "--previous")) || args.some(value => !value.trim())) {

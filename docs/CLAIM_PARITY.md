@@ -301,6 +301,36 @@ that added receipts, even when the state remained pending.
 digest refer to the last one. This checks only the supplied list, not
 real-world chronology, completeness, current permission or execution.
 
+### Compare two retained PostgreSQL lists
+
+When a later delivery is meant to include earlier captures, checking
+each list separately can miss a deletion. For example, both
+`pending, cancellation requested, succeeded` and
+`pending, succeeded, succeeded` can pass alone. The second list cannot
+replace the first one in an append-only record.
+
+```sh
+node odap-evidence.cjs verify-postgresql-evidence --explain --series-history current.json current.sha256 earlier.json earlier.sha256 TENANT REQUEST INTENT first-rest.json second-mcp.json third-rest.json fourth-mcp.json
+```
+
+Supply the **current list first**, then the earlier list, each with its
+own independently retained checksum. Both follow the 3 to 32 capture
+rules above. Supply the response files for the **whole current list**
+once, not just the additions. The verifier checks each list's exact
+bytes against its pin, then compares entries by position. The current
+list must begin with every earlier transport, typed MCP ID and inner
+export digest. Object key order and the optional final line ending
+can differ between lists. The full response and transition checks
+still apply, including across the boundary.
+
+On success, `seriesContinuity` gives the earlier list digest
+(`previousSeriesDigest`), `retainedCaptures` and `appendedCaptures`.
+Repeating the same list is valid and appends zero captures. An extra
+capture need not contain new receipts: `extensions` counts changes in
+receipt history across the whole current list. This comparison does
+not authenticate the responses or establish that the earlier list was
+complete. A single-list check omits `seriesContinuity`.
+
 ### Reproduce the client checks
 
 Reproduce locally with the repository's pinned
@@ -328,7 +358,7 @@ framing. The offline verifier runs separately on the captured replies.
 
 ### Membership changes during retrieval
 
-The same command runs 82 tests in one file. Require exit 0 with no skips.
+The same command runs 88 tests in one file. Require exit 0 with no skips.
 Restrict discovery to `tests` so archived checkouts cannot inflate the count.
 Eight cases change the exporting owner's membership in a **copy** of the
 closed local store. They cover both changes below for each export, using

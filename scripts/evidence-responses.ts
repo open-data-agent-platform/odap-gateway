@@ -47,9 +47,9 @@ function rpcId(value: unknown): string | number {
 }
 
 // The independently pinned list describes the expected captures, never file paths.
-export function parseResponseSeries(text: string, count: number) {
+export function parseResponseSeries(text: string) {
   const entries = compact(text.replace(/\r?\n$/, ""));
-  if (!Array.isArray(entries) || entries.length !== count || count < 3 || count > 32) invalid();
+  if (!Array.isArray(entries) || entries.length < 3 || entries.length > 32) invalid();
   const series = entries.map((item: unknown): Capture & { digest: string } => {
     if (fields(item, ["transport", "digest"]) && item.transport === "rest" && typeof item.digest === "string") {
       return { transport: "rest", digest: item.digest };

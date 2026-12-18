@@ -11,6 +11,7 @@ type Report = {
   previousState?: string;
   captures?: { state: string }[];
   extensions?: number;
+  seriesContinuity?: { retainedCaptures: number; appendedCaptures: number };
 } & (
   | { outcome: string; actualMicroUsd: number }
   | { verified: number; outcomes: Outcomes; inventoryDigest?: string; continuity?: unknown;
@@ -109,6 +110,10 @@ function explain(report: Report) {
   if (report.suppliedOrder) lines.push("Capture order: " + report.suppliedOrder + " (supplied, not verified).");
   if (report.captures) lines.push("Captures: " + report.captures.length + "; extensions: " + report.extensions +
     ". Capture order supplied, not verified. " + incomplete);
+  if (report.seriesContinuity) {
+    const { retainedCaptures, appendedCaptures } = report.seriesContinuity;
+    lines.push("Earlier list: " + retainedCaptures + " captures retained; " + appendedCaptures + " appended.");
+  }
   lines.push("Issuer not authenticated. No independent provider check or current authorization.");
   return lines.join("\n");
 }
