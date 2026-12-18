@@ -202,7 +202,7 @@ framing. The offline verifier runs separately on the captured replies.
 
 ### Membership changes during retrieval
 
-The same command runs 64 tests in one file. Require exit 0 with no skips.
+The same command runs 72 tests in one file. Require exit 0 with no skips.
 Restrict discovery to `tests` so archived checkouts cannot inflate the count.
 Eight cases change the exporting owner's membership in a **copy** of the
 closed local store. They cover both changes below for each export, using
@@ -266,6 +266,26 @@ export separately and verify continuity with the earlier record.
 The test uses local SQLite backups and read-only export handlers. It checks
 that each reread leaves the claim, cancellation, outcome and receipt counts
 unchanged, along with recorded BigQuery spend.
+
+### Interrupted transfers
+
+Eight more cases interrupt the response **before archiving**. They use
+the same local handlers and clients, once halfway through a response and
+once with all JSON present but the transport incomplete.
+
+| Export | REST | MCP |
+| --- | --- | --- |
+| Settled BigQuery job | Short HTTP body | Missing stdio bytes or final newline |
+| Completed PostgreSQL read | Short HTTP body | Short HTTP body or missing SSE event boundary |
+
+For the HTTP ending case the declared body includes a trailing newline
+that never arrives. For the SSE ending case HTTP is complete but the event
+is not. Even parseable JSON must not become a stored response. The client
+must exit cleanly and leave only the transport name and exact byte count,
+not an export. A timeout, signal or diagnostic fails the test. A new client
+then reads only that export and verifies it with the intact peer response
+and the original pin. These are controlled local interruptions, not tests
+of cloud network reliability.
 
 Only receipt retrieval uses these two clients. Setup and provider observations
 are synthetic, not part of a networked execution benchmark. The clients

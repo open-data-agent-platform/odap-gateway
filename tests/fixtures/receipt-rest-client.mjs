@@ -25,10 +25,18 @@ const [response] = await reply;
 if (response.headers["cache-control"] !== "no-store") throw new Error("Missing cache policy");
 const chunks = [];
 let size = 0;
-for await (const chunk of response) {
-  if ((size += chunk.length) > 1048576) throw new Error("Oversized receipt response");
-  chunks.push(chunk);
+try {
+  for await (const chunk of response) {
+    if ((size += chunk.length) > 1048576) throw new Error("Oversized receipt response");
+    chunks.push(chunk);
+  }
+} catch (error) {
+  if (error.code !== "ECONNRESET" || !response.aborted || response.complete) throw error;
 }
-if (!response.complete) throw new Error("Incomplete receipt response");
-writeFileSync("rest.json", Buffer.concat(chunks), { flag: "wx" });
-writeFileSync("status", String(response.statusCode), { flag: "wx" });
+if (response.complete) {
+  writeFileSync("rest.json", Buffer.concat(chunks), { flag: "wx" });
+  writeFileSync("status", String(response.statusCode), { flag: "wx" });
+} else {
+  if (!size || !(size < Number(response.headers["content-length"]))) throw new Error("Unexpected receipt interruption");
+  writeFileSync("incomplete", "http:" + size, { flag: "wx" });
+}

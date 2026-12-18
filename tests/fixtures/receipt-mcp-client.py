@@ -10,6 +10,15 @@ stdio = kind in ("settled", "cancellation")
 version = "2025-06-18" if stdio else "2025-11-25"
 
 
+def incomplete(transport, raw):
+    # Record only the observed byte count. Never save a partial frame as evidence.
+    if not 0 < len(raw) <= LIMIT:
+        raise ValueError("Invalid partial response size")
+    with open("incomplete", "xb") as output:
+        output.write(f"{transport}:{len(raw)}".encode("ascii"))
+    sys.exit(0)
+
+
 def exchange(method, params, rpc_id=None):
     message = {"jsonrpc": "2.0", "method": method, "params": params}
     if rpc_id is not None:
@@ -22,7 +31,7 @@ def exchange(method, params, rpc_id=None):
             return
         raw = sys.stdin.buffer.readline(LIMIT + 1)
         if not raw.endswith(b"\n"):
-            raise ValueError("Incomplete MCP response")
+            incomplete("stdio", raw)
         raw = raw[:-1]
     else:
         raw = post(encoded, method == "initialize", rpc_id is None)
@@ -48,6 +57,9 @@ def post(body, initializing, notification):
         conn.request("POST", "/postgresql/" + tenant + "/mcp-stream", body, headers)
         response = conn.getresponse()
         raw = response.read(LIMIT + 1)
+        # A bounded read may stop at EOF with bytes still owed by Content-Length.
+        if response.length not in (None, 0):
+            incomplete("http", raw)
         # An inactive tenant member cannot even initialize this transport.
         # Preserve the HTTP refusal as-is, never fabricate a JSON-RPC result.
         if initializing and response.status == 403:
@@ -67,6 +79,8 @@ def post(body, initializing, notification):
             return raw
         if media == "text/event-stream":
             # The fixture expects one event, not a general-purpose SSE stream.
+            if not raw.endswith((b"\n\n", b"\r\n\r\n")):
+                incomplete("sse", raw)
             data = [line[5:].removeprefix(b" ") for line in raw.splitlines() if line.startswith(b"data:")]
             if len(data) == 1:
                 return data[0]

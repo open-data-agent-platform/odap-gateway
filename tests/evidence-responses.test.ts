@@ -14,7 +14,7 @@ import { exportPostgresDenialEvidence } from "../lib/postgresql-denial-evidence-
 import { exportPostgresEvidence } from "../lib/postgresql-evidence-export";
 import { exportSettledEvidence } from "../lib/settled-evidence-export";
 import { action, digest, preparePostgresRevenue } from "./fixtures/claim-parity";
-import { captureResponses, recaptureResponse } from "./fixtures/receipt-clients";
+import { captureResponses, interruptResponse, recaptureResponse } from "./fixtures/receipt-clients";
 import { installedDelegationFixture } from "./fixtures/delegation";
 import { pgAccess, pgRun } from "./fixtures/postgresql-control";
 import { initializePostgresLocalFixture } from "./fixtures/postgresql-local-store";
@@ -341,6 +341,23 @@ describe.each(["rest", "mcp"] as const)("%s archive interruption", lost => {
     const fresh = await reread(later, "read", lost === "rest" ? "mcp" : "rest", true);
     expect(await check(fresh, requested)).toMatchObject({ ...matched, history: "extended",
       previousDigest: requested.digest, digest: terminal.digest, state: "succeeded" });
+  }, 25000);
+});
+
+describe.each(["rest", "mcp"] as const)("%s transfer interruption", client => {
+  it.each([
+    ["settled", "body"], ["settled", "ending"], ["read", "body"], ["read", "ending"]
+  ] as const)("discards an incomplete %s %s and accepts a fresh export", async (kind, at) => {
+    const source = kind === "settled" ? settled : terminal;
+    const [tenant, resource] = source.scope;
+    const store = openPostgresSqliteControl(join(dir, "control.db"));
+    try {
+      const transport = await interruptResponse(dir, store.db, { kind, tenant, resource, id: source.id }, client, at);
+      expect(transport).toBe(client === "rest" ? "http" : kind === "settled" ? "stdio" : at === "ending" ? "sse" : "http");
+    } finally { store.close(); }
+    const recovered = await reread({ ...source, [client]: "" }, kind, client, true);
+    expect(recovered[client]).toBe(source[client]);
+    expect(await check(recovered)).toMatchObject({ ...matched, digest: source.digest });
   }, 25000);
 });
 
