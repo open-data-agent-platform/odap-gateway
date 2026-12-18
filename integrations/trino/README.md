@@ -44,21 +44,38 @@ from integrations.trino.ledger import ProbeLedger
 
 ledger = ProbeLedger.create(Path("cohort.db"), "tenant-a", "cluster-a")
 saved = (ledger.path, ledger.tenant_id, ledger.cluster_id, ledger.ledger_id)
-initial = ledger.checkpoint_sha256()  # Retain separately at creation.
+initial = ledger.checkpoint_sha256()
+host = {"pin": initial}  # Single-threaded example only, NOT durable storage.
+
+
+def retain(previous, current):
+    if host["pin"] != previous:
+        return False
+    host["pin"] = current
+    return True
+
 
 # Synthetic only. The real host supplies its own decision and transport.
 def deny(tenant, cluster, intent, trace, user):
     return "denied"
 
+
 def never_send(sql, headers):
     raise AssertionError("denied probes must not send")
 
+
 status = ProbeLedger(*saved).probe_once(
-    "intent-1", "trace-1", "actor-1", deny, never_send, expected_checkpoint=initial
+    "intent-1",
+    "trace-1",
+    "actor-1",
+    deny,
+    never_send,
+    expected_checkpoint=host["pin"],
+    retain_checkpoint=retain,
 )
 assert status.state == "denied" and not status.replayed
-# Single writer in this example. Retain the new state after the known denial.
-after_denial = ledger.checkpoint_sha256()
+after_denial = host["pin"]
+assert after_denial != initial
 client_bytes = ledger.client_bytes(expected_checkpoint=after_denial)
 ```
 
@@ -107,6 +124,39 @@ the host saved a new checkpoint. It does not make external storage or dispatch
 atomic, protect against an untrusted writer or prevent transport retries.
 Do not use network filesystems or multiple ledgers as a distributed lock.
 No cluster credentials are needed for the tests.
+
+### Confirming each commit before proceeding
+
+To gate dispatch on external retention, pass **both** keywords as in the
+example. Replace the in-memory dictionary with an independent durable store.
+For this ledger, atomically replace `previous` with `current` only if the
+stored value still equals `previous`. Return the boolean `True` only after
+durable confirmation. Do not retry a failed comparison with a new value.
+Serialize writers and use the same mode for the whole cohort. Omitting
+`retain_checkpoint` does not enable this behavior; explicitly passing a
+non-callable or omitting the required prior pin is an error.
+
+The callback receives two digests, not the SQL, actor or result. It runs
+outside the SQLite transaction, after commit. The ledger rechecks the
+committed state after confirmation and before recording a reply. A denial
+needs one confirmation. Admission needs one **before** sending and another
+after storing the reply, even for a missing ID. Replays do not advance the
+store. Any return other than `True` raises `RetentionUnconfirmed`; exceptions
+from retention propagate, including timeouts. Neither undoes a local commit.
+
+On an uncertain write, stop the cohort. Reopen the original ledger and
+read the last trusted pin from the independent store. Inspect the **same**
+intent with that pin and callbacks that raise if called. Never dispatch to
+test recovery.
+
+| Observation | Action |
+| --- | --- |
+| No trusted pin or `StaleCheckpoint` | Quarantine both histories for independent reconciliation. Do not refresh from SQLite, replay unchecked or export. |
+| Confirmed claim only (`unresolved`) | No resend. The original invocation may still be in flight. New guarded intents and batch export raise `IncompleteLedger`. Preserve the file and reconcile independently. |
+| Confirmed denial or reply | An exact replay returns the saved state. Export only the complete batch with the independent pin. A reply alone does not establish query success. |
+
+These checks do not couple SQLite, host storage and Trino in one transaction.
+There is no automatic repair, expiry or administrative override.
 
 ## Inputs
 

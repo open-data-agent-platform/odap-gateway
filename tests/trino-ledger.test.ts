@@ -390,3 +390,186 @@ rejects(ValueError, lambda: ledger.probe_once("new","next","user",unexpected,une
         expected_checkpoint=pin))
 `);
 });
+
+const host = `
+from trino.ledger import RetentionUnconfirmed
+from contextlib import closing
+def retained():
+    with closing(sqlite3.connect("host.db")) as db:
+        return db.execute("SELECT pin FROM host").fetchone()[0]
+def advance(before, after):
+    assert before != after and after == ledger.checkpoint_sha256()
+    with closing(sqlite3.connect("host.db")) as db, db:
+        return db.execute("UPDATE host SET pin=? WHERE pin=?", (after,before)).rowcount == 1
+def guarded(decide=unexpected, submit=unexpected, retain=unexpected):
+    return ledger.probe_once("intent","trace","user",decide,submit,
+        expected_checkpoint=retained(), retain_checkpoint=retain)
+`;
+const setup = host + `
+initial = ledger.checkpoint_sha256()
+with closing(sqlite3.connect("host.db")) as db, db:
+    db.execute("CREATE TABLE host (pin TEXT NOT NULL)")
+    db.execute("INSERT INTO host VALUES (?)", (initial,))
+`;
+
+it.each(["recorded", "missing-id", "denied"])("retains exactly the committed %s transitions", state => {
+  exercise(setup + `
+pins = [initial]
+def retain(before, after):
+    assert pins[-1] == before
+    # A different writer can take the lock during retention.
+    with closing(sqlite3.connect(path, timeout=0)) as db:
+        db.execute("BEGIN IMMEDIATE")
+    pins.append(after)
+    return advance(before, after)
+def submit(sql, headers):
+    assert retained() == pins[1] == ledger.checkpoint_sha256()
+    rejects(IncompleteLedger, lambda: ledger.client_bytes(expected_checkpoint=retained()))
+    reply = send(sql, headers)
+    if "${state}" == "missing-id":
+        raise TimeoutError()
+    return reply
+deny = "${state}" == "denied"
+status = guarded((lambda *_:"denied") if deny else admit, unexpected if deny else submit, retain)
+assert not status.replayed and status.state == "${state}"
+assert len(set(pins)) == len(pins) == (2 if deny else 3)
+assert retained() == pins[-1] == ledger.checkpoint_sha256()
+assert guarded().replayed
+row = json.loads(ledger.client_bytes(expected_checkpoint=retained()))["attempts"][0]
+assert row["calls"] == int(not deny)
+assert row["queryId"] == ("query" if "${state}" == "recorded" else None)
+assert not Path("calls").exists() if deny else Path("calls").read_text() == "1"
+`);
+});
+
+it.each([
+  ["claim", "before"], ["claim", "after"], ["reply", "before"], ["reply", "after"],
+])("recovers a lost %s acknowledgement %s external retention without resending", (phase, when) => {
+  exercise(setup + `
+def interrupted(before, after):
+    if (before == initial) == ${phase === "claim" ? "True" : "False"}:
+        if "${when}" == "after":
+            assert advance(before, after)
+        raise TimeoutError("synthetic retention timeout")
+    return advance(before, after)
+rejects(TimeoutError, lambda: guarded(admit, send, interrupted))
+snapshot = path.read_bytes()
+pin = retained()
+recovered = child(${JSON.stringify(host)} + """
+export = lambda: ledger.client_bytes(expected_checkpoint=retained())
+if "${when}" == "before":
+    rejects(StaleCheckpoint, guarded)
+    rejects(StaleCheckpoint, export)
+    rejects(StaleCheckpoint, lambda: ledger.probe_once("new","next","user",unexpected,unexpected,
+        expected_checkpoint=retained(), retain_checkpoint=unexpected))
+    print(json.dumps("stale"))
+else:
+    status = guarded()
+    assert status.replayed
+    if "${phase}" == "claim":
+        rejects(IncompleteLedger, export)
+        rejects(IncompleteLedger, lambda: ledger.probe_once("new","next","user",unexpected,unexpected,
+            expected_checkpoint=retained(), retain_checkpoint=unexpected))
+    else:
+        assert json.loads(export())["attempts"][0]["queryId"] == "query"
+    print(json.dumps(status.state))
+""")
+assert recovered == "${when === "before" ? "stale" : phase === "claim" ? "unresolved" : "recorded"}"
+assert path.read_bytes() == snapshot and retained() == pin
+assert (ledger.checkpoint_sha256() == pin) == (recovered != "stale")
+assert ${phase === "claim" ? 'not Path("calls").exists()' : 'Path("calls").read_text() == "1"'}
+`);
+});
+
+it("requires a valid prior pin and a positive acknowledgement before dispatch", () => {
+  exercise(setup + `
+for options in [{}, {"expected_checkpoint":None}, {"expected_checkpoint":"bad"}]:
+    rejects(ValueError, lambda: ledger.probe_once("intent","trace","user",unexpected,unexpected,
+        retain_checkpoint=unexpected, **options))
+for bad in (None, False, "callback"):
+    rejects(ValueError, lambda: guarded(retain=bad))
+assert ledger.checkpoint_sha256() == initial
+for n, ack in enumerate((False, None, 1, "yes")):
+    other = ProbeLedger.create(Path(str(n)+".db"), "tenant", "cluster")
+    pin = other.checkpoint_sha256()
+    rejects(RetentionUnconfirmed, lambda: other.probe_once("intent","trace","user",admit,unexpected,
+        expected_checkpoint=pin, retain_checkpoint=lambda *_:ack))
+    rejects(StaleCheckpoint, lambda: other.client_bytes(expected_checkpoint=pin))
+    assert run(other, unexpected, unexpected).state == "unresolved"
+`);
+});
+
+it("blocks a competing process while the confirmed sender is in flight", () => {
+  exercise(setup + `
+def submit(sql, headers):
+    assert child(${JSON.stringify(host)} + """
+pin = retained()
+assert guarded().state == "unresolved"
+rejects(IncompleteLedger, lambda: ledger.probe_once("other","second","user",unexpected,unexpected,
+    expected_checkpoint=pin, retain_checkpoint=unexpected))
+assert retained() == ledger.checkpoint_sha256() == pin
+print(json.dumps("blocked"))
+""") == "blocked"
+    return send(sql, headers)
+assert guarded(admit, submit, advance).state == "recorded"
+assert ledger.probe_once("other","second","user",lambda *_:"denied",unexpected,
+    expected_checkpoint=retained(), retain_checkpoint=advance).state == "denied"
+assert len(json.loads(ledger.client_bytes(expected_checkpoint=retained()))["attempts"]) == 2
+assert Path("calls").read_text() == "1"
+`);
+});
+
+it.each(["claim", "reply"])("does not advance the host for a failed local %s commit", phase => {
+  exercise(setup + `
+from unittest.mock import patch
+connect = sqlite3.connect
+class Abort(sqlite3.Connection):
+    def commit(self):
+        if self.total_changes and self.execute("SELECT count(*) FROM replies").fetchone()[0] == ${phase === "claim" ? 0 : 1}:
+            raise sqlite3.OperationalError("synthetic commit failure")
+        super().commit()
+with patch.object(sqlite3, "connect", lambda *a, **kw: connect(*a, **kw, factory=Abort)
+        if isinstance(a[0], str) and a[0].startswith("file:") else connect(*a, **kw)):
+    rejects(sqlite3.OperationalError, lambda: guarded(admit, send, advance))
+assert retained() == ledger.checkpoint_sha256()
+rejects(IncompleteLedger, lambda: ledger.client_bytes(expected_checkpoint=retained()))
+if "${phase}" == "claim":
+    assert retained() == initial and not Path("calls").exists()
+else:
+    assert retained() != initial and guarded().state == "unresolved"
+    assert Path("calls").read_text() == "1"
+`);
+});
+
+it("stops on a host compare-and-set conflict without overwriting the retained value", () => {
+  exercise(setup + `
+def conflict(before, after):
+    assert advance(before, after)
+    return advance(before, after)
+rejects(RetentionUnconfirmed, lambda: guarded(admit, unexpected, conflict))
+assert retained() != initial and guarded().state == "unresolved"
+assert not Path("calls").exists()
+`);
+});
+
+it.each(["claim", "send", "reply"])("does not adopt unrelated ledger changes during %s", phase => {
+  exercise(setup + `
+def change():
+    ledger.probe_once("other","second","user",lambda *_:"denied",unexpected)
+def retain(before, after):
+    assert advance(before, after)
+    if ("claim" if before == initial else "reply") == "${phase}":
+        change()
+    return True
+def submit(sql, headers):
+    response = send(sql, headers)
+    if "${phase}" == "send":
+        change()
+    return response
+rejects(StaleCheckpoint, lambda: guarded(admit, submit, retain))
+rejects(StaleCheckpoint, guarded)
+rejects(StaleCheckpoint, lambda: ledger.client_bytes(expected_checkpoint=retained()))
+assert run(ledger, unexpected, unexpected).state == "${phase === "reply" ? "recorded" : "unresolved"}"
+assert ${phase === "claim" ? 'not Path("calls").exists()' : 'Path("calls").read_text() == "1"'}
+`);
+});

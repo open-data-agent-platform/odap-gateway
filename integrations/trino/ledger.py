@@ -33,11 +33,15 @@ _TABLES = (
 
 
 class IncompleteLedger(Exception):
-    """An empty ledger or an unknown callback count cannot form a v1 batch."""
+    """An empty batch cannot be exported; unknown calls require reconciliation."""
 
 
 class StaleCheckpoint(Exception):
     """The independently retained checkpoint does not match this snapshot."""
+
+
+class RetentionUnconfirmed(Exception):
+    """The host did not positively acknowledge a committed checkpoint."""
 
 
 @dataclass(frozen=True)
@@ -121,6 +125,16 @@ class ProbeLedger:
         with self._transaction(write=False) as db:
             return self._digest(self._rows(db, _UNCHECKED))
 
+    def _confirm(
+        self, retain: Callable[[str, str], bool], previous: str, current: str
+    ) -> None:
+        # No host I/O under the writer lock. Only offer the exact committed
+        # transition, not a fresh digest that could include another writer.
+        if retain(previous, current) is not True:
+            raise RetentionUnconfirmed()
+        with self._transaction(write=False) as db:
+            self._rows(db, current)
+
     def probe_once(
         self,
         intent_id: str,
@@ -130,13 +144,23 @@ class ProbeLedger:
         submit: Callable[[str, dict[str, str]], object],
         *,
         expected_checkpoint: object = _UNCHECKED,
+        retain_checkpoint: object = _UNCHECKED,
     ) -> ProbeStatus:
-        """Claim once, commit, then invoke the trusted sender outside the lock."""
+        """Optionally require host compare-and-set(previous, current) after each commit."""
         require(all(alias(x) for x in (intent_id, trace_token, user)))
         require(callable(decide) and callable(submit))
+        retain: Callable[[str, str], bool] | None = None
+        if retain_checkpoint is not _UNCHECKED:
+            if not callable(retain_checkpoint) or type(expected_checkpoint) is not str:
+                raise ValueError("retention requires a callback and checkpoint")
+            retain = retain_checkpoint
+            previous = expected_checkpoint
         with self._transaction() as db:
-            if expected_checkpoint is not _UNCHECKED:
+            rows = (
                 self._rows(db, expected_checkpoint)
+                if expected_checkpoint is not _UNCHECKED
+                else []
+            )
             prior = db.execute(
                 """SELECT c.intent,c.trace,c.subject,c.decision,r.intent,r.query_id
                    FROM claims c LEFT JOIN replies r ON r.intent=c.intent
@@ -150,6 +174,11 @@ class ProbeLedger:
                 _, _, _, decision, returned, query_id = prior[0]
                 return ProbeStatus(_state(decision, returned, query_id), True)
 
+            if retain is not None and any(
+                decision == "admitted" and returned is None
+                for _, _, _, decision, returned, _ in rows
+            ):
+                raise IncompleteLedger()
             require(
                 db.execute("SELECT count(*) FROM claims").fetchone()[0] < _MAX_ATTEMPTS
             )
@@ -161,7 +190,11 @@ class ProbeLedger:
                 "INSERT INTO claims VALUES (?,?,?,?)",
                 (intent_id, trace_token, user, decision),
             )
+            if retain is not None:
+                claimed = self._digest(self._rows(db, _UNCHECKED))
 
+        if retain is not None:
+            self._confirm(retain, previous, claimed)
         if decision == "denied":
             return ProbeStatus("denied", False)
 
@@ -169,12 +202,18 @@ class ProbeLedger:
         # the claim. A NULL query ID is different from a missing reply row.
         row = record_probe(intent_id, trace_token, user, decision, submit)
         with self._transaction() as db:
+            if retain is not None:
+                self._rows(db, claimed)
             saved = db.execute(
                 """INSERT INTO replies SELECT intent,? FROM claims
                    WHERE intent=? AND trace=? AND subject=? AND decision='admitted'""",
                 (row["queryId"], intent_id, trace_token, user),
             )
             require(saved.rowcount == 1)
+            if retain is not None:
+                replied = self._digest(self._rows(db, _UNCHECKED))
+        if retain is not None:
+            self._confirm(retain, claimed, replied)
         return ProbeStatus(_state(decision, intent_id, row["queryId"]), False)
 
     def client_bytes(self, *, expected_checkpoint: object = _UNCHECKED) -> bytes:
