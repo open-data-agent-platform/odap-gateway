@@ -40,10 +40,10 @@ async function delegatedHost(db: D1Database) {
 }
 
 export async function captureResponses(root: string, db: D1Database, target: Target,
-  betweenClients?: () => Promise<void>) {
+  options: { betweenClients?: () => Promise<void>; alternateOwner?: boolean } = {}) {
   const cwd = await mkdtemp(join(root, "clients-"));
   const delegated = target.kind === "settled" || target.kind === "cancellation";
-  const cookie = await recoveryCookie(delegated ? "operator" : "owner");
+  const cookie = await recoveryCookie(options.alternateOwner ? "other-owner" : delegated ? "operator" : "owner");
   let contacted = false, unexpectedStatement = false;
   const reads: D1Database = { prepare(sql) {
     if (!sql.startsWith("SELECT ")) {
@@ -88,7 +88,7 @@ export async function captureResponses(root: string, db: D1Database, target: Tar
   try {
     await run("rest");
     // Only the test host may change fixture state; both clients still get SELECTs only.
-    await betweenClients?.();
+    await options.betweenClients?.();
     await run("mcp");
     return { rest: await readFile(join(cwd, "rest.json"), "utf8"), mcp: await readFile(join(cwd, "mcp.json"), "utf8"),
       status: Number(await readFile(join(cwd, "status"), "utf8")), id: target.id };

@@ -22,7 +22,7 @@ the exact version) and Python 3.12 on PATH:
 
 ```sh
 npm ci
-node node_modules/vitest/vitest.mjs run --environment node --pool=forks --maxWorkers=1 tests/claim-parity.test.ts --reporter=json --outputFile=claim-parity.json
+node node_modules/vitest/vitest.mjs run --dir tests --environment node --pool=forks --maxWorkers=1 tests/claim-parity.test.ts --reporter=json --outputFile=claim-parity.json
 ```
 
 Require process exit 0 and 28 passed tests with none skipped. Inspect the
@@ -57,7 +57,7 @@ live service behavior, third-party reproduction, or protocol certification.
 Run the companion history suite from the same checkout:
 
 ```sh
-node node_modules/vitest/vitest.mjs run --environment node --pool=forks --maxWorkers=1 tests/receipt-continuity.test.ts --reporter=json --outputFile=receipt-continuity.json
+node node_modules/vitest/vitest.mjs run --dir tests --environment node --pool=forks --maxWorkers=1 tests/receipt-continuity.test.ts --reporter=json --outputFile=receipt-continuity.json
 ```
 
 Require exit 0 and four passing cases without skips. Each case closes a
@@ -182,7 +182,7 @@ Node runtime, installed dependencies, Python 3.12 (standard library only)
 and permission to bind ephemeral loopback ports:
 
 ```sh
-node node_modules/vitest/vitest.mjs run --environment node --pool=forks --maxWorkers=1 tests/evidence-responses.test.ts
+node node_modules/vitest/vitest.mjs run --dir tests --environment node --pool=forks --maxWorkers=1 tests/evidence-responses.test.ts
 ```
 
 The regression runs separate Node REST and Python MCP clients against
@@ -202,9 +202,10 @@ framing. The offline verifier runs separately on the captured replies.
 
 ### Membership changes during retrieval
 
-The same command runs 46 tests. Require exit 0 with no skips. Eight cases
-change the exporting owner's membership in a **copy** of the closed local
-store. They cover both changes below for each of the four exports, using
+The same command runs 54 tests in one file. Require exit 0 with no skips.
+Restrict discovery to `tests` so archived checkouts cannot inflate the count.
+Eight cases change the exporting owner's membership in a **copy** of the
+closed local store. They cover both changes below for each export, using
 the final successful read for PostgreSQL read evidence.
 
 | Change in the resource tenant | BigQuery | PostgreSQL |
@@ -219,6 +220,25 @@ access is inactive: checking saved bytes cannot authorize a fresh read.
 After restoration a fresh pair must match the original export pin. Only
 the test host changes membership; the clients make no execution requests.
 An unexpected response, timeout or client failure fails the test.
+
+### Historical attribution after departure
+
+Eight more cases deactivate the original requester before either client
+reads the history. For each export, one case keeps the original exporter;
+the other uses a different active owner in the same tenant and deactivates
+the original exporter between REST and MCP. The two clients must agree:
+
+| Historical evidence | Original exporter | Another owner in the same tenant |
+| --- | --- | --- |
+| BigQuery cancellation request or settlement | Unchanged | Unchanged |
+| PostgreSQL completed read | Unchanged | REST 409 and MCP tool error |
+| PostgreSQL missing-release denial | Unchanged | Unchanged |
+
+The PostgreSQL read belongs to a named source owner. Another owner cannot
+inherit that binding, even after the named owner leaves. A missing-release
+denial has no source owner. Every successful pair must reproduce the
+original responses byte for byte, preserve the recorded actors and verify
+against the pre-departure digest. A refusal must yield no offline report.
 
 Only receipt retrieval uses these two clients. Setup and provider observations
 are synthetic, not part of a networked execution benchmark. The clients

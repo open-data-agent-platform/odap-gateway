@@ -152,15 +152,19 @@ async function invoke(args: string[]) {
 const refusal = { code: 1, signal: null, stdout: "", stderr: "Unreadable or invalid evidence input\n" };
 const matched = { consistent: true, matchingExportBytes: true, transportAuthenticated: false, issuerAuthenticated: false };
 
+async function copiedStore(name: string) {
+  const file = join(dir, name + ".db");
+  await copyFile(join(dir, "control.db"), file);
+  return openPostgresSqliteControl(file);
+}
+
 describe.each(kinds)("%s access changes between client reads", kind => {
   it.each(["inactive", "reader"])("rechecks %s membership and preserves the pinned history", async state => {
     const source = { settled, cancellation, read: terminal, denial: denied }[kind];
     const [tenant, resource] = source.scope;
     const target = { kind, tenant, resource, id: source.id };
     const principal = kind === "settled" || kind === "cancellation" ? "google:operator" : "google:owner";
-    const file = join(dir, kind + "-" + state + ".db");
-    await copyFile(join(dir, "control.db"), file);
-    const store = openPostgresSqliteControl(file);
+    const store = await copiedStore(kind + "-" + state);
     async function membership(active: number, role: string) {
       const result = await pgRun(store.db,
         "UPDATE control_memberships SET active=?, role=? WHERE tenant_id=? AND principal_id=?",
@@ -168,15 +172,16 @@ describe.each(kinds)("%s access changes between client reads", kind => {
       expect(result.meta?.changes).toBe(1);
     }
     try {
-      const withdrawn = await captureResponses(dir, store.db, target, () =>
-        state === "inactive" ? membership(0, "owner") : membership(1, "reader"));
+      const withdrawn = await captureResponses(dir, store.db, target, {
+        betweenClients: () => state === "inactive" ? membership(0, "owner") : membership(1, "reader")
+      });
       expect(withdrawn.status).toBe(200);
       expect(withdrawn.rest).toBe(source.rest);
       await expect(check({ ...source, ...withdrawn })).rejects.toMatchObject(refusal);
       // Offline consistency of a previously retained pair does not grant another read.
       expect(await check(source)).toMatchObject({ ...matched, digest: source.digest });
 
-      const restored = await captureResponses(dir, store.db, target, () => membership(1, "owner"));
+      const restored = await captureResponses(dir, store.db, target, { betweenClients: () => membership(1, "owner") });
       if (state === "inactive" && (kind === "read" || kind === "denial")) {
         const error = { ok: false, code: "tenant_access_denied" };
         expect(restored.status).toBe(403);
@@ -191,6 +196,55 @@ describe.each(kinds)("%s access changes between client reads", kind => {
       const fresh = await captureResponses(dir, store.db, target);
       expect(fresh.status).toBe(200);
       expect(await check({ ...source, ...fresh })).toMatchObject({ ...matched, digest: source.digest });
+    } finally { store.close(); }
+  }, 30000);
+});
+
+describe.each(kinds)("%s historical attribution", kind => {
+  it.each(["original", "alternate"])("checks the %s exporter after requester departure", async exporter => {
+    const source = { settled, cancellation, read: terminal, denial: denied }[kind];
+    const [tenant, resource] = source.scope;
+    const target = { kind, tenant, resource, id: source.id };
+    const alternateOwner = exporter === "alternate";
+    const delegated = kind === "settled" || kind === "cancellation";
+    const store = await copiedStore(kind + "-" + exporter);
+    const { db } = store;
+    async function deactivate(principal: string) {
+      const result = await pgRun(db,
+        "UPDATE control_memberships SET active=0 WHERE tenant_id=? AND principal_id=? AND active=1",
+        [tenant, principal]);
+      expect(result.meta?.changes).toBe(1);
+    }
+    try {
+      await deactivate("google:reader");
+      if (alternateOwner && delegated) {
+        await pgRun(db, "INSERT INTO control_memberships VALUES('t','google:other-owner','owner',1)");
+      }
+      if (alternateOwner) {
+        expect(await db.prepare("SELECT role, active FROM control_memberships WHERE tenant_id=? AND principal_id=?")
+          .bind(tenant, "google:other-owner").first()).toEqual({ role: "owner", active: 1 });
+      }
+      // The alternate reads on both sides of the original exporter's departure.
+      // In particular, a second tenant owner never inherits a source binding.
+      const pair = await captureResponses(dir, db, target, {
+        alternateOwner,
+        betweenClients: alternateOwner ? () => deactivate(delegated ? "google:operator" : "google:owner") : undefined
+      });
+      if (alternateOwner && kind === "read") {
+        expectDenied(kind, source.id, pair.status, pair.rest, pair.mcp);
+        await expect(check({ ...source, ...pair })).rejects.toMatchObject(refusal);
+        return;
+      }
+      expect(pair.status).toBe(200);
+      expect(pair.rest).toBe(source.rest);
+      expect(pair.mcp).toBe(source.mcp);
+      expect(await check({ ...source, ...pair })).toMatchObject({ ...matched, digest: source.digest });
+      expect(JSON.parse(source.json)).toMatchObject({
+        settled: { intent: { principalId: "google:reader" }, job: { claimedBy: "google:operator" } },
+        cancellation: { claim: { claimedBy: "google:operator" }, request: { requestedBy: "google:operator" } },
+        read: { claim: { principalId: "google:reader" }, cancellation: { requestedBy: "google:reader" } },
+        denial: { denial: { principalId: "google:reader" }, creationEvent: { actor: "google:reader" } }
+      }[kind]);
     } finally { store.close(); }
   }, 30000);
 });
