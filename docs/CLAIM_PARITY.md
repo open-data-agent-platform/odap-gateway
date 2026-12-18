@@ -147,10 +147,37 @@ the entire check. The request is never proof of cancellation
 (`cancellationConfirmed: false`), even when the recorded outcome is
 `cancelled`. That outcome can still incur a charge.
 
-If state changed between captures, the tool rejects the mismatch rather
-than choosing a winner. Preserve both and inspect their history. Do not
-retry the original execution. Exit 1 means the inputs could not be verified;
-exit 2 means invalid usage. Reproduce locally with the repository's pinned
+If the export changed between captures, `--compare-responses` rejects the
+mismatch. Preserve both captures. Do not retry the original execution.
+Exit 1 means the inputs could not be verified; exit 2 means invalid usage.
+
+### Ordered PostgreSQL responses
+
+When two clients read the same PostgreSQL execution at different times,
+use `--response-history` with the capture order recorded independently.
+Keep the REST file and its inner-export pin first, then the MCP file and
+its own pin, **regardless of order**. Use only the command that matches
+your capture record, not whichever succeeds:
+
+```sh
+# REST captured first
+node odap-evidence.cjs verify-postgresql-evidence --response-history rest-then-mcp rest.json rest.sha256 mcp.json mcp.sha256 18 TENANT REQUEST INTENT
+# MCP captured first
+node odap-evidence.cjs verify-postgresql-evidence --response-history mcp-then-rest rest.json rest.sha256 mcp.json mcp.sha256 18 TENANT REQUEST INTENT
+```
+
+Both exports must pass verification for the same scope. The later record
+must preserve the earlier history. A rollback or conflicting record fails.
+`history: extended` can coexist with `matchingExportBytes: false` and the
+same pending state: a cancellation request adds a record without confirming
+cancellation. An identical pair reports `history: unchanged`. Neither result
+authenticates the transport, proves the supplied order or freshness, or
+verifies the provider. PostgreSQL costs remain unpriced. This mode takes
+exactly two responses; do not combine it with `--previous`.
+
+### Reproduce the client checks
+
+Reproduce locally with the repository's pinned
 Node runtime, installed dependencies, Python 3.12 (standard library only)
 and permission to bind ephemeral loopback ports:
 
@@ -170,7 +197,7 @@ framing. The offline verifier runs separately on the captured replies.
 | Evidence read | Matching responses | Same owner in another tenant |
 | --- | --- | --- |
 | BigQuery cancellation request and final settlement | Two pairs for one dispatch | HTTP 403 and MCP tool error for each |
-| PostgreSQL read before and after observation | Two pairs, checked for continuity | HTTP 409 and MCP tool error for the final read |
+| PostgreSQL read pending, cancellation requested, then observed success | Three pairs, checked for continuity | HTTP 409 and MCP tool error for the final read |
 | PostgreSQL missing-release denial | One pair for the recorded attempt | HTTP 409 and MCP tool error |
 
 Only receipt retrieval uses these two clients. Setup and provider observations

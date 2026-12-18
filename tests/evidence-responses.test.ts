@@ -9,7 +9,7 @@ import { exportCancellationEvidence } from "../lib/cancellation-evidence-export"
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
 import type { D1Database } from "../lib/d1";
 import { requestDelegatedCancellation } from "../lib/delegated-cancellation";
-import { claimPostgresRead, observePostgresRead, requestPostgresRead } from "../lib/postgresql-control";
+import { cancelPostgresRead, claimPostgresRead, observePostgresRead, requestPostgresRead } from "../lib/postgresql-control";
 import { exportPostgresDenialEvidence } from "../lib/postgresql-denial-evidence-export";
 import { exportPostgresEvidence } from "../lib/postgresql-evidence-export";
 import { exportSettledEvidence } from "../lib/settled-evidence-export";
@@ -24,7 +24,7 @@ const exec = promisify(execFile);
 const tool = "odap-evidence.cjs";
 let dir: string, recipient: string;
 type Capture = { command: string; rest: string; mcp: string; scope: string[]; id: string | number; json: string; digest: string };
-let cancellation: Capture, settled: Capture, pending: Capture, terminal: Capture, denied: Capture;
+let cancellation: Capture, settled: Capture, pending: Capture, requested: Capture, terminal: Capture, denied: Capture;
 
 async function bigQuery(db: D1Database) {
   const f = await installedDelegationFixture(db);
@@ -81,9 +81,11 @@ beforeAll(async () => {
     expect(JSON.parse(denied.json).denial.actionDigest).toBe(digest);
     expect(await claimPostgresRead(pgAccess(db), row, "intent")).toBe(true);
     pending = await postgres(db);
+    expect(await cancelPostgresRead(pgAccess(db), "request")).toMatchObject({ cancellationConfirmed: false });
+    requested = await postgres(db);
     expect(await observePostgresRead(pgAccess(db), "request", "intent", "succeeded")).toBe(true);
     terminal = await postgres(db);
-    for (const capture of [settled, pending, terminal]) expect(JSON.parse(capture.json).contract.actionDigest).toBe(digest);
+    for (const capture of [settled, pending, requested, terminal]) expect(JSON.parse(capture.json).contract.actionDigest).toBe(digest);
   } finally { store.close(); }
 }, 30000);
 afterAll(async () => { if (dir) await rm(dir, { recursive: true, force: true }); });
@@ -107,17 +109,28 @@ it.each(["settled", "cancellation", "read", "denial"] as const)(
     } finally { store.close(); }
   }, 25000);
 
+async function save(value: string) {
+  const id = crypto.randomUUID();
+  await writeFile(join(recipient, id), value);
+  return id;
+}
+
 async function check(c: Capture, linked?: Capture) {
-  const save = async (value: string) => {
-    const id = crypto.randomUUID();
-    await writeFile(join(recipient, id), value);
-    return id;
-  };
   const args = [tool, c.command, "--compare-responses", await save(c.rest), await save(c.mcp),
     JSON.stringify(c.id), ...c.scope, await save(c.digest + "\n")];
   if (linked && c.command === "verify-cancellation-evidence") {
     args.push("--settled-responses", await save(linked.rest), await save(linked.mcp), JSON.stringify(linked.id), await save(linked.digest));
   } else if (linked) args.push("--previous", await save(linked.json), await save(linked.digest));
+  return invoke(args);
+}
+
+async function history(rest: Capture, mcp: Capture, order: "rest-then-mcp" | "mcp-then-rest") {
+  return invoke([tool, "verify-postgresql-evidence", "--response-history", order,
+    await save(rest.rest), await save(rest.digest), await save(mcp.mcp), await save(mcp.digest),
+    JSON.stringify(mcp.id), ...rest.scope]);
+}
+
+async function invoke(args: string[]) {
   const { stdout, stderr } = await exec(process.execPath, [
     "--permission", "--allow-fs-read=" + recipient, "--no-global-search-paths", ...args
   ], { cwd: recipient, env: { NODE_ENV: "test", SystemRoot: process.env.SystemRoot }, timeout: 10000 });
@@ -192,6 +205,8 @@ it("checks the delegated audience and does not accept a claimed execution permis
 
 it("rejects different snapshots, but accepts a matched extension and rejects rollback", async () => {
   expect(await check(pending)).toMatchObject({ ...matched, state: "observation-required" });
+  expect(await check(requested, pending)).toMatchObject({ ...matched, state: "observation-required",
+    history: "extended", previousDigest: pending.digest, digest: requested.digest, cancellationConfirmed: false });
   await expect(check({ ...pending, mcp: terminal.mcp })).rejects.toMatchObject(refusal);
   expect(await check(terminal, pending)).toMatchObject({ ...matched, history: "extended", previousDigest: pending.digest });
   await expect(check(pending, terminal)).rejects.toMatchObject({ ...refusal, stderr: "Evidence history mismatch\n" });
@@ -200,6 +215,70 @@ it("rejects different snapshots, but accepts a matched extension and rejects rol
 it("checks the expected PostgreSQL request ID, not just the transport correlation ID", async () => {
   await expect(check({ ...terminal, scope: ["tenant-a", "other", "intent"] })).rejects.toMatchObject({
     ...refusal, stderr: "Evidence scope mismatch\n"
+  });
+});
+
+describe("ordered PostgreSQL captures", () => {
+  const extended = { consistent: true, history: "extended", matchingExportBytes: false,
+    scope: "ordered-response-history-only", transportAuthenticated: false, captureOrderVerified: false,
+    authorizationGranted: false, issuerAuthenticated: false, providerVerified: false,
+    cancellationConfirmed: false, monetaryCost: "unpriced" };
+  const mismatch = { ...refusal, stderr: "Evidence history mismatch\n" };
+  const checksum = { ...refusal, stderr: "Evidence checksum mismatch\n" };
+
+  it("follows REST to MCP to REST even when a request adds a receipt without changing state", async () => {
+    expect(await history(pending, requested, "rest-then-mcp")).toMatchObject({ ...extended,
+      suppliedOrder: "rest-then-mcp", previousDigest: pending.digest, digest: requested.digest,
+      previousState: "observation-required", state: "observation-required" });
+    expect(await history(terminal, requested, "mcp-then-rest")).toMatchObject({ ...extended,
+      suppliedOrder: "mcp-then-rest", previousDigest: requested.digest, digest: terminal.digest,
+      previousState: "observation-required", state: "succeeded" });
+    await expect(check({ ...pending, mcp: requested.mcp })).rejects.toMatchObject(refusal);
+  });
+
+  it("never guesses the opposite order on a rollback", async () => {
+    await expect(history(pending, requested, "mcp-then-rest")).rejects.toMatchObject(mismatch);
+    await expect(history(terminal, requested, "rest-then-mcp")).rejects.toMatchObject(mismatch);
+  });
+
+  it("distinguishes byte equality from an unchanged receipt set", async () => {
+    expect(await history(terminal, terminal, "mcp-then-rest")).toMatchObject({
+      history: "unchanged", matchingExportBytes: true, previousDigest: terminal.digest, digest: terminal.digest });
+    const value = JSON.parse(terminal.json);
+    value.receipts.reverse();
+    const reordered = await replaceExport(terminal, value);
+    expect(await history(terminal, reordered, "rest-then-mcp")).toMatchObject({
+      history: "unchanged", matchingExportBytes: false, previousDigest: terminal.digest, digest: reordered.digest });
+    await expect(check({ ...terminal, mcp: reordered.mcp })).rejects.toMatchObject(refusal);
+  });
+
+  it("checks each pin against the wrapper and recomputes each inner checksum", async () => {
+    await expect(history({ ...pending, digest: terminal.digest }, terminal, "rest-then-mcp")).rejects.toMatchObject(checksum);
+    await expect(history(pending, { ...terminal, digest: pending.digest }, "rest-then-mcp")).rejects.toMatchObject(checksum);
+    const rest = JSON.parse(pending.rest), rpc = JSON.parse(terminal.mcp);
+    rest.result.json = requested.json;
+    await expect(history({ ...pending, rest: JSON.stringify(rest) }, terminal, "rest-then-mcp")).rejects.toMatchObject(checksum);
+    rpc.result.content[0].text = JSON.stringify({ json: requested.json, digest: terminal.digest });
+    await expect(history(pending, { ...terminal, mcp: JSON.stringify(rpc) }, "rest-then-mcp")).rejects.toMatchObject(checksum);
+  });
+
+  it("requires the typed RPC ID and the same verified scope on each side", async () => {
+    await expect(history(pending, { ...terminal, id: Number(terminal.id) }, "rest-then-mcp")).rejects.toMatchObject(refusal);
+    const scopeError = { ...refusal, stderr: "Evidence scope mismatch\n" };
+    await expect(history({ ...pending, scope: ["tenant-b", "request", "intent"] }, terminal, "rest-then-mcp"))
+      .rejects.toMatchObject(scopeError);
+    const value = JSON.parse(terminal.json);
+    value.requestId = "another";
+    await expect(history(pending, await replaceExport(terminal, value), "rest-then-mcp")).rejects.toMatchObject(scopeError);
+  });
+
+  it("rejects independently consistent but divergent source records in either order", async () => {
+    const value = JSON.parse(terminal.json);
+    value.source.connectionDigest = "sha256:" + "e".repeat(64);
+    const other = await replaceExport(terminal, value);
+    expect(await check(other)).toMatchObject(matched);
+    await expect(history(terminal, other, "rest-then-mcp")).rejects.toMatchObject(mismatch);
+    await expect(history(terminal, other, "mcp-then-rest")).rejects.toMatchObject(mismatch);
   });
 });
 

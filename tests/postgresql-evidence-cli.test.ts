@@ -58,6 +58,13 @@ describe("standalone PostgreSQL evidence verifier", () => {
     data.receipts.push(cancel);
     await expect(compare(await save("backdated"), uncertain)).rejects.toMatchObject(mismatch);
   }, 30000);
+  it("requires an explicit capture order and complete pin pair without mixing history modes", async () => {
+    const args = ["--response-history", "rest-then-mcp", "rest", pin, "mcp", pin, "47", "tenant-a", "request", "intent"];
+    for (const input of [args.slice(0, 1).concat("auto", args.slice(2)), args.filter((_, i) => i !== 5),
+      args.map((value, i) => i === 3 ? "" : value), [...args, "--previous", file, pin]]) {
+      await expect(invoke(...input)).rejects.toMatchObject({ code: 2, signal: null, stdout: "", stderr: expect.stringMatching(/^Usage:/) });
+    }
+  });
   it("runs detached with an independently retained checksum", async () => {
     const result = await invoke(file, "tenant-a", "request", "intent", pin);
     expect(result.stderr).toBe(""); expect(JSON.parse(result.stdout)).toMatchObject({ consistent: true,

@@ -38,9 +38,9 @@ function unpack(value: unknown, scope?: DelegatedScope) {
   return value;
 }
 
-// Compare decoded export bytes, never the differently wrapped wire messages.
-// The caller must still run the platform verifier with the external pin.
-export async function readMatchingResponses(rest: string, mcp: string, id: string, pin: string,
+// Decode wrappers only. Each inner export still needs an external pin and
+// platform verification before it can be used as evidence.
+export async function readResponsePair(rest: string, mcp: string, id: string,
   maxBytes: number, scope?: DelegatedScope) {
   const expected = compact(id);
   if (!(Number.isSafeInteger(expected) || (typeof expected === "string" && expected.trim()))) invalid();
@@ -58,7 +58,18 @@ export async function readMatchingResponses(rest: string, mcp: string, id: strin
   const [block] = rpc.result.content;
   if (!fields(block, ["type", "text"]) || block.type !== "text" || typeof block.text !== "string") invalid();
   const right = unpack(compact(block.text), scope);
-  if (typeof left.json !== "string" || left.json !== right.json || left.digest !== right.digest) invalid();
+  if (typeof left.json !== "string" || typeof right.json !== "string" ||
+      typeof left.digest !== "string" || typeof right.digest !== "string") invalid();
+  return {
+    rest: { json: left.json, digest: left.digest },
+    mcp: { json: right.json, digest: right.digest },
+  };
+}
+
+export async function readMatchingResponses(rest: string, mcp: string, id: string, pin: string,
+  maxBytes: number, scope?: DelegatedScope) {
+  const { rest: left, mcp: right } = await readResponsePair(rest, mcp, id, maxBytes, scope);
+  if (left.json !== right.json || left.digest !== right.digest) invalid();
   if (left.digest !== pin) throw new Error("Evidence checksum mismatch");
   return left.json;
 }
