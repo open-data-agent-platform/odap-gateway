@@ -762,9 +762,21 @@ inside a configuration resolver.
    approval), and `releaseRetired` for the bound release. For example, a
    revoked, unused contract still has query state `not-submitted`. The
    effective expiry is `expires_at` for sessions and `expiresAt` for Agents.
-   Expiry, stops and retirement do not rewrite the recorded contract state.
-   Even `authorized` is not permission to dispatch. Signed recovery still
-   requires a current delegation, key, membership and unexpired scope.
+   Two additional fields describe the snapshot at inspection time:
+
+   - `sourceCurrent`: the **original** source version is still the active
+     head in this tenant, within its validity window, with an active owner.
+     A replacement can make this false while the contract still reads
+     `authorized`. This is a catalog check, not a live database probe.
+   - `expiryReached`: the control database clock has reached or passed the
+     earlier of approval and delegation expiry. It is null before approval.
+     After expiry, an authorized session can still inspect the history.
+     Signed Agent inspection requires a current delegation, key, membership
+     and unexpired scope, so an expired Agent gets no snapshot.
+
+   These fields do not grant permission to dispatch. A source change,
+   expiry, stop or retirement does not rewrite the recorded contract state
+   or settle an outstanding receipt.
 
 3. `execute` resolves the bound host, preflights PostgreSQL, then atomically checks
    current tenant membership, source, owner, release, expiry, stop markers, contract

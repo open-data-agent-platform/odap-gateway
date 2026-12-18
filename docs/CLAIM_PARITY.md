@@ -60,7 +60,7 @@ Run the request path separately from the final claim suite:
 node node_modules/vitest/vitest.mjs run --dir tests --environment node --pool=forks --maxWorkers=1 tests/postgresql-request-parity.test.ts
 ```
 
-Expect exit 0 and 20 passing tests. Eight cover two submission directions
+Expect exit 0 and 28 passing tests. Eight cover two submission directions
 (REST to MCP review and MCP to REST review), two MCP negotiation modes and
 two outcomes. The clients use the loopback HTTP host and distinct synthetic
 reader and owner identities. The owner's expected action is fixed before
@@ -71,7 +71,17 @@ submission, not taken from the server's reply.
 | 2026, followed by a 2025 retry under the same ID | Original action retained. Wrong requester and year refused. One matching approval and contract despite a repeat approval. Prepared values bind tenant-a and 2026. |
 | 2025, reviewed as 2026 | Request retained with its own digest. No approval or contract, and dispatch preparation refused. |
 
-The other 12 cover an interrupted owner stop after approval, in both
+Eight more check how both clients see an unused approval after restarting
+the host and reopening the store. Both changes leave the request
+`not-submitted`, with no attempts or receipts. Both block fresh preparation
+and a claim using the previously prepared request.
+
+| Change before restart | Contract state | `sourceCurrent` | `expiryReached` |
+| --- | --- | --- | --- |
+| Replace the source in tenant-a while tenant-b still uses the original revision ID | `authorized` | false | false |
+| Revoke the contract without changing the source | `revoked` | true | false |
+
+The remaining 12 cover an interrupted owner stop after approval, in both
 directions and both MCP modes. The test injects a storage error before the
 stop insert or after it commits. REST returns a 409 or MCP returns a tool
 error. After restarting the host and reopening the store, the other client

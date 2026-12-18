@@ -25,11 +25,15 @@ export function postgresControlCases(getDb: () => D1Database) {
     const atExpiry = { prepare: (sql: string) => db().prepare(sql.replaceAll("'now'",
       "(SELECT expires_at FROM postgresql_read_approvals WHERE tenant_id='tenant-a' AND request_id='request')")) };
     expect(await grants(atExpiry)).toEqual({ grants: [], nextAfterRequestId: null });
+    expect(await inspectPostgresRead(pgAccess(atExpiry), "request")).toMatchObject({
+      state: "not-submitted", contractState: "authorized", expiryReached: true, sourceCurrent: true,
+    });
     expect(await claimPostgresRead(pgAccess(db()), row, "attempt")).toBe(true);
     expect(await grants()).toEqual({ grants: [], nextAfterRequestId: null });
     expect(await observePostgresRead(pgAccess(db()), "request", "attempt", "succeeded")).toBe(true);
     const history = await inspectPostgresRead(pgAccess(db()), "request");
     expect(history).toMatchObject({ state: "succeeded", contractState: "consumed", releaseRetired: false,
+      sourceCurrent: true, expiryReached: false,
       used_attempts: 1, budgetUnit: "read-attempt", monetaryCost: "unpriced" });
     for (const id of history.receiptIds) {
       const receipt = await db().prepare("SELECT payload FROM evidence_receipts WHERE tenant_id='tenant-a' AND id=?")
@@ -49,16 +53,16 @@ export function postgresControlCases(getDb: () => D1Database) {
     await pgRun(database, "UPDATE contract_lifecycle SET state='revoked' WHERE tenant_id='tenant-a' AND contract_id=?", [revoked.contractId]);
     for (const viewer of [reader, owner]) {
       expect(await inspectPostgresRead(viewer, "pending")).toMatchObject({ state: "not-submitted", contractState: null,
-        contract_id: null, expires_at: null, releaseRetired: false });
+        contract_id: null, expires_at: null, expiryReached: null, sourceCurrent: true, releaseRetired: false });
       const snapshot = await inspectPostgresRead(viewer, "revoked");
       expect(snapshot).toMatchObject({ state: "not-submitted", contractState: "revoked", contract_id: revoked.contractId,
-        releaseRetired: false, used_attempts: 0, receiptIds: [] });
+        releaseRetired: false, expiryReached: false, sourceCurrent: true, used_attempts: 0, receiptIds: [] });
       expect(snapshot).not.toHaveProperty("reason");
       expect(snapshot).not.toHaveProperty("changed_by");
     }
     await retireSemanticRelease(owner, "release", "synthetic retirement");
     expect(await inspectPostgresRead(reader, "open")).toMatchObject({ state: "not-submitted", contractState: "authorized",
-      contract_id: open.contractId, releaseRetired: true, used_attempts: 0 });
+      contract_id: open.contractId, releaseRetired: true, sourceCurrent: true, expiryReached: false, used_attempts: 0 });
     await expect(preparePostgresDispatch(reader, "open")).rejects.toThrow();
     expect(await count("postgresql_read_claims")).toEqual({ n: 0 });
   });

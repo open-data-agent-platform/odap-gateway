@@ -431,8 +431,10 @@ async function listTerminalPostgresClaims(access: ControlAccess, input: unknown)
 // This read remains available for recovery after expiry, stop, retirement or source drift.
 export async function inspectPostgresRead(access: ControlAccess, requestId: string) {
   postgresControlId(requestId);
+  const expiry = "CASE WHEN d.id IS NULL THEN a.expires_at ELSE min(a.expires_at,d.expires_at) END";
   const row = required(await access.db.prepare(`SELECT q.id,q.requester_id,q.release_id,q.source_id,q.action_json,q.action_digest,
-    a.contract_id,CASE WHEN d.id IS NULL THEN a.expires_at ELSE min(a.expires_at,d.expires_at) END AS expires_at,
+    a.contract_id,${expiry} AS expires_at,julianday(${expiry})<=julianday('now') AS expiryReached,
+    EXISTS(SELECT 1 FROM postgresql_current_sources src WHERE src.tenant_id=q.tenant_id AND src.id=q.source_id) AS sourceCurrent,
     l.state AS contractState,r.release_id IS NOT NULL AS releaseRetired,
     c.intent_id,c.claimed_at,o.outcome,s.stopped_at,
     t.sql_state AS terminal_sql_state,u.limit_in_flight,u.unresolved_claims,k.requested_at AS cancellation_requested_at,
@@ -456,11 +458,13 @@ export async function inspectPostgresRead(access: ControlAccess, requestId: stri
     .first<{ id: string; requester_id: string; release_id: string; source_id: string; action_json: string; action_digest: string;
       contract_id: string | null; expires_at: string | null; intent_id: string | null; claimed_at: string | null;
       contractState: ApprovalContract["state"] | null; releaseRetired: 0 | 1;
+      sourceCurrent: 0 | 1; expiryReached: 0 | 1 | null;
       delegation_id: string | null; agent_id: string | null; key_id: string | null; audience: string | null;
       delegation_expires_at: string | null; delegation_revoked_at: string | null;
       terminal_sql_state: string | null; limit_in_flight: number | null; unresolved_claims: number; cancellation_requested_at: string | null;
       outcome: string | null; stopped_at: string | null; limit_attempts: number; used_attempts: number }>());
   return { ...row, releaseRetired: row.releaseRetired === 1,
+    sourceCurrent: row.sourceCurrent === 1, expiryReached: row.expiryReached === null ? null : row.expiryReached === 1,
     budgetUnit: "read-attempt" as const, resourceUnit: "unresolved-read-claim" as const, monetaryCost: "unpriced" as const,
     receiptIds: row.intent_id ? ["pg-pending-" + row.intent_id, ...(row.outcome ? ["pg-observed-" + row.intent_id] : []),
       ...(row.terminal_sql_state ? ["pg-failed-" + row.intent_id] : []),

@@ -105,6 +105,8 @@ export async function inspectPostgresAgent(access: ControlAccess, proof: Postgre
   // Same-statement current key/consent gate, not a reusable authorization boolean.
   const row = await access.db.prepare(`SELECT q.id AS requestId,q.delegation_id AS delegationId,q.agent_id AS agentId,
     l.state AS contractState,q.expires_at AS expiresAt,r.release_id IS NOT NULL AS releaseRetired,
+    julianday(q.expires_at)<=julianday('now') AS expiryReached,
+    EXISTS(SELECT 1 FROM postgresql_current_sources src WHERE src.tenant_id=q.tenant_id AND src.id=q.source_id) AS sourceCurrent,
     q.contract_id AS contractId,c.intent_id AS intentId,o.outcome,s.stopped_at AS stoppedAt,t.sql_state AS terminalSqlState,
     u.limit_in_flight AS limitInFlight,u.unresolved_claims AS unresolvedClaims,k.requested_at AS cancellationRequestedAt
     FROM postgresql_agent_scopes q
@@ -120,10 +122,12 @@ export async function inspectPostgresAgent(access: ControlAccess, proof: Postgre
     .bind(access.tenantId, bound.row.delegation_id, bound.row.audience, bound.row.public_hex, bound.row.contract_id)
     .first<{ requestId: string; delegationId: string; agentId: string; contractId: string;
       contractState: ApprovalContract["state"]; expiresAt: string; releaseRetired: 0 | 1;
+      sourceCurrent: 0 | 1; expiryReached: 0 | 1;
       intentId: string | null; outcome: string | null; stoppedAt: string | null; terminalSqlState: string | null;
       limitInFlight: number | null; unresolvedClaims: number; cancellationRequestedAt: string | null }>();
   if (!row) denied();
   return { ...row, releaseRetired: row.releaseRetired === 1,
+    sourceCurrent: row.sourceCurrent === 1, expiryReached: row.expiryReached === 1,
     state: row.terminalSqlState ? "failed" : row.outcome ?? (row.intentId ? "observation-required" : row.stoppedAt ? "stopped-before-claim" : "not-submitted"),
     resourceUnit: "unresolved-read-claim", monetaryCost: "unpriced", receiptIds: row.intentId ? ["pg-pending-" + row.intentId, ...(row.outcome ? ["pg-observed-" + row.intentId] : []),
       ...(row.terminalSqlState ? ["pg-failed-" + row.intentId] : []),

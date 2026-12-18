@@ -29,15 +29,36 @@ export function postgresAgentCases(getDb: () => D1Database) {
     const atExpiry = { prepare: (sql: string) => db.prepare(sql.replaceAll("'now'",
       "(SELECT expires_at FROM postgresql_agent_delegations WHERE tenant_id='tenant-a' AND request_id='agent-request')")) };
     expect(await listUnclaimedPostgresGrants(pgAccess(atExpiry, "owner"), pgAgentOrigin, {})).toEqual(empty);
-    expect(await inspectPostgresRead(pgAccess(db), "agent-request")).toMatchObject({ expires_at: a.challenges.expiresAt });
+    expect(await inspectPostgresRead(pgAccess(atExpiry), "agent-request")).toMatchObject({
+      expires_at: a.challenges.expiresAt, expiryReached: true, contractState: "authorized", sourceCurrent: true,
+    });
+    expect(await inspectPostgresRead(pgAccess(db), "agent-request")).toMatchObject({
+      expires_at: a.challenges.expiresAt, expiryReached: false, sourceCurrent: true,
+    });
     const v = await verify(db, a), { row } = await preparePostgresDispatch(v.access, "agent-request", v.proof);
     expect(await claimPostgresRead(v.access, row, "attempt", v.proof)).toBe(true);
     await observePostgresRead(v.access, "agent-request", "attempt", "succeeded");
     const inspected = await verifyPostgresAgent(db, pgAgentOrigin, "tenant-a", a.delegationId, a.inspectSignature, "inspect");
     expect(await inspectPostgresAgent(inspected.access, inspected.proof)).toMatchObject({ state: "succeeded", agentId: "agent-one",
-      contractState: "consumed", releaseRetired: false, expiresAt: a.challenges.expiresAt });
+      contractState: "consumed", releaseRetired: false, expiresAt: a.challenges.expiresAt,
+      sourceCurrent: true, expiryReached: false });
     expect(await db.prepare("PRAGMA foreign_key_check").bind().first()).toBeNull();
     await expect(verify(db, a)).rejects.toThrow();
+  });
+  it("refreshes source status on signed recovery without changing the pending receipt", async () => {
+    const { db, a } = await start(), v = await verify(db, a);
+    const { row } = await preparePostgresDispatch(v.access, "agent-request", v.proof);
+    expect(await claimPostgresRead(v.access, row, "attempt", v.proof)).toBe(true);
+    const signed = await verifyPostgresAgent(db, pgAgentOrigin, "tenant-a", a.delegationId, a.inspectSignature, "inspect");
+    const inspect = () => inspectPostgresAgent(signed.access, signed.proof);
+    const before = await inspect();
+    expect(before).toMatchObject({ sourceCurrent: true, state: "observation-required",
+      contractState: "consumed", receiptIds: ["pg-pending-attempt"] });
+    await pgRun(db, "UPDATE postgresql_source_heads SET active=0 WHERE tenant_id='tenant-a' AND target='orders'");
+    expect(await inspect()).toEqual({ ...before, sourceCurrent: false });
+    expect(await inspectPostgresRead(pgAccess(db), "agent-request")).toMatchObject({
+      sourceCurrent: false, state: before.state, receiptIds: before.receiptIds, used_attempts: 1,
+    });
   });
   it("refreshes contract state under the signed inspection scope without restoring execution authority", async () => {
     const { db, a } = await start();
