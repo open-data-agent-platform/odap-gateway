@@ -2,7 +2,7 @@ import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { handoffDelegatedRead, previewDelegatedRead } from "../lib/delegated-handoff";
+import { DelegatedHandoffBlockedError, handoffDelegatedRead, previewDelegatedRead } from "../lib/delegated-handoff";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
 import { dispatchBigQueryMetricRead } from "../lib/bigquery-governed-transport";
 import { bigQueryByteCeiling } from "../lib/bigquery-byte-ceiling";
@@ -18,6 +18,12 @@ const subject = { principalId: "google:reader", agentId: "reporter", audience: "
 const action = { target: "orders", metricId: "revenue", parameters: { year: 2026 } };
 const handoff = (send: (body: string) => Promise<void>, access = owner) =>
   handoffDelegatedRead(access,intentId,subject,action,send);
+async function block(pending: Promise<unknown>) {
+  const error: unknown = await pending.catch((reason: unknown) => reason);
+  if (!(error instanceof DelegatedHandoffBlockedError)) throw new Error("Missing handoff block");
+  expect(Object.isFrozen(error.observation)).toBe(true);
+  return error.observation;
+}
 const ledger = () => first(`SELECT (SELECT count(*) FROM dispatch_claims) claims,
   (SELECT reserved_units FROM control_budgets WHERE tenant_id='t' AND id='b') reserved,
   (SELECT count(*) FROM cost_settlements) settlements,(SELECT count(*) FROM evidence_receipts) receipts`);
@@ -70,6 +76,62 @@ describe("delegated one-time handoff (local sender)", { timeout: 25000 }, () => 
     expect(await ledger()).toEqual({ ...before, claims: 1 });
   });
 
+  it("binds the attempted inputs and keeps rejected parameters out of the local observation", async () => {
+    const before = await ledger(), send = vi.fn();
+    const other = { ...action, parameters: { year: 2025 } };
+    const actionDigest = await sha256Text(canonicalControlJson({ profile: "odap.metric-read.v1", ...other }));
+    const attemptDigest = await sha256Text(canonicalControlJson({
+      tenantId: owner.tenantId, operatorId: owner.principalId, intentId, ...subject, actionDigest, review: null,
+    }));
+    const pending = handoffDelegatedRead(owner, intentId, subject, other, send);
+    other.parameters.year = 2026;
+    const first = await block(pending);
+    expect(first).toEqual({
+      kind: "odap.gateway.local.delegated-handoff-block.v1", attemptId: expect.any(String),
+      recordedAt: new Date(first.recordedAt).toISOString(), attemptDigest, reason: "unavailable",
+      claim: "not-attempted", senderInvoked: false, providerExecution: "unknown",
+    });
+    other.parameters.year = 2025;
+    const again = await block(handoffDelegatedRead(owner, intentId, subject, other, send));
+    expect(again.attemptId).not.toBe(first.attemptId);
+    expect(again.attemptDigest).toBe(first.attemptDigest);
+    const foreign = await block(handoffDelegatedRead({ ...owner, tenantId: "other" }, intentId, subject, other, send));
+    expect(foreign.reason).toBe(first.reason);
+    expect(foreign.attemptDigest).not.toBe(first.attemptDigest);
+    expect(send).not.toHaveBeenCalled();
+    expect(await ledger()).toEqual(before);
+  });
+
+  it("binds the supplied review pin without copying untrusted input or a live scope", async () => {
+    const send = vi.fn(), preview = await previewDelegatedRead(owner, intentId, subject, action);
+    const rejected = (expectedScopeDigest: string) =>
+      block(handoffDelegatedRead(owner, intentId, subject, action, send, { expectedScopeDigest }));
+    const review = await sha256Text("another review");
+    const observation = await rejected(review);
+    expect(observation).toMatchObject({
+      reason: "review-mismatch", claim: "not-attempted", senderInvoked: false, providerExecution: "unknown",
+      attemptDigest: await sha256Text(canonicalControlJson({
+        tenantId: owner.tenantId, operatorId: owner.principalId, intentId, ...subject,
+        actionDigest: preview.scope.actionDigest, review,
+      })),
+    });
+    const malformed = await rejected("not-for-export");
+    expect(malformed.attemptDigest).not.toBe(observation.attemptDigest);
+    expect(JSON.stringify(malformed)).not.toContain("not-for-export");
+    expect(send).not.toHaveBeenCalled();
+    expect((await ledger()).claims).toBe(0);
+  });
+
+  it("does not classify a preview or failed eligibility lookup as a blocked submission", async () => {
+    const send = vi.fn();
+    const error = new Error("Delegated handoff unavailable");
+    const broken = { ...owner, db: { prepare() { throw error; } } };
+    await expect(handoff(send, broken)).rejects.toBe(error);
+    await expect(previewDelegatedRead({ ...owner, tenantId: "other" }, intentId, subject, action))
+      .rejects.not.toBeInstanceOf(DelegatedHandoffBlockedError);
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("does not transfer a review between two valid operators, even with identical job bytes", async () => {
     const before = await ledger(), send = vi.fn();
     const other = { ...owner, principalId: "google:owner" };
@@ -114,6 +176,9 @@ describe("delegated one-time handoff (local sender)", { timeout: 25000 }, () => 
         .toEqual({ cap: 17592186, digest: await sha256Text(body), audience: subject.audience, actor: owner.principalId });
     });
     const results = await Promise.allSettled([handoff(send),handoff(send)]);
+    const loser = results.find(result => result.status === "rejected");
+    expect(loser?.reason).toBeInstanceOf(DelegatedHandoffBlockedError);
+    expect(loser?.reason.observation).toMatchObject({ senderInvoked: false, providerExecution: "unknown" });
     expect(results.filter(r=>r.status==="fulfilled")).toEqual([{ status: "fulfilled", value: {
       state: "handed-off", jobReference: { projectId: "demo-project", location: "US", jobId }, receiptId } }]);
     expect(send).toHaveBeenCalledTimes(1);
@@ -196,7 +261,11 @@ describe("delegated one-time handoff (local sender)", { timeout: 25000 }, () => 
           } };
         } };
       } };
-      await expect(handoff(send,{ ...owner, db: hooked })).rejects.toThrow();
+      const observation = await block(handoff(send,{ ...owner, db: hooked }));
+      expect(observation).toMatchObject({
+        reason: "claim-unconfirmed", claim: "unknown", senderInvoked: false, providerExecution: "unknown",
+      });
+      expect(JSON.stringify(observation)).not.toContain("fixture:");
       expect(writes).toBe(1);
       if (change === "lost commit response") await expect(handoff(send)).rejects.toThrow();
       expect(send).not.toHaveBeenCalled();
@@ -215,7 +284,9 @@ describe("delegated one-time handoff (local sender)", { timeout: 25000 }, () => 
   it("retains a claim, pending evidence and reservation across sender timeout and restart", async () => {
     const before = await ledger(), send = vi.fn(async () => { throw new Error("ambiguous timeout"); });
     expect(await handoff(send)).toMatchObject({ state: "observation-required", jobReference: { jobId }, receiptId });
-    await expect(handoff(send)).rejects.toThrow();
+    expect(await block(handoff(send))).toMatchObject({
+      reason: "unavailable", claim: "not-attempted", senderInvoked: false, providerExecution: "unknown",
+    });
     expect(send).toHaveBeenCalledTimes(1);
     expect(await ledger()).toEqual({ ...before, claims: 1 });
     expect(await first("SELECT json_extract(payload,'$.outcome') outcome FROM evidence_receipts")).toEqual({ outcome: "pending" });

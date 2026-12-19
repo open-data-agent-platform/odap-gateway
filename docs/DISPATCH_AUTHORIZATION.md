@@ -88,6 +88,42 @@ pending receipt. `handed-off` means the callback returned, not that any remote
 service accepted a job. [Delegated observation-only recovery](BIGQUERY_JOB_RECOVERY.md#terminal-observations-without-a-bill)
 is a separate offline-tested step and cannot resubmit the job.
 
+### Recording a blocked handoff
+
+For the internal delegated path, a trusted host can retain
+`error.observation` when `error instanceof DelegatedHandoffBlockedError`.
+Store only that object in the controlled audit record, not the exception,
+stack or inputs. There is no automatic persistence. Do not classify errors
+by message: a preview, an invalid input or a failed eligibility query does
+not produce this observation.
+
+| Reason | Claim by this call | Meaning |
+| --- | --- | --- |
+| `unavailable` | `not-attempted` | No eligible row. Does not identify which condition failed or whether the intent exists. |
+| `review-mismatch` | `not-attempted` | The supplied review did not match the compiled scope. |
+| `claim-unconfirmed` | `unknown` | The conditional write did not confirm this snapshot. A claim may have committed. Reconcile the original intent; do not retry the send. |
+
+Each `odap.gateway.local.delegated-handoff-block.v1` observation has a fresh
+`attemptId` and a host-clock `recordedAt`. To compare its `attemptDigest`
+with the attempted request, use the inputs retained separately by the host:
+
+```ts
+const { actionDigest } = await bindMetricRead(attemptedAction);
+const attemptDigest = await sha256Text(canonicalControlJson({
+  tenantId, intentId, operatorId, audience, principalId, agentId, actionDigest, review,
+}));
+```
+
+`review` is the supplied `sha256:` digest (64 lowercase hex digits), `null`
+when no review was requested, or the literal string `"invalid"` for malformed
+review input. Identical attempts share a digest, not an attempt ID. Treat the
+digest as sensitive: it binds inputs, not the reason, time or issuer.
+
+`senderInvoked: false` describes **only this call**. A prior or concurrent
+call can have sent the job; `providerExecution` remains `unknown`. A sender
+timeout still returns `observation-required`, not a block. This local record
+is not a signed denial, evidence of non-execution, or a new authorization.
+
 ### Checking a settled read against the review
 
 For a delegated BigQuery read, keep the canonical preview scope, the
