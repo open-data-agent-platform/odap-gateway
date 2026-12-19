@@ -210,6 +210,21 @@ or evidence of zero cost. It does not release reserved funds, change the
 consumed contract, or rewrite a pending receipt.
 
 For an exit handover, a current tenant owner can call the internal
+[`readReservationHandover(access, budgetId)`](../lib/sql-reservation-handover.ts).
+One statement reads the budget's reserved counter, `sql.items` and
+`auxiliary` (open model and tool holds). Match each auxiliary hold by
+intent, kind and reservation ID. Its ID can also occur in the SQL list.
+Settling SQL does not settle these components. All pending amounts have
+`actualMicroUsd: null`, including zero SQL holds.
+
+`differenceMicroUsd` is the sum of listed holds minus the ledger counter.
+Investigate either sign before handover. Even when `reservedMatches` is
+true, check open items and use `readBudgetReconciliation` separately for
+recorded charges and attribution. Agreement does not establish complete
+costs or permission to release funds. This read requires auxiliary accounting
+tables and rejects more than 1,024 pending items across all three kinds.
+
+For SQL alone, including on older stores without auxiliary tables, use
 [`readPendingSqlReservations(access, budgetId)`](../lib/sql-reservation-handover.ts).
 Match each intent and reservation ID to the original contract. Compare the
 sum against `readBudgetReconciliation(...).sql.pendingReservedMicroUsd`,
