@@ -60,6 +60,56 @@ for each platform's 1 to 64 deliveries. Use immutable regular files.
 The reader rechecks the receiver and first delivery under the same byte
 digests. Do not recompute trusted pins from an untrusted delivery.
 
+## Check client requests as well
+
+To check the action sent for each request, use the local mapping format
+`paired-observations-actions-1` **before collecting observations**. Keep
+the same top-level fields and add one `actionDigest` to every case. Use
+the Gateway digest (`sha256:` followed by 64 lowercase hex digits) of
+the planned canonical metric-read bytes. Cases may have different actions.
+Pin this mapping independently before dispatch.
+
+Capture the actual pre-dispatch action bytes separately at each client.
+Write one UTF-8 JSON object per line, with a final newline, one line per
+intent. Each line has exactly these fields:
+
+| Field | Value |
+| --- | --- |
+| `mappingSha256` | Lowercase SHA-256 of the exact mapping file, without a prefix |
+| `binding` | The case's full `snowflake` or `trino` object, respectively |
+| `actionUtf8` | Original UTF-8 request text as a JSON string, not a digest or a reconstructed object |
+
+Use only redacted aliases and synthetic parameters. Do not log credentials,
+raw SQL or result data. The supported subset of `odap.metric-read.v1` is
+canonical JSON with exactly `profile`, `target`, `metricId` and `parameters`.
+Use sorted keys, no whitespace, and up to 16 parameters with ASCII names
+matching `[A-Za-z_][A-Za-z0-9_]{0,62}`. Values must be booleans, safe
+integers or aliases. Targets, metric IDs and string parameters are aliases
+matching `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`. The tool hashes the original
+text, not a normalized copy. Each journal is limited to 4 MiB, each line
+to 64 KiB including its newline.
+
+Retain both journal digests independently. Add these two options to the
+comparison command above, using the new mapping file and its digest:
+
+```sh
+  --snowflake-actions sf-actions.jsonl "$SF_ACTIONS_SHA256" \
+  --trino-actions tr-actions.jsonl "$TR_ACTIONS_SHA256"
+```
+
+The tool checks by intent, not journal order. Missing files, pins or
+entries give `insufficient`. Duplicates, substitutions and digest conflicts
+give `conflict`, even when both clients made the same mistake. Malformed
+journals or requests outside the subset give `unsupported`. These journal
+errors suppress coverage. The original mapping rejects action flags.
+
+Only a complete comparison adds `clientActionsMatched`, with separate
+Snowflake and Trino counts. Matching captured requests cannot fill a
+missing observation or turn a cancellation into a common outcome. It
+does not authenticate the clients, establish when they captured the
+requests or prove the platform executed them. `sameWorkloadVerified`
+therefore remains false.
+
 ## Read the report
 
 `cases` uses zero-based mapping indexes, never private identifiers.

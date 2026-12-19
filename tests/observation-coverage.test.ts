@@ -2,7 +2,8 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
+import { canonicalControlJson } from "../lib/control-objects";
 import { at, attempt, delivery, event, listener, pair, sha, snowflakePin, trinoPin, trinoScope } from "./fixtures/observations";
 
 const dir = mkdtempSync(join(tmpdir(), "observation-coverage-"));
@@ -54,7 +55,7 @@ function run(args: string[], exit: number) {
   expect(result.signal).toBeNull();
   expect(result.stderr).toBe("");
   expect(result.status).toBe(exit);
-  expect(result.stdout).not.toMatch(/private-|[a-f0-9]{64}|\.json|2026-/);
+  expect(result.stdout).not.toMatch(/private-|[a-f0-9]{64}|\.json|202[456]|revenue|orders|metric-read/);
   const report = JSON.parse(result.stdout);
   expect(report).toMatchObject({ status: ["matched", "conflict", "insufficient", "unsupported"][exit],
     sourceVerified: false, executionVerified: false, sameWorkloadVerified: false, authorizationGranted: false });
@@ -209,4 +210,184 @@ it("rejects unknown inputs, duplicate fields and ambiguous flags without publish
   expect(run(command(c), 3)).not.toHaveProperty("cases");
   const valid = command(cohort());
   expect(run([...valid, ...valid.slice(0, 3)], 3)).not.toHaveProperty("cases");
+});
+
+describe("paired client actions", () => {
+  const metric = (year: number) => canonicalControlJson({
+    profile: "odap.metric-read.v1", target: "orders", metricId: "revenue", parameters: { year },
+  });
+
+  function captures(c = cohort(), actions = [metric(2026), metric(2025)]) {
+    const args = command(c);
+    const mapping = { ...c.map, format: "paired-observations-actions-1",
+      cases: c.map.cases.map((row, i) => ({ ...row, actionDigest: "sha256:" + sha(actions[i]) })) };
+    const raw = JSON.stringify(mapping);
+    writeFileSync(join(dir, "map.json"), raw);
+    args[2] = sha(raw);
+    const rows = (side: "snowflake" | "trino") => mapping.cases.map((row, i) =>
+      ({ mappingSha256: args[2], binding: row[side], actionUtf8: actions[i] }));
+    return { args, snowflake: rows("snowflake"), trino: rows("trino") };
+  }
+
+  function journals(data: ReturnType<typeof captures>) {
+    const args = [...data.args];
+    for (const side of ["snowflake", "trino"] as const) {
+      const file = side + ".jsonl";
+      const raw = data[side].map(row => JSON.stringify(row) + "\n").join("");
+      writeFileSync(join(dir, file), raw);
+      args.push("--" + side + "-actions", file, sha(raw));
+    }
+    return args;
+  }
+
+  function blocked(args: string[], exit: number) {
+    const result = run(args, exit);
+    for (const key of ["cases", "coverage", "platforms", "clientActionsMatched"]) {
+      expect(result).not.toHaveProperty(key);
+    }
+    return result;
+  }
+
+  it("checks the recorded bytes without trusting row order or promoting source authenticity", () => {
+    const baseline = run(command(cohort()), 0);
+    expect(baseline).not.toHaveProperty("clientActionsMatched");
+    const data = captures();
+    data.trino.reverse();
+    expect(run(journals(data), 0)).toEqual({ ...baseline, clientActionsMatched: { snowflake: 2, trino: 2 } });
+  });
+
+  it("can bind the same action to two different intents without merging them", () => {
+    const raw = canonicalControlJson({ profile: "odap.metric-read.v1", target: "orders", metricId: "net",
+      parameters: { active: false, group: "west", amount: -Number.MAX_SAFE_INTEGER } });
+    expect(run(journals(captures(cohort(), [raw, raw])), 0).coverage.current).toEqual([2, 2]);
+  });
+
+  it("does not accept a common wrong year or a swap between valid registered actions", () => {
+    const data = captures();
+    for (const side of ["snowflake", "trino"] as const) data[side][0].actionUtf8 = metric(2024);
+    expect(blocked(journals(data), 1).reason).toBe("action_digest");
+    const swapped = captures();
+    swapped.trino[1].actionUtf8 = metric(2026);
+    swapped.trino[0].actionUtf8 = metric(2025);
+    expect(blocked(journals(swapped), 1).platform).toBe("trino");
+  });
+
+  it.each(["snowflake", "trino"] as const)("does not normalize edited %s request bytes", side => {
+    const data = captures();
+    data[side][0].actionUtf8 += " ";
+    expect(blocked(journals(data), 1)).toMatchObject({ platform: side, reason: "action_digest" });
+  });
+
+  it.each(["snowflake", "trino"] as const)("rejects re-pinned %s substitutions and duplicates", side => {
+    const data = captures();
+    const row = data[side][0];
+    row.mappingSha256 = sha("another mapping");
+    expect(blocked(journals(data), 1).reason).toBe("action_mapping");
+    row.mappingSha256 = data.args[2];
+    data[side].push(row);
+    expect(blocked(journals(data), 1).reason).toBe("action_roster");
+    data[side].pop();
+    row.binding.intentId = "private-foreign";
+    expect(blocked(journals(data), 1).reason).toBe("action_roster");
+  });
+
+  it("binds both the original Snowflake deadline and the Trino user", () => {
+    for (const side of ["snowflake", "trino"] as const) {
+      const data = captures();
+      Object.assign(data[side][0].binding, side === "snowflake" ? { dueAt: at(21) } : { user: "private-other" });
+      expect(blocked(journals(data), 1).reason).toBe("action_binding");
+    }
+  });
+
+  it("requires independent file pins, even for identical parsed journal rows", () => {
+    const args = journals(captures());
+    for (const side of ["snowflake", "trino"]) {
+      const changed = [...args];
+      changed[args.indexOf("--" + side + "-actions") + 2] = sha("different");
+      expect(blocked(changed, 1).reason).toBe("action_pin");
+    }
+  });
+
+  it("never falls back silently when one or both client journals are missing", () => {
+    const data = captures();
+    const args = journals(data);
+    blocked(data.args, 2);
+    blocked(args.slice(0, -3), 2);
+    blocked([...args.slice(0, -1), "-"], 2);
+    blocked([...args.slice(0, -2), "private-missing.jsonl", args.at(-1)!], 2);
+    data.snowflake.pop();
+    blocked(journals(data), 2);
+  });
+
+  it("surfaces conflicts despite a missing or unreadable peer capture", () => {
+    const data = captures();
+    data.trino[0].actionUtf8 = metric(2024);
+    data.snowflake.pop();
+    expect(blocked(journals(data), 1).platform).toBe("trino");
+    const args = journals(data);
+    args[args.indexOf("--snowflake-actions") + 2] = "-";
+    expect(blocked(args, 1).platform).toBe("trino");
+  });
+
+  it("does not accept journals for a legacy mapping or repeated flags", () => {
+    const args = journals(captures());
+    blocked([...command(cohort()), ...args.slice(-6)], 3);
+    const valid = journals(captures());
+    blocked([...valid, ...valid.slice(-3)], 3);
+  });
+
+  it("keeps missing observations and unsupported outcomes separate from matched actions", () => {
+    const c = cohort();
+    c.extras.pop();
+    expect(run(journals(captures(c)), 2)).toMatchObject({ clientActionsMatched: { snowflake: 2, trino: 2 },
+      coverage: { current: [1, 2] } });
+    c.late.outcome = "incident";
+    expect(run(journals(captures(c)), 3).coverage.current).toEqual([0, 2]);
+  });
+
+  it.each(["noncanonical", "duplicate", "unsafe", "unknown", "null", "float"])(
+    "rejects even a pre-registered %s action outside the supported subset", kind => {
+      const raw = metric(2026);
+      const changes: Record<string, string> = {
+        noncanonical: raw + "\n", duplicate: raw.replace('"year":', '"year":2025,"year":'),
+        unsafe: raw.replace("2026", "9007199254740992"), unknown: raw.replace("metric-read", "other"),
+        null: raw.replace("2026", "null"), float: raw.replace("2026", "1.5"),
+      };
+      blocked(journals(captures(cohort(), [changes[kind], raw])), 3);
+    });
+
+  it("requires one well-formed action digest per registered request", () => {
+    const c = cohort();
+    const args = journals(captures(c));
+    for (const digest of [undefined, sha("no prefix"), "sha256:bad", 42]) {
+      const raw = JSON.stringify({ ...c.map, format: "paired-observations-actions-1",
+        cases: c.map.cases.map((row, i) => ({ ...row, actionDigest: i ? digest : "sha256:" + sha(metric(2026)) })) });
+      writeFileSync(join(dir, "map.json"), raw);
+      args[2] = sha(raw);
+      blocked(args, 3);
+    }
+  });
+
+  it("rejects a peer journal even with the correct digest of that file", () => {
+    const args = journals(captures());
+    const i = args.indexOf("--snowflake-actions");
+    blocked([...args.slice(0, -2), args[i + 1], args[i + 2]], 1);
+  });
+
+  it("keeps an observation conflict visible when the client journal is unavailable", () => {
+    const c = cohort();
+    c.late.outcome = "success";
+    expect(blocked(captures(c).args, 1).reason).toBe("outcome");
+  });
+
+  it("rejects truncated, oversized, duplicate-key and digest-only journals", () => {
+    const data = captures();
+    const args = journals(data);
+    const line = JSON.stringify(data.trino[0]);
+    for (const raw of [line, line.padEnd(65536) + "\n", " ".repeat(4 * 1024 * 1024) + "\n",
+      '{"binding":{},' + line.slice(1) + "\n", line.replace("actionUtf8", "actionDigest") + "\n"]) {
+      writeFileSync(join(dir, "trino.jsonl"), raw);
+      blocked([...args.slice(0, -1), sha(raw)], 3);
+    }
+  });
 });

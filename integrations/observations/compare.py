@@ -5,6 +5,7 @@ import json
 import re
 import sys
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -15,6 +16,7 @@ from integrations.trino import observe as trino
 
 SIDES = ("snowflake", "trino")
 COMMON = ("succeeded", "failed")
+ACTION_MAPPING = "paired-observations-actions-1"
 
 
 def report(status, **details):
@@ -27,12 +29,17 @@ def read_mapping(path, pin):
     if data is None:
         return None
     trino.exact(data, "format", "tenantId", "accountId", "clusterId", "cases")
-    trino.require(data["format"] == "paired-observations-1")
+    trino.require(data["format"] in ("paired-observations-1", ACTION_MAPPING))
     trino.require(all(trino.alias(data[key]) for key in ("tenantId", "accountId", "clusterId")))
     cases = data["cases"]
     trino.require(isinstance(cases, list) and cases)
     for case in cases:
-        trino.exact(case, *SIDES, "expected")
+        if data["format"] == ACTION_MAPPING:
+            trino.exact(case, *SIDES, "expected", "actionDigest")
+            action_pin = case["actionDigest"]
+            trino.require(isinstance(action_pin, str) and re.fullmatch("sha256:[0-9a-f]{64}", action_pin))
+        else:
+            trino.exact(case, *SIDES, "expected")
         trino.require(case["expected"] in COMMON)
         snowflake.validate(case["snowflake"], snowflake.REQUEST)
         binding = case["trino"]
@@ -111,9 +118,75 @@ def side_result(side, mapping, files, pins):
     return {"status": result["status"], "states": states, "summary": summary}
 
 
+def validate_action(raw):
+    # A narrow metric-read subset. ASCII keys make Python's sort order
+    # identical to canonicalControlJson; never hash a re-serialized action.
+    action = trino._decode(raw)
+    trino.exact(action, "profile", "target", "metricId", "parameters")
+    trino.require(action["profile"] == "odap.metric-read.v1")
+    trino.require(trino.alias(action["metricId"]) and trino.alias(action["target"]))
+    params = action["parameters"]
+    trino.require(isinstance(params, dict) and len(params) <= 16)
+    for key, value in params.items():
+        trino.require(re.fullmatch("[A-Za-z_][A-Za-z0-9_]{0,62}", key))
+        trino.require(type(value) is bool or (type(value) is int and abs(value) < 2**53) or trino.alias(value))
+    trino.require(raw == json.dumps(action, sort_keys=True, separators=(",", ":")).encode("ascii"))
+
+
+def check_actions(side, mapping, digest, journal):
+    if not journal or journal[0][1] == "-":
+        return report("insufficient", platform=side, reason="missing_actions")
+    path, pin = journal[0]
+    trino.require(re.fullmatch("[0-9a-f]{64}", pin))
+    raw = trino._read(path, trino.LIMIT)
+    if sha256(raw).hexdigest() != pin:
+        return report("conflict", platform=side, reason="action_pin")
+
+    # Both receiver rosters have already been checked against the mapping.
+    # A capture can satisfy one intent only, regardless of journal order.
+    pending = {case[side]["intentId"]: case for case in mapping["cases"]}
+    for line in BytesIO(raw):
+        trino.require(line.endswith(b"\n") and len(line) <= 65536)
+        row = trino._decode(line)
+        trino.exact(row, "mappingSha256", "binding", "actionUtf8")
+        if row["mappingSha256"] != digest:
+            return report("conflict", platform=side, reason="action_mapping")
+        binding = row["binding"]
+        trino.require(isinstance(binding, dict) and isinstance(binding.get("intentId"), str))
+        case = pending.pop(binding["intentId"], None)
+        if case is None:
+            return report("conflict", platform=side, reason="action_roster")
+        if binding != case[side]:
+            return report("conflict", platform=side, reason="action_binding")
+        trino.require(isinstance(row["actionUtf8"], str))
+        action = row["actionUtf8"].encode("utf-8")
+        if "sha256:" + sha256(action).hexdigest() != case["actionDigest"]:
+            return report("conflict", platform=side, reason="action_digest")
+        validate_action(action)
+    if pending:
+        return report("insufficient", platform=side, reason="missing_actions")
+    return None
+
+
+def check_journals(args, mapping, digest):
+    errors = []
+    for side in SIDES:
+        try:
+            error = check_actions(side, mapping, digest, getattr(args, side + "_actions"))
+        except FileNotFoundError:
+            error = report("insufficient", platform=side, reason="missing_actions")
+        except (OSError, ValueError, RecursionError):
+            error = report("unsupported", platform=side, reason="action_input")
+        if error:
+            errors.append(error)
+    # A missing journal cannot excuse a contradiction on the other side.
+    priority = ("conflict", "unsupported", "insufficient")
+    return min(errors, key=lambda item: priority.index(item["status"]), default=None)
+
+
 def compare(args):
     for field in vars(args).values():
-        trino.require(len(field) == 1)
+        trino.require(field is None or len(field) == 1)
     path, digest = args.mapping[0]
     pins = [digest, *args.snowflake_pins[0][1:], *args.trino_pins[0][1:]]
     if "-" in pins:
@@ -122,6 +195,9 @@ def compare(args):
     mapping = read_mapping(path, digest)
     if mapping is None:
         return report("conflict", reason="mapping_pin")
+    with_actions = mapping["format"] == ACTION_MAPPING
+    if not with_actions and (args.snowflake_actions or args.trino_actions):
+        return report("unsupported", reason="action_mapping_required")
 
     # Never downgrade a conflict just because the other reader failed.
     sides = {}
@@ -135,6 +211,11 @@ def compare(args):
             if result["status"] == status:
                 return report(status, platform=side, reason=result["reason"])
 
+    if with_actions:
+        error = check_journals(args, mapping, digest)
+        if error:
+            return error
+
     cases = []
     for index in range(len(mapping["cases"])):
         pair = {side: value["states"][index] for side, value in sides.items()}
@@ -146,8 +227,11 @@ def compare(args):
         status = "unsupported"
     elif "pending" in states or any(v["status"] == "insufficient" for v in sides.values()):
         status = "insufficient"
-    return report(status, coverage=coverage(states), cases=cases,
-                  platforms={key: value["summary"] for key, value in sides.items()})
+    result = report(status, coverage=coverage(states), cases=cases,
+                    platforms={key: value["summary"] for key, value in sides.items()})
+    if with_actions:
+        result["clientActionsMatched"] = {side: len(cases) for side in SIDES}
+    return result
 
 
 class Parser(argparse.ArgumentParser):
@@ -164,6 +248,8 @@ def main():
                             help="receiver, initial delivery and optional ordered supplements")
         parser.add_argument("--" + side + "-pins", nargs=3, metavar=("COUNT", "PRIOR", "CURRENT"),
                             action="append", required=True)
+        parser.add_argument("--" + side + "-actions", nargs=2, metavar=("JSONL", "SHA256"),
+                            action="append", help="pinned pre-dispatch journal for an action mapping")
     try:
         result = compare(parser.parse_args())
     except (OSError, ValueError, RecursionError):
