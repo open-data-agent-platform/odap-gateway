@@ -66,6 +66,60 @@ or publication. For a timeline, supply one file per capture, in order:
 node integrations/unity-catalog/review.mjs --authorized registry.json "$REGISTRY_SHA256" before.yaml after.yaml
 ```
 
+## Continue a review without retaining earlier YAML
+
+Use `--start` for the first batch. Save the **exact successful stdout**
+as a new file, including its final LF. Keep the SHA-256 of that file in
+a separate trusted record for this binding. Do not replace that record
+until you have checked the exit status and retained the new report.
+
+For each later batch, the registry must also have a top-level
+`previousReportSha256` equal to the last accepted report digest. Pin the
+new registry independently. Supply the receiver's retained digest to
+`--resume`; do not take it from the incoming registry. A continuation
+registry cannot be processed as a fresh start or a standalone review.
+
+The following POSIX shell example uses only the synthetic files above.
+It creates a second observation of the same input on the following day.
+Here both sides run locally, so the computed digests demonstrate byte
+matching only. In a real handoff the sender cannot choose the receiver's
+last accepted digest.
+
+```sh
+set -eu
+dir=$(mktemp -d)
+tool=integrations/unity-catalog/review.mjs
+node "$tool" --start --authorized registry.json 8a691420ad751b570550e27ed2adade1caa6face206ccef314794001ca9c2f09 metric.yaml > "$dir/first.json"
+sha() {
+  node -e 'console.log(require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex"))' "$1"
+}
+previous=$(sha "$dir/first.json")
+node -e '
+  const r = require("./registry.json");
+  r.previousReportSha256 = process.argv[1];
+  r.captures[0].capturedAt = "2026-11-02T00:00:00.000Z";
+  console.log(JSON.stringify(r));
+' "$previous" > "$dir/next.json"
+next=$(sha "$dir/next.json")
+node "$tool" --resume "$dir/first.json" "$previous" --authorized "$dir/next.json" "$next" metric.yaml > "$dir/second.json"
+node -e 'console.log(require(process.argv[1]).entries[0].decision)' "$dir/second.json"
+```
+
+Expect `repeat`. The top-level `entries` and `reviews` describe **only the
+new batch**. The `history` section retains capture times and digests, not
+names, expressions, file paths or YAML. Protect it as linkable metadata.
+The tool replays every retained observation and checks each predecessor,
+rather than trusting the previous decision. A different binding or a
+changed report fails before new YAML is parsed.
+
+Keep one accepted head per binding and serialize updates outside the CLI.
+Replaying a command against the same head is deterministic. An old but
+otherwise consistent history cannot be identified without the receiver's
+latest trusted digest. Omitted source events and concurrent branches outside
+that history are not detected. The limits are 64 batches and 1,024 captures
+in total, with a 512 KiB input report limit. Exceeding a limit stops review;
+nothing is silently discarded.
+
 ## Trust and scope
 
 - Only use authorized, redacted exports in a trusted local directory.
@@ -73,7 +127,8 @@ node integrations/unity-catalog/review.mjs --authorized registry.json "$REGISTRY
   If access is unknown or revoked, do not run it. Obtain the registry SHA-256
   independently from a trusted reviewer. Hashing an untrusted registry
   yourself does not verify its origin.
-- Use exactly the registry keys above. The format label is local to this
+- Use exactly the registry keys above (plus the predecessor digest only
+  for a continuation). The format label is local to this
   tool. One registry (128 KiB maximum) covers one tenant, instance, metastore,
   logical binding and exact measure name. Use stable opaque IDs for these
   scopes and for each table and source revision. IDs are 1–128 ASCII letters,
@@ -100,7 +155,7 @@ node integrations/unity-catalog/review.mjs --authorized registry.json "$REGISTRY
 | --- | --- | --- |
 | 0 | `checked` | All inputs checked. Inspect each decision; this does not approve a measure. |
 | 1 | `conflict` | Digest mismatch, missing or ambiguous measure, inconsistent revision, ordering conflict or return to a retired revision. |
-| 2 | `insufficient` | Missing acknowledgement, missing or malformed registry pin, or wrong file count. |
+| 2 | `insufficient` | Missing acknowledgement, missing or malformed input pin, missing history link or wrong file count. |
 | 3 | `unsupported` | Unreadable file, invalid encoding, size limit or unsupported structure. |
 
 The first capture requires review. The same inputs at the same or a later
@@ -110,7 +165,6 @@ A source revision cannot identify different view bytes for the same object.
 Case-insensitive name collisions across members are conflicts; selection
 itself is case-sensitive. Conflicts return no partial decisions.
 
-No history is stored between runs. Include the complete trusted history
-within the limit; omitted captures and changes outside the files cannot be
-detected. Revision hashes can link observations and are not anonymization.
+The CLI never stores state itself. In standalone mode only the supplied
+registry is checked. Revision hashes are not anonymization.
 The tool neither authenticates the source nor grants access or publishes data.

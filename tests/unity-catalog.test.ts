@@ -45,6 +45,7 @@ function command(code: number, ...args: string[]) {
   expect(result.stdout.trim().split("\n")).toHaveLength(1);
   expect(result.stdout).not.toMatch(/demo|tenant-a|Net Amount|net_amount|report-a|table-a|warehouse|private|SUM|store-a/);
   const report = JSON.parse(result.stdout);
+  expect(result.stdout).toBe(JSON.stringify(report) + "\n");
   expect(report).toMatchObject({ status: ["checked", "conflict", "insufficient", "unsupported"][code],
     authorizationGranted: false, sourceAuthenticated: false, published: false });
   if (code) {
@@ -194,4 +195,103 @@ describe("Unity Catalog offline metric view review", () => {
   ] as const)("rejects %s without echoing private content", (_, data) => {
     run(3, [{ ...capture, viewSha256: digest(data) }], [data]);
   });
+
+  const encode = (value: unknown) => JSON.stringify(value) + "\n";
+  function batch(code: number, prior: string | null, captures: unknown[], views: string[],
+    edit: Record<string, unknown> = {}, trusted = prior === null ? null : digest(prior)) {
+    const flags = prior === null ? ["--start"] : ["--resume", "prior.json", trusted ?? ""];
+    if (prior !== null) writeFileSync(join(dir, "prior.json"), prior);
+    const link = prior === null ? {} : { previousReportSha256: digest(prior) };
+    const raw = JSON.stringify({ ...scope, ...link, ...edit, captures });
+    writeFileSync(join(dir, "private.json"), raw);
+    const paths = views.map((text, i) => {
+      const file = "view-" + i + ".yaml";
+      writeFileSync(join(dir, file), text);
+      return file;
+    });
+    return command(code, ...flags, "--authorized", "private.json", digest(raw), ...paths);
+  }
+
+  it("matches one-shot decisions across processes and retains only digests and capture times", () => {
+    const replacement = { ...latest, tableId: "table-b" };
+    const whole = run(0, [capture, revised, revised, replacement], [view, changed, changed, view]);
+    expect(whole).not.toHaveProperty("history");
+    const a = batch(0, null, [capture], [view]);
+    const b = batch(0, encode(a), [revised], [changed]);
+    const c = batch(0, encode(b), [revised, replacement], [changed, view]);
+    expect(batch(0, encode(b), [revised, replacement], [changed, view])).toEqual(c);
+    expect([...a.entries, ...b.entries, ...c.entries].map((e, index) => ({ ...e, index }))).toEqual(whole.entries);
+    expect(c.reviews).toBe(1);
+    expect(a.reviews + b.reviews + c.reviews).toBe(whole.reviews);
+    expect(c.history.batches).toEqual([...b.history.batches, {
+      previousReportSha256: digest(encode(b)), registrySha256: digest(JSON.stringify({
+        ...scope, previousReportSha256: digest(encode(b)), captures: [revised, replacement],
+      })), captures: expect.any(Array),
+    }]);
+    expect(c.history.batches[0].captures[0]).toEqual({ at: capture.capturedAt, definition: digest(view),
+      revision: a.entries[0].revision, source: expect.stringMatching(/^[a-f0-9]{64}$/),
+      object: expect.stringMatching(/^[a-f0-9]{64}$/) });
+  });
+
+  it("blocks retired revisions and conflicting definitions even after a table replacement", () => {
+    const a = batch(0, null, [capture], [view]);
+    const b = batch(0, encode(a), [{ ...later, tableId: "table-b" }], [view]);
+    expect(batch(1, encode(b), [latest], [view]).reason).toBe("retired");
+    expect(batch(1, encode(b), [{ ...latest, viewSha256: digest(changed) }], [changed]).reason).toBe("source-revision");
+    expect(batch(1, encode(b), [capture], [view]).reason).toBe("older-capture");
+    expect(batch(1, encode(b), [capture, latest], [view, "wrong file"]).reason).toBe("older-capture");
+    expect(batch(1, encode(b), [revised], [changed]).reason).toBe("ambiguous-order");
+    expect(batch(1, encode(b), [{ ...latest, tableId: "table-b" }, latest], [view, view]).reason).toBe("ambiguous-order");
+  });
+
+  it("requires the receiver pin and the registry link and cannot restart a continuation", () => {
+    const a = encode(batch(0, null, [capture], [view]));
+    const b = encode(batch(0, a, [later], [view]));
+    expect(batch(2, a, [later], [view], {}, "-").reason).toBe("history-pin");
+    expect(batch(2, a, [later], [view], { previousReportSha256: undefined }).reason).toBe("history-required");
+    expect(batch(2, null, [later], [view], { previousReportSha256: digest(a) }).reason).toBe("history-required");
+    expect(run(2, [latest], [view], { previousReportSha256: digest(b) }).reason).toBe("history-required");
+    expect(batch(1, a, [latest], [view], { previousReportSha256: digest(b) }).reason).toBe("predecessor");
+    expect(batch(1, a, [latest], [view], { previousReportSha256: digest(b) }, digest(b)).reason).toBe("digest");
+    expect(command(2, "--resume", "missing", digest(b), "--revoked", "missing", digest(view)).reason).toBe("access-or-pin");
+  });
+
+  it.each(["tenantId", "instance", "metastoreId", "binding", "measure"])("blocks a change in %s before parsing new YAML", k => {
+    const a = encode(batch(0, null, [capture], [view]));
+    expect(batch(1, a, [later], ["invalid YAML ["], { [k]: "Other" }).reason).toBe("scope");
+  });
+
+  it("replays retained decisions rather than trusting a re-pinned report", () => {
+    const a = batch(0, null, [capture], [view]);
+    for (const altered of [
+      encode({ ...a, reviews: 0 }), encode({ ...a, published: true }),
+      encode({ ...a, entries: [{ ...a.entries[0], decision: "repeat" }] }),
+      encode(a).replace('{"status"', '{"status":"checked","status"'), encode(a).trim(),
+    ]) expect(batch(1, altered, [later], [view]).reason).toBe("history-report");
+    expect(batch(3, encode(run(0, [capture], [view])), [later], [view]).reason).toBe("history");
+    a.history.batches[0].captures[0].raw = "private";
+    expect(batch(3, encode(a), [later], [view]).reason).toBe("observation");
+  });
+
+  it("rejects removed, reordered or rewritten intermediate batches even with a new outer pin", () => {
+    const a = batch(0, null, [capture], [view]);
+    const b = batch(0, encode(a), [later], [view]);
+    const c = batch(0, encode(b), [latest], [view]);
+    const [first, middle, last] = c.history.batches;
+    for (const batches of [[first, last], [first, last, middle], [first, { ...middle, registrySha256: digest("other") }, last]]) {
+      const raw = encode({ ...c, history: { ...c.history, batches } });
+      expect(batch(1, raw, [latest], [view]).reason).toBe("predecessor");
+    }
+  });
+
+  it("continues past one registry without silently evicting older checks", () => {
+    const captures = Array(64).fill(capture), views = Array(64).fill(view);
+    let raw: string | null = null;
+    for (let i = 0; i < 16; i++) {
+      const result = batch(0, raw, captures, views);
+      expect(result.reviews).toBe(i === 0 ? 1 : 0);
+      raw = encode(result);
+    }
+    expect(batch(3, raw, [later], ["wrong file"]).reason).toBe("history-limit");
+  }, 30000);
 });
