@@ -1,9 +1,7 @@
-import { bigQueryByteCeiling } from "./bigquery-byte-ceiling";
-import { intentJobIdentity } from "./bigquery-job-identity";
 import { canonicalControlJson, isApprovalContract, isEvidenceReceipt, isSemanticRelease, sha256Text } from "./control-objects";
 import type { ControlAccess } from "./control-storage";
+import { compileDelegatedReadScope } from "./delegated-read-scope";
 import { bindMetricRead, type MetricRead } from "./dispatch-authority";
-import { compileReleasedMetric } from "./metric-compiler";
 import { submitPreparedRead } from "./read-submission";
 
 type Terms = {
@@ -32,25 +30,13 @@ async function compileHandoff(access: ControlAccess, intentId: string, subject: 
       contract.id !== receipt.contractId || release.id !== receipt.semanticReleaseId || contract.semanticReleaseId !== release.id ||
       contract.actionDigest !== actionDigest || contract.agentId !== agentId || contract.principalId !== principalId ||
       receipt.id !== row.receipt_id || receipt.intentId !== intentId || receipt.outcome !== "pending") throw new Error("Invalid handoff evidence");
-  const { jobReference, labels } = await intentJobIdentity({ tenantId,intentId,actionDigest,projectId: row.project_id,location: row.location });
-  const cap = bigQueryByteCeiling(row.reserved_units,row.micro_usd_per_tib,row.max_job_bytes);
+  const { body, digest, labels, jobReference, reviewScope } = await compileDelegatedReadScope({
+    contract, release, intentId, operatorId: operator, audience, definitionJson: row.definition_json, canonicalAction,
+    projectId: row.project_id, location: row.location, reservedMicroUsd: row.reserved_units,
+    microUsdPerTiB: row.micro_usd_per_tib, maxJobBytes: row.max_job_bytes,
+  });
   if (jobReference.jobId !== row.job_id || labels.odap_action !== row.action_tag || row.receipt_id !== "pending_"+row.job_id ||
-      cap !== row.byte_cap) throw new Error("Invalid prepared handoff binding");
-  const compiled = await compileReleasedMetric(release,row.definition_json,canonicalAction,row.project_id);
-  const body = canonicalControlJson({ jobReference, configuration: { labels, query: { ...compiled, maximumBytesBilled: String(cap) } } });
-  const digest = await sha256Text(body);
-  // The compiler validated the closed definition and its binding to this action.
-  const { table, metricId } = JSON.parse(row.definition_json) as {
-    table: { project: string; dataset: string; name: string }; metricId: string;
-  };
-  const reviewScope = {
-    tenantId, intentId, operatorId: operator, audience, principalId, agentId,
-    contractId: contract.id, policyRevision: contract.policyRevision, expiresAt: contract.expiresAt,
-    releaseId: release.id, sourceRevision: release.sourceRevision, definitionDigest: release.definitionDigest,
-    target: contract.target, metricId, actionDigest, table, jobReference, compiledBodyDigest: digest,
-    reservationId: contract.reservationId, reservedMicroUsd: row.reserved_units,
-    microUsdPerTiB: row.micro_usd_per_tib, maxJobBytes: row.max_job_bytes, maximumBytesBilled: cap,
-  };
+      reviewScope.maximumBytesBilled !== row.byte_cap) throw new Error("Invalid prepared handoff binding");
   return { db, args, row, body, digest, receipt, jobReference, reviewScope };
 }
 

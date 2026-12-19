@@ -7,12 +7,12 @@ import { readOwnAdmission } from "../../../lib/delegated-admission";
 import { readDelegatedBilling, reconcileDelegatedBill } from "../../../lib/delegated-billing";
 import { handoffDelegatedRead, previewDelegatedRead } from "../../../lib/delegated-handoff";
 import { observeDelegatedClaim, readDelegatedRecovery } from "../../../lib/delegated-job-recovery";
+import { verifyReviewedDelegatedRead } from "../../../lib/delegated-review-evidence";
 import { bindMetricRead } from "../../../lib/dispatch-authority";
 import { readEvidenceCoverage } from "../../../lib/evidence-coverage";
 import { PreDispatchStopUnavailableError, readPreDispatchStop, stopBeforeDispatch } from "../../../lib/pre-dispatch-stop";
-import { verifySettledEvidence } from "../../../lib/settled-evidence";
 import { exportSettledEvidence } from "../../../lib/settled-evidence-export";
-import { aggregate, setup, withLedger } from "./replay";
+import { aggregate, definition, setup, withLedger } from "./replay";
 
 async function shutdown(db: D1Database) {
   const { prepare, operator, reader, subject, paidRead } = await setup(db);
@@ -21,6 +21,7 @@ async function shutdown(db: D1Database) {
   const uncertain = await prepare("lost", "paid");
   const parkedId = parked.snapshot.intentId, { intentId, contractId } = uncertain.snapshot;
   const { scope, scopeDigest } = await previewDelegatedRead(operator, intentId, subject, paidRead);
+  const scopeJson = canonicalControlJson(scope);
   assert.deepEqual(scope.table, { project: "demo-project", dataset: "analytics", name: "orders" });
   assert.equal(scope.jobReference.location, "US");
   const expected = await bindMetricRead({ target: "orders", metricId: "netCents", parameters: { status: "paid", year: 2026 } });
@@ -114,8 +115,18 @@ async function shutdown(db: D1Database) {
   assert.equal(final.state, "settled");
   const evidence = await exportSettledEvidence(operator, intentId, audience);
   assert(evidence);
-  const verified = await verifySettledEvidence(evidence.json, { tenantId: operator.tenantId, intentId, audience }, evidence.digest);
+  const records = { scopeJson, evidenceJson: evidence.json, canonicalAction: expected.canonicalAction,
+    definitionJson: canonicalControlJson(definition) };
+  const pins = { expectedScopeDigest: scopeDigest, expectedEvidenceDigest: evidence.digest };
+  const verified = await verifyReviewedDelegatedRead(records, pins);
+  assert.equal(verified.scopeMatched, true);
+  assert.equal(verified.warehouseResultVerified, false);
+  assert.equal(verified.reservedMicroUsd, 80);
+  assert.equal(verified.overrunMicroUsd, 0);
   assert.equal(verified.actualMicroUsd, 12);
+  const changed = await bindMetricRead({ ...paidRead, parameters: { status: "refunded", year: 2026 } });
+  await assert.rejects(verifyReviewedDelegatedRead({ ...records, canonicalAction: changed.canonicalAction }, pins),
+    { message: "Reviewed action mismatch" });
   assert.deepEqual(await settle(12), final);
   await assert.rejects(settle(13), { message: "Delegated billing evidence conflict" });
   assert.deepEqual(await exportSettledEvidence(operator, intentId, audience), evidence);

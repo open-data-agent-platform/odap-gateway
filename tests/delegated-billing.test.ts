@@ -4,12 +4,16 @@ import { tmpdir } from "node:os";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { readDelegatedBilling, reconcileDelegatedBill } from "../lib/delegated-billing";
 import { observeDelegatedClaim } from "../lib/delegated-job-recovery";
-import { canonicalControlJson } from "../lib/control-objects";
+import { canonicalControlJson, sha256Text } from "../lib/control-objects";
+import { previewDelegatedRead } from "../lib/delegated-handoff";
+import { verifyReviewedDelegatedRead } from "../lib/delegated-review-evidence";
+import { bindMetricRead } from "../lib/dispatch-authority";
 import { readEvidenceCoverage } from "../lib/evidence-coverage";
 import { readOwnAdmission } from "../lib/delegated-admission";
 import { delegatedSettledEvidenceProfile, settledEvidenceProfile, verifySettledEvidence } from "../lib/settled-evidence";
 import { exportSettledEvidence } from "../lib/settled-evidence-export";
 import { delegationFixture } from "./fixtures/delegation";
+import metric from "./fixtures/revenue-metric.json";
 import { corruptTerminalEnrichment } from "./fixtures/conflicting-terminal";
 import { jobDatabase, jobSqlite } from "./fixtures/job-sqlite";
 import { readOwnIntentReceipt } from "../lib/requester-intent-receipt";
@@ -48,6 +52,64 @@ describe("claim-attributed delegated billing", { timeout:25000 }, () => {
     await upgrade();
   });
   afterAll(async () => { if (dir) await rm(dir,{ recursive:true,force:true }); });
+
+  async function reviewedSettlement() {
+    const action = { target: "orders", metricId: "revenue", parameters: { year: 2026 } };
+    const { scope, scopeDigest } = await previewDelegatedRead({ ...owner, db: jobDatabase(() => prepared, "readonly") },
+      intentId, { audience, principalId: "google:reader", agentId: "reporter" }, action);
+    await terminal("invalidQuery");
+    await bill(charge(125));
+    const evidence = await exportSettledEvidence(owner, intentId, audience);
+    if (!evidence) throw new Error("Expected a settled read");
+    const records = { scopeJson: canonicalControlJson(scope), evidenceJson: evidence.json,
+      definitionJson: canonicalControlJson(metric), canonicalAction: (await bindMetricRead(action)).canonicalAction };
+    const pins = { expectedScopeDigest: scopeDigest, expectedEvidenceDigest: evidence.digest };
+    return { records, pins, scope };
+  }
+
+  it("matches the original review even for a failed job and reports its overrun without exposing the request", async () => {
+    const { records, pins } = await reviewedSettlement();
+    expect(await verifyReviewedDelegatedRead(records, pins)).toEqual({
+      scopeMatched: true, scopeDigest: pins.expectedScopeDigest, evidenceDigest: pins.expectedEvidenceDigest,
+      receiptId: "final_" + ref.jobId, outcome: "failed", actualMicroUsd: 125, reservedMicroUsd: 80, overrunMicroUsd: 45,
+      issuerAuthenticated: false, warehouseResultVerified: false,
+    });
+    const changed = canonicalControlJson({ ...metric, table: { ...metric.table, dataset: "other" } });
+    await expect(verifyReviewedDelegatedRead({ ...records, definitionJson: changed }, pins)).rejects.toThrow("Metric release mismatch");
+  });
+
+  it("requires separate pins even if the job and the effective byte cap are unchanged", async () => {
+    const { records, pins, scope } = await reviewedSettlement();
+    for (const field of ["expectedScopeDigest", "expectedEvidenceDigest"]) {
+      await expect(verifyReviewedDelegatedRead(records, { ...pins, [field]: undefined })).rejects.toThrow("digests required");
+      await expect(verifyReviewedDelegatedRead(records, { ...pins, [field]: scope.compiledBodyDigest })).rejects.toThrow("checksum mismatch");
+    }
+    const scopeJson = canonicalControlJson({ ...scope, reservedMicroUsd: 160, microUsdPerTiB: 10000000 });
+    await expect(verifyReviewedDelegatedRead({ ...records, scopeJson }, pins)).rejects.toThrow("Review checksum mismatch");
+    for (const change of [{ maxJobBytes: 1 }, { extra: true }, { table: { ...scope.table, name: "other" } }]) {
+      const scopeJson = canonicalControlJson({ ...scope, ...change });
+      await expect(verifyReviewedDelegatedRead({ ...records, scopeJson },
+        { ...pins, expectedScopeDigest: await sha256Text(scopeJson) })).rejects.toThrow("does not match reviewed scope");
+    }
+  });
+
+  it("rejects a separately consistent export with a different claimant, contract, cap or job body", async () => {
+    const { records, pins, scope } = await reviewedSettlement();
+    const { job, contract, delegation } = JSON.parse(records.evidenceJson);
+    const other = await sha256Text("other job");
+    for (const change of [
+      { job: { ...job, claimedBy: "google:other" } },
+      { contract: { ...contract, policyRevision: "other" } },
+      { job: { ...job, maximumBytesBilled: 1 } },
+      { delegation: { ...delegation, claimDigest: other, observedDigest: other, billedDigest: other } },
+    ]) {
+      const evidenceJson = canonicalControlJson({ ...JSON.parse(records.evidenceJson), ...change });
+      const expectedEvidenceDigest = await sha256Text(evidenceJson);
+      expect((await verifySettledEvidence(evidenceJson, scope, expectedEvidenceDigest)).consistent).toBe(true);
+      await expect(verifyReviewedDelegatedRead({ ...records, evidenceJson },
+        { ...pins, expectedEvidenceDigest })).rejects.toThrow("does not match reviewed scope");
+    }
+  });
 
   it.each(["pending","settled without pending event","settled without final event"])(
     "requires a receipt creation event on the delegated chain: %s", async phase => {

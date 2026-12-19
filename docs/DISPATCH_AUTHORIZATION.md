@@ -88,6 +88,35 @@ pending receipt. `handed-off` means the callback returned, not that any remote
 service accepted a job. [Delegated observation-only recovery](BIGQUERY_JOB_RECOVERY.md#terminal-observations-without-a-bill)
 is a separate offline-tested step and cannot resubmit the job.
 
+### Checking a settled read against the review
+
+For a delegated BigQuery read, keep the canonical preview scope, the
+approved definition and the exact structured action in controlled storage.
+After final billing, obtain the canonical delegated export. Use **separately
+trusted** digests for the pre-claim review and the settled export, not ones
+recalculated from the files under review. In a trusted local host:
+
+```ts
+import { verifyReviewedDelegatedRead } from "./lib/delegated-review-evidence";
+
+const report = await verifyReviewedDelegatedRead({
+  scopeJson,     // canonicalControlJson(preview.scope) retained before handoff
+  definitionJson, canonicalAction, // released definition and bindMetricRead(action).canonicalAction
+  evidenceJson,  // exportSettledEvidence(...).json
+}, { expectedScopeDigest, expectedEvidenceDigest });
+```
+
+This offline helper reuses the settled evidence checks, rebuilds the job
+and compares its digest, original claimant, byte ceiling and full review
+scope. It needs neither a database nor a sender. It throws on mismatch.
+The observer and billing actor need not be the claimant. A match can
+include a failed job and a nonzero overrun. The reservation, rate and
+policy byte limit come from the pinned review, not the bill. Matching
+does not establish that a preview was enforced, authenticate the issuer,
+verify warehouse results or grant permission. Keep raw inputs local;
+parameters and identifiers may be sensitive. The [synthetic exit drill](../examples/governed-read/paid-orders/exit.ts)
+exercises this comparison. The standalone settlement CLI alone does not.
+
 ## Stop before dispatch
 
 `stopBeforeDispatch(access, intentId)` is an internal operation for an

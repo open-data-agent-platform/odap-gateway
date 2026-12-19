@@ -25,7 +25,7 @@ import { exerciseExpiry } from "./expiry";
 declare const REVIEW_MIGRATIONS: string[];
 const tenantId = "t", audience = "test-gateway", agentId = "reporter";
 const subject = { audience, principalId: "google:reader", agentId };
-const definition = {
+export const definition = {
   profile: "odap.bigquery-metric.v1", tenantId, sourceRevision: "s1", target: "orders", metricId: "netCents",
   table: { project: "demo-project", dataset: "analytics", name: "orders" },
   measure: { aggregate: "SUM", column: "net_cents" },
