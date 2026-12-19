@@ -7,7 +7,7 @@ import { observeDelegatedClaim } from "../lib/delegated-job-recovery";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
 import { previewDelegatedRead } from "../lib/delegated-handoff";
 import { inspectPendingDelegatedRead } from "../lib/delegated-pending-review";
-import { verifyAgreedDelegatedSettlement } from "../lib/delegated-preview-check";
+import { verifyAgreedDelegatedSettlement, verifyDelegatedReadHandover } from "../lib/delegated-preview-check";
 import { verifyReviewedDelegatedRead } from "../lib/delegated-review-evidence";
 import { bindMetricRead } from "../lib/dispatch-authority";
 import { readEvidenceCoverage } from "../lib/evidence-coverage";
@@ -142,7 +142,7 @@ describe("claim-attributed delegated billing", { timeout:25000 }, () => {
     return { records, pins, scope };
   }
 
-  async function agreedSettlement() {
+  async function agreedRead() {
     const row = await jobDatabase(() => prepared, "readonly").prepare(`
       SELECT c.payload AS contract,r.payload AS release FROM bigquery_job_bindings b
       JOIN evidence_receipts p ON p.tenant_id=b.tenant_id AND p.id=b.receipt_id
@@ -151,14 +151,104 @@ describe("claim-attributed delegated billing", { timeout:25000 }, () => {
       WHERE b.tenant_id=? AND b.intent_id=? AND b.receipt_id=?`).bind(owner.tenantId, intentId, receiptId)
       .first<{ contract: string; release: string }>();
     if (!row) throw new Error("Missing pre-claim records");
-    const agreed = {
+    return {
       contract: JSON.parse(row.contract), release: JSON.parse(row.release), definition: structuredClone(metric),
       action: structuredClone(action), intentId, operatorId: owner.principalId, audience,
       projectId: "demo-project", location: "US", reservedMicroUsd: 80, microUsdPerTiB: 5000000,
       maxJobBytes: 100000000, reviewedAt,
     };
-    return { agreed, ...await reviewedSettlement() };
   }
+
+  async function agreedSettlement() {
+    return { agreed: await agreedRead(), ...await reviewedSettlement() };
+  }
+
+  async function handover(mode: "bytes" | "enriched" | "failed" | "cancelled") {
+    const agreed = await agreedRead();
+    const { scope, scopeDigest } = await preview();
+    const capture = async () => {
+      const snapshot = await pending(scopeDigest);
+      if (!snapshot) throw new Error("Expected pending snapshot");
+      const pendingJson = canonicalControlJson(snapshot);
+      return { pendingJson, expectedPendingDigest: await sha256Text(pendingJson) };
+    };
+    const waiting = await capture();
+    if (mode !== "bytes") await terminal(mode === "failed" ? "invalidQuery" : mode === "cancelled" ? "stopped" : undefined);
+    if (mode === "bytes" || mode === "enriched") {
+      await observeDelegatedClaim(owner, audience, intentId, async () => Response.json({
+        jobReference: ref, configuration: { jobType: "QUERY", labels: { odap_action: tag }, query: { maximumBytesBilled: cap } },
+        status: { state: "DONE" }, statistics: { query: { totalBytesBilled: "0" } },
+      }));
+    }
+    const observed = await capture();
+    await bill(charge(mode === "cancelled" ? 0 : 125));
+    const evidence = await exportSettledEvidence(owner, intentId, audience);
+    if (!evidence) throw new Error("Expected settlement");
+    const check = ({ pendingJson, expectedPendingDigest }: typeof observed) => verifyDelegatedReadHandover(
+      { scopeJson: canonicalControlJson(scope), evidenceJson: evidence.json, pendingJson },
+      { expectedScopeDigest: scopeDigest, expectedEvidenceDigest: evidence.digest, expectedPendingDigest }, agreed);
+    const repin = async (changes: Record<string, unknown>) => {
+      const pendingJson = canonicalControlJson({ ...JSON.parse(observed.pendingJson), ...changes });
+      return check({ pendingJson, expectedPendingDigest: await sha256Text(pendingJson) });
+    };
+    return { waiting, observed, check, repin, bundle: JSON.parse(evidence.json) };
+  }
+
+  it.each([
+    ["bytes", "succeeded", "matched"],
+    ["enriched", "succeeded", "pending-only"],
+    ["failed", "failed", "unknown"],
+    ["cancelled", "cancelled", "unknown"],
+  ] as const)("links both handover states to the settled claim (%s)", async (mode, outcome, comparison) => {
+    const { waiting, observed, check, bundle } = await handover(mode);
+    const before = await ledger();
+    expect(await check(waiting)).toMatchObject({ pendingDigest: waiting.expectedPendingDigest,
+      pendingState: "pending-terminal", billedBytesComparison: mode === "bytes" ? "settlement-only" : "unknown" });
+    const result = await check(observed);
+    expect(result).toMatchObject({ pendingDigest: observed.expectedPendingDigest,
+      pendingState: "pending-bill", outcome, billedBytesComparison: comparison,
+      actualMicroUsd: mode === "cancelled" ? 0 : 125, overrunMicroUsd: mode === "cancelled" ? 0 : 45,
+      issuedObjectsMatched: true, executionAuthorized: false, warehouseResultVerified: false, issuerAuthenticated: false });
+    expect(bundle.observation.billedBytes).toBe(mode === "bytes" ? 0 : null);
+    expect(JSON.parse(observed.pendingJson).billedBytes).toBe(mode === "bytes" || mode === "enriched" ? 0 : null);
+    expect(result).not.toHaveProperty("billedBytes");
+    expect(await ledger()).toEqual(before);
+  });
+
+  it("requires the retained digest of this exact pending snapshot", async () => {
+    const { observed, waiting, check } = await handover("failed");
+    await expect(check({ ...observed, expectedPendingDigest: "" })).rejects.toThrow("Pinned pending");
+    await expect(check({ ...observed, pendingJson: waiting.pendingJson })).rejects.toThrow("checksum mismatch");
+    const pendingJson = observed.pendingJson + "\n";
+    await expect(check({ pendingJson, expectedPendingDigest: await sha256Text(pendingJson) }))
+      .rejects.toThrow("does not match settlement");
+  });
+
+  it("rejects an inconsistent handover even under a new snapshot digest", async () => {
+    const { repin } = await handover("failed");
+    for (const change of [
+      { pendingReceiptId: "pending_other" }, { claimedAt: "2026-01-01T00:00:00.000Z" },
+      { scopeDigest: await sha256Text("another") }, { reservedMicroUsd: 81 }, { maximumBytesBilled: Number(cap) + 1 },
+      { outcome: "succeeded" }, { observedAt: null }, { actualMicroUsd: 0 }, { state: "pending-terminal" },
+      { executionAuthorized: true }, { warehouseResultVerified: true }, { extra: true },
+    ]) await expect(repin(change)).rejects.toThrow("does not match settlement");
+  });
+
+  it("requires the exact first observation when the export includes bytes", async () => {
+    const { repin } = await handover("bytes");
+    for (const change of [{ billedBytes: 1 }, { billedBytes: null }, { observedAt: "2000-01-01T00:00:00.000Z" }])
+      await expect(repin(change)).rejects.toThrow("does not match settlement");
+  });
+
+  it("bounds pending-only enrichment by the first observation and final bill", async () => {
+    const { repin, bundle } = await handover("enriched");
+    const first = Date.parse(bundle.observation.observedAt), last = Date.parse(bundle.final.recordedAt);
+    for (const ms of [first, last])
+      expect((await repin({ observedAt: new Date(ms).toISOString() })).billedBytesComparison).toBe("pending-only");
+    for (const change of [{ billedBytes: -1 }, { billedBytes: false }, { observedAt: "missing" },
+      { observedAt: new Date(first - 1).toISOString() }, { observedAt: new Date(last + 1).toISOString() }])
+      await expect(repin(change)).rejects.toThrow("Invalid pending byte observation");
+  });
 
   it("compares the original issued objects without returning them or changing the settlement outcome", async () => {
     const { records, pins, agreed } = await agreedSettlement();

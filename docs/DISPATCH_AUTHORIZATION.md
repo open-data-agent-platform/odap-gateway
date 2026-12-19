@@ -263,6 +263,42 @@ checks unverified. Neither `issuedObjectsMatched` nor `reviewTimeInRange`
 authenticates the reviewer or authorizes another read. These additional
 checks are not part of the portable CLI.
 
+### Closing a pending handover
+
+Before settlement, retain `canonicalControlJson(pending)` from a non-null
+[`inspectPendingDelegatedRead`](#checking-an-unsettled-read-against-the-review)
+and keep its digest separately. Do not reconstruct that snapshot after billing.
+With the original terms and the three independently retained digests:
+
+```ts
+import { verifyDelegatedReadHandover } from "./lib/delegated-preview-check";
+
+const audit = await verifyDelegatedReadHandover(
+  { scopeJson, pendingJson, evidenceJson },
+  { expectedScopeDigest, expectedPendingDigest, expectedEvidenceDigest }, agreed,
+);
+```
+
+This offline check includes the original approval check. It links the pending
+receipt, claim time, reservation and byte cap. A `pending-terminal` snapshot
+must have no outcome or byte count. A `pending-bill` outcome must match the
+export. Both must still have a null charge, even for a final zero bill.
+
+The export keeps the first terminal observation. The handover can include
+a later byte count recorded before settlement. Read `billedBytesComparison`
+separately from the monetary result:
+
+| Value | What the records establish |
+| --- | --- |
+| `matched` | Same recorded observation time and byte count, including zero. |
+| `pending-only` | Only the handover contains a count. Its time falls between the first observation and settlement, inclusive. The export cannot confirm this count. |
+| `settlement-only` | The handover was still awaiting a terminal observation. Only the export has a count. |
+| `unknown` | Neither record contains a byte count. |
+
+A conflict throws. Do not infer actual charges from bytes, treat a one-sided
+count as verified, or infer when a snapshot was captured from its observation
+time. This compares local records, not warehouse execution or customer acceptance.
+
 ## Stop before dispatch
 
 `stopBeforeDispatch(access, intentId)` is an internal operation for an

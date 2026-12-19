@@ -9,7 +9,7 @@ import { verifyBlockedDelegatedRead } from "../../../lib/delegated-block-review"
 import { DelegatedHandoffBlockedError, handoffDelegatedRead, previewDelegatedRead } from "../../../lib/delegated-handoff";
 import { observeDelegatedClaim, readDelegatedRecovery } from "../../../lib/delegated-job-recovery";
 import { inspectPendingDelegatedRead } from "../../../lib/delegated-pending-review";
-import { compareDelegatedReadPreview, verifyAgreedDelegatedSettlement } from "../../../lib/delegated-preview-check";
+import { compareDelegatedReadPreview, verifyAgreedDelegatedSettlement, verifyDelegatedReadHandover } from "../../../lib/delegated-preview-check";
 import { verifyReviewedDelegatedRead } from "../../../lib/delegated-review-evidence";
 import { bindMetricRead } from "../../../lib/dispatch-authority";
 import { readEvidenceCoverage } from "../../../lib/evidence-coverage";
@@ -83,6 +83,7 @@ async function shutdown(db: D1Database) {
   await blocked(parkedId);
   const denied = await blocked(intentId);
   const denialPin = await sha256Text(denied);
+  const handovers: { pendingJson: string; expectedPendingDigest: string }[] = [];
 
   async function checkpoint() {
     const coverage = await readEvidenceCoverage(operator);
@@ -124,6 +125,8 @@ async function shutdown(db: D1Database) {
       assert.equal(open.actualMicroUsd, null);
       assert.equal(open.reservedMicroUsd, 80);
       assert.equal(open.maximumBytesBilled, 17592186);
+      const pendingJson = canonicalControlJson(open);
+      handovers.push({ pendingJson, expectedPendingDigest: await sha256Text(pendingJson) });
     }
     return { pendingOutcome: coverage.pendingOutcome, pendingBilling: coverage.pendingBilling,
       settled: coverage.attributedSettlements, reservedMicroUsd: budget.ledger.reservedMicroUsd,
@@ -164,7 +167,14 @@ async function shutdown(db: D1Database) {
   const records = { scopeJson, evidenceJson: evidence.json, canonicalAction: expected.canonicalAction,
     definitionJson: canonicalControlJson(definition) };
   const pins = { expectedScopeDigest: scopeDigest, expectedEvidenceDigest: evidence.digest };
-  const verified = await verifyAgreedDelegatedSettlement({ scopeJson, evidenceJson: evidence.json }, pins, agreed);
+  assert.equal(handovers.length, 2);
+  const [waiting, verified] = await Promise.all(handovers.map(({ pendingJson, expectedPendingDigest }) =>
+    verifyDelegatedReadHandover({ scopeJson, evidenceJson: evidence.json, pendingJson },
+      { ...pins, expectedPendingDigest }, agreed)));
+  assert.equal(waiting.pendingState, "pending-terminal");
+  assert.equal(verified.pendingState, "pending-bill");
+  assert.equal(verified.billedBytesComparison, "unknown");
+  assert.equal(verified.actualMicroUsd, waiting.actualMicroUsd);
   assert.equal(verified.issuedObjectsMatched, true);
   assert.equal(verified.reviewTimeInRange, true);
   assert.equal(verified.executionAuthorized, false);

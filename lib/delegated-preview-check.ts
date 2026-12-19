@@ -53,3 +53,50 @@ export async function verifyAgreedDelegatedSettlement(
     throw new Error("Review outside preparation and claim interval");
   return { ...report, issuedObjectsMatched: true, reviewTimeInRange: true, executionAuthorized: false } as const;
 }
+
+// Link the snapshot retained at handover to the same claim after settlement.
+// The snapshot prefers a byte-enriched sample; the export preserves the first witness.
+export async function verifyDelegatedReadHandover(
+  { scopeJson, evidenceJson, pendingJson }: { scopeJson: string; evidenceJson: string; pendingJson: string },
+  { expectedScopeDigest, expectedEvidenceDigest, expectedPendingDigest }:
+    Parameters<typeof verifyAgreedDelegatedSettlement>[1] & { expectedPendingDigest: string },
+  agreed: AgreedRead,
+) {
+  if (typeof expectedPendingDigest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(expectedPendingDigest) ||
+      typeof pendingJson !== "string" || pendingJson.length > 4096)
+    throw new Error("Pinned pending snapshot required");
+  const report = await verifyAgreedDelegatedSettlement({ scopeJson, evidenceJson },
+    { expectedScopeDigest, expectedEvidenceDigest }, agreed);
+  if (await sha256Text(pendingJson) !== expectedPendingDigest) throw new Error("Pending snapshot checksum mismatch");
+
+  const snapshot = JSON.parse(pendingJson);
+  const { pending, job, observation, final } = JSON.parse(evidenceJson);
+  const pendingState: unknown = snapshot?.state;
+  if (pendingState !== "pending-terminal" && pendingState !== "pending-bill")
+    throw new Error("Invalid pending state");
+  const waiting = pendingState === "pending-terminal";
+  let observedAt: string | null = waiting ? null : observation.observedAt;
+  let billedBytes: number | null = waiting ? null : observation.billedBytes;
+  let billedBytesComparison: "matched" | "unknown" | "settlement-only" | "pending-only";
+  if (observation.billedBytes !== null) {
+    billedBytesComparison = waiting ? "settlement-only" : "matched";
+  } else if (!waiting && snapshot.billedBytes !== null) {
+    if (!Number.isSafeInteger(snapshot.billedBytes) || snapshot.billedBytes < 0 ||
+        !isControlTimestamp(snapshot.observedAt) || snapshot.observedAt < observation.observedAt ||
+        snapshot.observedAt > final.recordedAt) throw new Error("Invalid pending byte observation");
+    observedAt = snapshot.observedAt;
+    billedBytes = snapshot.billedBytes;
+    billedBytesComparison = "pending-only";
+  } else {
+    billedBytesComparison = "unknown";
+  }
+
+  const expected = {
+    scopeDigest: report.scopeDigest, pendingReceiptId: pending.id, claimedAt: job.claimedAt,
+    state: pendingState, outcome: waiting ? null : report.outcome, observedAt, billedBytes,
+    reservedMicroUsd: report.reservedMicroUsd, maximumBytesBilled: job.maximumBytesBilled,
+    actualMicroUsd: null, executionAuthorized: false, warehouseResultVerified: false,
+  };
+  if (canonicalControlJson(expected) !== pendingJson) throw new Error("Pending snapshot does not match settlement");
+  return { ...report, pendingDigest: expectedPendingDigest, pendingState, billedBytesComparison } as const;
+}
