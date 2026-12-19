@@ -1,11 +1,12 @@
 // Shutdown of one synthetic reader with one stopped read and one uncertain submission.
 import assert from "node:assert/strict";
 import { readBudgetReconciliation } from "../../../lib/budget-reconciliation";
-import { canonicalControlJson } from "../../../lib/control-objects";
+import { canonicalControlJson, sha256Text } from "../../../lib/control-objects";
 import type { D1Database } from "../../../lib/d1";
 import { readOwnAdmission } from "../../../lib/delegated-admission";
 import { readDelegatedBilling, reconcileDelegatedBill } from "../../../lib/delegated-billing";
-import { handoffDelegatedRead, previewDelegatedRead } from "../../../lib/delegated-handoff";
+import { verifyBlockedDelegatedRead } from "../../../lib/delegated-block-review";
+import { DelegatedHandoffBlockedError, handoffDelegatedRead, previewDelegatedRead } from "../../../lib/delegated-handoff";
 import { observeDelegatedClaim, readDelegatedRecovery } from "../../../lib/delegated-job-recovery";
 import { inspectPendingDelegatedRead } from "../../../lib/delegated-pending-review";
 import { verifyReviewedDelegatedRead } from "../../../lib/delegated-review-evidence";
@@ -37,9 +38,12 @@ async function shutdown(db: D1Database) {
   };
   async function blocked(id: string) {
     const before = sent.length;
-    await assert.rejects(handoffDelegatedRead(operator, id, subject, paidRead, send),
-      { message: "Delegated handoff unavailable" });
+    const error: unknown = await handoffDelegatedRead(operator, id, subject, paidRead, send)
+      .catch((cause: unknown) => cause);
+    assert(error instanceof DelegatedHandoffBlockedError);
+    assert.equal(error.message, "Delegated handoff unavailable");
     assert.equal(sent.length, before);
+    return canonicalControlJson(error.observation);
   }
 
   const claim = await handoffDelegatedRead(operator, intentId, subject, paidRead, send,
@@ -67,7 +71,8 @@ async function shutdown(db: D1Database) {
   assert.equal(disabled.meta?.changes, 1);
   assert.equal(await readOwnAdmission(reader, audience, contractId), null);
   await blocked(parkedId);
-  await blocked(intentId);
+  const denied = await blocked(intentId);
+  const denialPin = await sha256Text(denied);
 
   async function checkpoint() {
     const coverage = await readEvidenceCoverage(operator);
@@ -122,7 +127,7 @@ async function shutdown(db: D1Database) {
   });
   assert.equal(missing.observation.state, "not-found");
   assert.equal((await readDelegatedRecovery(operator, audience, intentId)).observation, null);
-  await blocked(intentId);
+  const later = await blocked(intentId);
   const pending = await reconcileDelegatedBill(operator, audience, intentId, async () => assert.fail("Premature billing"));
   assert.equal(pending.state, "pending-terminal");
   const notFound = await checkpoint();
@@ -155,6 +160,15 @@ async function shutdown(db: D1Database) {
   assert.equal(verified.reservedMicroUsd, 80);
   assert.equal(verified.overrunMicroUsd, 0);
   assert.equal(verified.actualMicroUsd, 12);
+  // The earlier send settled even though both subsequent attempts were blocked.
+  const attempt = { tenantId: operator.tenantId, operatorId: operator.principalId, intentId,
+    ...subject, action: paidRead, review: null };
+  const check = await verifyBlockedDelegatedRead(denied, attempt, denialPin);
+  assert.equal(check.reason, "unavailable");
+  assert.equal(check.senderInvoked, false);
+  assert.equal(check.providerExecution, "unknown");
+  await assert.rejects(verifyBlockedDelegatedRead(later, attempt, denialPin),
+    { message: "Observation checksum mismatch" });
   const changed = await bindMetricRead({ ...paidRead, parameters: { status: "refunded", year: 2026 } });
   await assert.rejects(verifyReviewedDelegatedRead({ ...records, canonicalAction: changed.canonicalAction }, pins),
     { message: "Reviewed action mismatch" });

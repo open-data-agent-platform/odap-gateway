@@ -124,6 +124,34 @@ call can have sent the job; `providerExecution` remains `unknown`. A sender
 timeout still returns `observation-required`, not a block. This local record
 is not a signed denial, evidence of non-execution, or a new authorization.
 
+### Checking one blocked call offline
+
+At capture, store `canonicalControlJson(error.observation)` in the audit
+record. Save `await sha256Text(observationJson)` separately in a trusted
+location for that invocation. The full checksum covers the reason, claim,
+time and attempt ID that the request digest omits. Do not derive the
+expected checksum from the copy being checked.
+
+Use [the local checker](../lib/delegated-block-review.ts) with the original
+attempted inputs, which may differ from the approved ones:
+
+```ts
+import { verifyBlockedDelegatedRead } from "./lib/delegated-block-review";
+
+const check = await verifyBlockedDelegatedRead(observationJson, {
+  tenantId, operatorId, intentId, audience, principalId, agentId,
+  action: attemptedAction, review: suppliedScopeDigest, // explicitly null for no review
+}, retainedObservationDigest);
+```
+
+This checks one canonical v1 record and its request binding without a
+database or sender. It rejects mismatches and malformed review pins:
+the shared `"invalid"` marker cannot identify the supplied input. A match
+does not establish why eligibility changed or validate the review itself.
+For `claim-unconfirmed`, the claim stays unknown. Even a matching
+`not-attempted` record can coexist with a settled, billed earlier call,
+as in the [synthetic exit drill](../examples/governed-read/paid-orders/exit.ts).
+
 ### Checking an unsettled read against the review
 
 After a claim, a current tenant owner can use the internal

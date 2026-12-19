@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { DelegatedHandoffBlockedError, handoffDelegatedRead, previewDelegatedRead } from "../lib/delegated-handoff";
+import { verifyBlockedDelegatedRead } from "../lib/delegated-block-review";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
 import { dispatchBigQueryMetricRead } from "../lib/bigquery-governed-transport";
 import { bigQueryByteCeiling } from "../lib/bigquery-byte-ceiling";
@@ -16,6 +17,9 @@ const { db, first, sql, keys, post, seedAdmittedDelegation, revoke } = delegatio
 const owner = { db, tenantId: "t", principalId: "google:operator" };
 const subject = { principalId: "google:reader", agentId: "reporter", audience: "test-gateway" };
 const action = { target: "orders", metricId: "revenue", parameters: { year: 2026 } };
+const attempted = (review: string | null) => ({
+  tenantId: owner.tenantId, operatorId: owner.principalId, intentId, ...subject, action, review,
+});
 const handoff = (send: (body: string) => Promise<void>, access = owner) =>
   handoffDelegatedRead(access,intentId,subject,action,send);
 async function block(pending: Promise<unknown>) {
@@ -120,6 +124,64 @@ describe("delegated one-time handoff (local sender)", { timeout: 25000 }, () => 
     expect(JSON.stringify(malformed)).not.toContain("not-for-export");
     expect(send).not.toHaveBeenCalled();
     expect((await ledger()).claims).toBe(0);
+  });
+
+  it("checks an unavailable attempt after withdrawal against the separately held request and full pin", async () => {
+    const { scopeDigest } = await previewDelegatedRead(owner, intentId, subject, action);
+    expect((await revoke(delegationId)).status).toBe(200);
+    const send = vi.fn(), attempt = attempted(scopeDigest);
+    const observation = await block(handoffDelegatedRead(owner, intentId, subject, action, send,
+      { expectedScopeDigest: scopeDigest }));
+    const json = canonicalControlJson(observation), pin = await sha256Text(json);
+    expect(await verifyBlockedDelegatedRead(json, attempt, pin)).toEqual({
+      attemptMatched: true, reason: "unavailable", claim: "not-attempted", senderInvoked: false,
+      providerExecution: "unknown", issuerAuthenticated: false, executionAuthorized: false,
+    });
+    for (const field of ["tenantId", "operatorId", "intentId", "principalId", "agentId", "audience"]) {
+      await expect(verifyBlockedDelegatedRead(json, { ...attempt, [field]: "other" }, pin))
+        .rejects.toThrow("Handoff attempt mismatch");
+    }
+    for (const change of [{ review: null }, { review: pin }, { action: { ...action, parameters: { year: 2025 } } }]) {
+      await expect(verifyBlockedDelegatedRead(json, { ...attempt, ...change }, pin)).rejects.toThrow("Handoff attempt mismatch");
+    }
+    expect(send).not.toHaveBeenCalled();
+    expect((await ledger()).claims).toBe(0);
+  });
+
+  it("checks review mismatch without accepting a changed explanation, another invocation or a lossy pin", async () => {
+    const review = await sha256Text("stale"), send = vi.fn();
+    const reject = (expectedScopeDigest: string) =>
+      block(handoffDelegatedRead(owner, intentId, subject, action, send, { expectedScopeDigest }));
+    const observation = await reject(review), json = canonicalControlJson(observation), pin = await sha256Text(json);
+    expect((await verifyBlockedDelegatedRead(json, attempted(review), pin)).reason).toBe("review-mismatch");
+    for (const changed of [{ ...observation, reason: "unavailable" }, await reject(review)]) {
+      expect(changed.attemptDigest).toBe(observation.attemptDigest);
+      await expect(verifyBlockedDelegatedRead(canonicalControlJson(changed), attempted(review), pin))
+        .rejects.toThrow("Observation checksum mismatch");
+    }
+    await expect(verifyBlockedDelegatedRead(json, attempted(review), "")).rejects.toThrow("Pinned handoff");
+    const malformed = canonicalControlJson(await reject("invalid"));
+    await expect(verifyBlockedDelegatedRead(malformed, attempted("invalid"), await sha256Text(malformed)))
+      .rejects.toThrow("Invalid attempted handoff");
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("rejects inconsistent, noncanonical or unknown observations even with a matching checksum", async () => {
+    const send = vi.fn();
+    await stopBeforeDispatch(owner, intentId);
+    const observation = await block(handoff(send)), attempt = attempted(null);
+    const changes = [
+      { kind: "v2" }, { attemptId: "missing" }, { recordedAt: "2026-02-30T00:00:00.000Z" },
+      { reason: "other" }, { reason: "review-mismatch" }, { claim: "unknown" },
+      { senderInvoked: true }, { providerExecution: "not-sent" }, { extra: true },
+    ];
+    const json = canonicalControlJson(observation);
+    for (const input of ["{", "null", json+" ", '{"reason":"unavailable",'+json.slice(1),
+      ...changes.map(fields => canonicalControlJson({ ...observation, ...fields }))]) {
+      await expect(verifyBlockedDelegatedRead(input, attempt, await sha256Text(input)))
+        .rejects.toThrow("Invalid handoff observation");
+    }
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("does not classify a preview or failed eligibility lookup as a blocked submission", async () => {
@@ -266,6 +328,10 @@ describe("delegated one-time handoff (local sender)", { timeout: 25000 }, () => 
         reason: "claim-unconfirmed", claim: "unknown", senderInvoked: false, providerExecution: "unknown",
       });
       expect(JSON.stringify(observation)).not.toContain("fixture:");
+      const json = canonicalControlJson(observation);
+      expect(await verifyBlockedDelegatedRead(json, attempted(null), await sha256Text(json))).toMatchObject({
+        reason: "claim-unconfirmed", claim: "unknown", providerExecution: "unknown",
+      });
       expect(writes).toBe(1);
       if (change === "lost commit response") await expect(handoff(send)).rejects.toThrow();
       expect(send).not.toHaveBeenCalled();
