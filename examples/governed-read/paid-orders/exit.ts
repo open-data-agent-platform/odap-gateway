@@ -1,0 +1,120 @@
+// Shutdown of one synthetic reader with one stopped read and one uncertain submission.
+import assert from "node:assert/strict";
+import { readBudgetReconciliation } from "../../../lib/budget-reconciliation";
+import { canonicalControlJson } from "../../../lib/control-objects";
+import type { D1Database } from "../../../lib/d1";
+import { readOwnAdmission } from "../../../lib/delegated-admission";
+import { readDelegatedBilling, reconcileDelegatedBill } from "../../../lib/delegated-billing";
+import { handoffDelegatedRead } from "../../../lib/delegated-handoff";
+import { observeDelegatedClaim, readDelegatedRecovery } from "../../../lib/delegated-job-recovery";
+import { readEvidenceCoverage } from "../../../lib/evidence-coverage";
+import { PreDispatchStopUnavailableError, readPreDispatchStop, stopBeforeDispatch } from "../../../lib/pre-dispatch-stop";
+import { verifySettledEvidence } from "../../../lib/settled-evidence";
+import { exportSettledEvidence } from "../../../lib/settled-evidence-export";
+import { aggregate, setup, withLedger } from "./replay";
+
+async function shutdown(db: D1Database) {
+  const { prepare, operator, reader, subject, paidRead } = await setup(db);
+  const { audience } = subject;
+  const parked = await prepare("parked", "paid");
+  const uncertain = await prepare("lost", "paid");
+  const parkedId = parked.snapshot.intentId, { intentId, contractId } = uncertain.snapshot;
+  const sent: string[] = [];
+  const submit = (id: string) => handoffDelegatedRead(operator, id, subject, paidRead, async body => {
+    sent.push(body);
+    throw new Error("Synthetic acknowledgement lost");
+  });
+  async function blocked(id: string) {
+    const before = sent.length;
+    await assert.rejects(submit(id), { message: "Delegated handoff unavailable" });
+    assert.equal(sent.length, before);
+  }
+
+  const claim = await submit(intentId);
+  assert.equal(claim.state, "observation-required");
+  assert.equal(sent.length, 1);
+  const { jobReference, configuration } = JSON.parse(sent[0]);
+  assert.deepEqual(jobReference, claim.jobReference);
+  const netCents = aggregate(canonicalControlJson(configuration), "paid", false);
+
+  await assert.rejects(readPreDispatchStop({ ...operator, tenantId: "other" }, parkedId), PreDispatchStopUnavailableError);
+  const stop = await stopBeforeDispatch(operator, parkedId);
+  assert.equal(stop.state, "stopped");
+  assert.deepEqual(await stopBeforeDispatch(operator, parkedId), stop);
+  await blocked(parkedId);
+  const afterClaim = await stopBeforeDispatch(operator, intentId);
+  assert.equal(afterClaim.state, "already-claimed");
+
+  // Withdraw the requester, not the separate operator needed to reconcile the job.
+  assert((await parked.revoke())?.revokedAt);
+  assert((await uncertain.revoke())?.revokedAt);
+  assert(await readOwnAdmission(reader, audience, contractId));
+  const disabled = await db.prepare("UPDATE control_memberships SET active=0 WHERE tenant_id=? AND principal_id=?")
+    .bind(reader.tenantId, reader.principalId).run();
+  assert.equal(disabled.meta?.changes, 1);
+  assert.equal(await readOwnAdmission(reader, audience, contractId), null);
+  await blocked(parkedId);
+  await blocked(intentId);
+
+  async function checkpoint() {
+    const coverage = await readEvidenceCoverage(operator);
+    const budget = await readBudgetReconciliation(operator, "b");
+    assert(coverage && budget?.consistent);
+    assert.equal(coverage.admitted, 2);
+    assert.equal(coverage.missingEvidence + coverage.unattributedSettlements, 0);
+    assert.equal(coverage.pendingOutcome + coverage.pendingBilling, budget.totals.pendingComponents);
+    assert.equal(budget.ledger.overrunMicroUsd, "0");
+    assert.deepEqual(await readPreDispatchStop(operator, parkedId), stop);
+    assert.equal(await exportSettledEvidence(operator, parkedId, audience), null);
+    const bill = await readDelegatedBilling(operator, audience, intentId);
+    if (bill.state !== "settled") assert.equal(await exportSettledEvidence(operator, intentId, audience), null);
+    return { pendingOutcome: coverage.pendingOutcome, pendingBilling: coverage.pendingBilling,
+      settled: coverage.attributedSettlements, reservedMicroUsd: budget.ledger.reservedMicroUsd,
+      spentMicroUsd: budget.ledger.spentMicroUsd, claimedBill: bill.state,
+      claimedActualMicroUsd: bill.state === "settled" ? bill.actualMicroUsd : null };
+  }
+
+  const missing = await observeDelegatedClaim(operator, audience, intentId, async ref => {
+    assert.deepEqual(ref, jobReference);
+    return new Response(null, { status: 404 });
+  });
+  assert.equal(missing.observation.state, "not-found");
+  assert.equal((await readDelegatedRecovery(operator, audience, intentId)).observation, null);
+  await blocked(intentId);
+  const pending = await reconcileDelegatedBill(operator, audience, intentId, async () => assert.fail("Premature billing"));
+  assert.equal(pending.state, "pending-terminal");
+  const notFound = await checkpoint();
+
+  const done = await observeDelegatedClaim(operator, audience, intentId, async ref => {
+    assert.deepEqual(ref, jobReference);
+    return Response.json({ jobReference, configuration: { jobType: "QUERY", labels: configuration.labels,
+      query: { maximumBytesBilled: configuration.query.maximumBytesBilled } }, status: { state: "DONE" } });
+  });
+  assert.equal(done.observation.state, "succeeded");
+  await reconcileDelegatedBill(operator, audience, intentId, async key => ({
+    ...key, status: "estimated", unit: "micro-USD", amount: 9,
+  }));
+  const estimated = await checkpoint();
+
+  const settle = (amount: number) => reconcileDelegatedBill(operator, audience, intentId, async key => {
+    assert.deepEqual(key.jobReference, jobReference);
+    return { ...key, status: "final", unit: "micro-USD", amount, reference: "fixture:exit" };
+  });
+  const final = await settle(12);
+  assert.equal(final.state, "settled");
+  const evidence = await exportSettledEvidence(operator, intentId, audience);
+  assert(evidence);
+  const verified = await verifySettledEvidence(evidence.json, { tenantId: operator.tenantId, intentId, audience }, evidence.digest);
+  assert.equal(verified.actualMicroUsd, 12);
+  assert.deepEqual(await settle(12), final);
+  await assert.rejects(settle(13), { message: "Delegated billing evidence conflict" });
+  assert.deepEqual(await exportSettledEvidence(operator, intentId, audience), evidence);
+  const reconciled = await checkpoint();
+  assert.equal(sent.length, 1);
+  assert.equal(reconciled.reservedMicroUsd, "80");
+  return { synthetic: true, providerExecution: false, customerAcceptance: false, netCents, sends: sent.length,
+    beforeClaim: stop.state, afterClaim: afterClaim.state, readerDisabled: true, notFound, estimated, reconciled,
+    outstanding: "stopped-read-reservation" };
+}
+
+void withLedger(shutdown).then(report => console.log(JSON.stringify(report)));

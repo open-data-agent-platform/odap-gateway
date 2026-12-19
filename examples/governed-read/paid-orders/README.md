@@ -61,3 +61,32 @@ warehouse result. Send counts measure the fixture callback, not provider
 logs. Integrity checks do not establish issuer identity. The exercise
 does not demonstrate a live integration, customer acceptance, independent
 interoperability or certification.
+
+## Rehearse shutdown and handover
+
+From the repository root with the same build prerequisites, run:
+
+```text
+node examples/governed-read/paid-orders/exit.mjs
+```
+
+This separate drill accepts no inputs and discards its temporary ledger. It is
+not part of the six-file kit. It prepares two approved reads for one reader.
+One stops **before** a dispatch claim. The other loses its acknowledgement
+**after** the claim. Both delegations are revoked and the reader loses access
+to the admission. A separate operator reconciles the original job. Expect
+exactly one local send in total, not a cancellation or a retry.
+
+| Checkpoint | Claimed read | Total reserved (micro-USD) | Recorded spend (micro-USD) |
+| --- | --- | ---: | ---: |
+| `notFound` | Lookup returned 404; actual unknown | 160 | 0 |
+| `estimated` | Succeeded; estimate 9 is not a bill | 160 | 0 |
+| `reconciled` | Final bill 12; duplicate has no effect, conflicting bill rejected | 80 | 12 |
+
+**Do not mark the account closed.** The stopped read is still counted in
+`pendingOutcome`. Its 80 is a reservation, not a charge. A consistent ledger
+does not mean all obligations have cleared. Hand off the stop record and open
+reservation to the budget owner for review. Never infer zero cost from a
+missing job, resubmit it, or release a hold on that basis. Separately confirm
+provider access removal, remaining operator responsibilities and retention
+or deletion of copies. The local drill cannot attest to any of those actions.

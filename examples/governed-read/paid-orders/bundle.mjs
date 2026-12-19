@@ -23,14 +23,20 @@ async function compile(entry, format, define = {}) {
   return outputFiles[0].contents;
 }
 
-export async function buildKit(output, reviewer, extend) {
+export async function compileExercise(entry) {
+  assert(["run.ts", "exit.ts"].includes(entry));
   assert.equal(process.version, "v24.22.1");
   const lock = JSON.parse(source("package-lock.json")).packages;
   assert.equal(lock["node_modules/esbuild"].version, version);
   const migrations = readdirSync("db/migrations").filter(name => name.endsWith(".sql")).sort()
     .map(name => source(join("db/migrations", name)));
-  const replay = await compile("examples/governed-read/paid-orders/replay.ts", "cjs",
+  const replay = await compile("examples/governed-read/paid-orders/" + entry, "cjs",
     { REVIEW_MIGRATIONS: JSON.stringify(migrations) });
+  return { replay, migrations };
+}
+
+export async function buildKit(output, reviewer, extend) {
+  const { replay, migrations } = await compileExercise("run.ts");
   const review = await compile(reviewer, "esm");
   const files = {};
   const emit = (name, bytes) => {

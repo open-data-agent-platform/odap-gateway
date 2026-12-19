@@ -40,7 +40,7 @@ const sql = "SELECT SUM(`net_cents`) AS metric_value FROM `demo-project.analytic
   "WHERE `status` = @p0 AND `order_year` = @p1";
 
 // Execute only the fixed, checked SQL over a fresh in-memory table. This is not BigQuery.
-function aggregate(configuration: string, status: string, afterTax: boolean) {
+export function aggregate(configuration: string, status: string, afterTax: boolean) {
   const { query } = JSON.parse(configuration);
   const expected = afterTax ? sql.replace("net_cents", "after_tax_cents") : sql;
   assert.deepEqual(query, { query: expected, parameterMode: "NAMED", useLegacySql: false, maximumBytesBilled: "17592186",
@@ -61,7 +61,7 @@ function aggregate(configuration: string, status: string, afterTax: boolean) {
   } finally { db.close(); }
 }
 
-async function setup(db: D1Database) {
+export async function setup(db: D1Database) {
   const owner = { db, tenantId, principalId: "google:owner" };
   const reader = { db, tenantId, principalId: subject.principalId };
   const operator = { db, tenantId, principalId: "google:operator" };
@@ -206,10 +206,10 @@ async function setup(db: D1Database) {
     assert.equal(changed.meta?.changes, 1);
     return next;
   }
-  return { prepare, switchRelease };
+  return { prepare, switchRelease, operator, reader, subject, paidRead: read("paid") };
 }
 
-async function exercise(db: D1Database, path: string) {
+export async function exercise(db: D1Database, path: string) {
   const { prepare, switchRelease } = await setup(db);
   const original = await prepare("original", "paid");
   const filter = await original.deny("filter");
@@ -242,7 +242,7 @@ async function exercise(db: D1Database, path: string) {
     refused: { contractId: paid.contractId, intentId: paid.intentId, filter, tenant }, reapproved, recovery, revoked };
 }
 
-async function main() {
+export async function withLedger<T>(run: (db: D1Database, path: string) => Promise<T>) {
   const dir = mkdtempSync(join(tmpdir(), "odap-paid-"));
   try {
     const path = join(dir, "scratch.db");
@@ -251,8 +251,6 @@ async function main() {
       for (const migration of REVIEW_MIGRATIONS) scratch.exec(migration);
     } finally { scratch.close(); }
     const store = openPostgresSqliteControl(path);
-    try { console.log(json(await exercise(store.db, path))); } finally { store.close(); }
+    try { return await run(store.db, path); } finally { store.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
-
-void main();
