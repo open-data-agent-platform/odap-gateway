@@ -124,6 +124,38 @@ call can have sent the job; `providerExecution` remains `unknown`. A sender
 timeout still returns `observation-required`, not a block. This local record
 is not a signed denial, evidence of non-execution, or a new authorization.
 
+### Checking an unsettled read against the review
+
+After a claim, a current tenant owner can use the internal
+[`inspectPendingDelegatedRead`](../lib/delegated-pending-review.ts) to check
+the original review while the job or its bill is still outstanding:
+
+```ts
+const pending = await inspectPendingDelegatedRead(
+  ownerAccess, audience, intentId, reviewedAction, retainedScopeDigest,
+);
+```
+
+Supply the exact structured metric read and the digest retained at review
+time. The owner doing the inspection need not have claimed the job. A
+single local query uses the original claimant, promoted revision, job,
+receipt event and prepared funding terms. The check recompiles the action
+and compares the job digest, byte limit and complete scope. Withdrawing
+the reader or expiring the approval later does not erase a historical
+claim. This does not consult a provider, authorize a retry or settle a bill.
+
+| Snapshot | What can be reported |
+| --- | --- |
+| `pending-terminal` | There is no verified terminal observation yet. Outcome and billed bytes are unknown, including after a 404. |
+| `pending-bill` | A local terminal outcome exists. Billed bytes may still be unknown. Even a known zero byte count is not a final charge. |
+| `null` or error | No usable pending snapshot. Do not infer that the job is absent, complete or free. Check the original intent and use the settled verifier if final evidence exists. |
+
+Both pending states report the original reservation and byte limit separately
+from `actualMicroUsd: null`. Keep any estimate in a separate record. The
+pending receipt identifies the prepared job, not a warehouse result. This
+owner-only snapshot is not a portable settlement export or proof that a
+review was enforced at submission.
+
 ### Checking a settled read against the review
 
 For a delegated BigQuery read, keep the canonical preview scope, the

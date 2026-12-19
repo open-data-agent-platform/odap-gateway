@@ -7,6 +7,7 @@ import { readOwnAdmission } from "../../../lib/delegated-admission";
 import { readDelegatedBilling, reconcileDelegatedBill } from "../../../lib/delegated-billing";
 import { handoffDelegatedRead, previewDelegatedRead } from "../../../lib/delegated-handoff";
 import { observeDelegatedClaim, readDelegatedRecovery } from "../../../lib/delegated-job-recovery";
+import { inspectPendingDelegatedRead } from "../../../lib/delegated-pending-review";
 import { verifyReviewedDelegatedRead } from "../../../lib/delegated-review-evidence";
 import { bindMetricRead } from "../../../lib/dispatch-authority";
 import { readEvidenceCoverage } from "../../../lib/evidence-coverage";
@@ -78,7 +79,19 @@ async function shutdown(db: D1Database) {
     assert.deepEqual(await readPreDispatchStop(operator, parkedId), stop);
     assert.equal(await exportSettledEvidence(operator, parkedId, audience), null);
     const bill = await readDelegatedBilling(operator, audience, intentId);
-    if (bill.state !== "settled") assert.equal(await exportSettledEvidence(operator, intentId, audience), null);
+    const open = await inspectPendingDelegatedRead(operator, audience, intentId, paidRead, scopeDigest);
+    if (bill.state === "settled") {
+      assert.equal(open, null);
+    } else {
+      assert.equal(await exportSettledEvidence(operator, intentId, audience), null);
+      assert(open);
+      assert.equal(open.state, bill.state);
+      assert.equal(open.outcome, bill.state === "pending-terminal" ? null : "succeeded");
+      assert.equal(open.pendingReceiptId, claim.receiptId);
+      assert.equal(open.actualMicroUsd, null);
+      assert.equal(open.reservedMicroUsd, 80);
+      assert.equal(open.maximumBytesBilled, 17592186);
+    }
     return { pendingOutcome: coverage.pendingOutcome, pendingBilling: coverage.pendingBilling,
       settled: coverage.attributedSettlements, reservedMicroUsd: budget.ledger.reservedMicroUsd,
       spentMicroUsd: budget.ledger.spentMicroUsd, claimedBill: bill.state,

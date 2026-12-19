@@ -6,6 +6,7 @@ import { readDelegatedBilling, reconcileDelegatedBill } from "../lib/delegated-b
 import { observeDelegatedClaim } from "../lib/delegated-job-recovery";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
 import { previewDelegatedRead } from "../lib/delegated-handoff";
+import { inspectPendingDelegatedRead } from "../lib/delegated-pending-review";
 import { verifyReviewedDelegatedRead } from "../lib/delegated-review-evidence";
 import { bindMetricRead } from "../lib/dispatch-authority";
 import { readEvidenceCoverage } from "../lib/evidence-coverage";
@@ -53,10 +54,80 @@ describe("claim-attributed delegated billing", { timeout:25000 }, () => {
   });
   afterAll(async () => { if (dir) await rm(dir,{ recursive:true,force:true }); });
 
+  const action = { target: "orders", metricId: "revenue", parameters: { year: 2026 } };
+  const preview = () => previewDelegatedRead({ ...owner, db: jobDatabase(() => prepared, "readonly") },
+    intentId, { audience, principalId: "google:reader", agentId: "reporter" }, action);
+  const inspector = { ...owner, db: jobDatabase(() => file, "readonly") };
+  const pending = (pin: string) => inspectPendingDelegatedRead(inspector, audience, intentId, action, pin);
+
+  it("reviews a pending claim through a missing lookup, a terminal result and a final zero bill", async () => {
+    const before = await ledger(), { scopeDigest } = await preview();
+    const initial = await pending(scopeDigest);
+    expect(initial).toEqual({
+      scopeDigest, pendingReceiptId: receiptId, claimedAt: expect.any(String), observedAt: null,
+      state: "pending-terminal", outcome: null, billedBytes: null, actualMicroUsd: null,
+      reservedMicroUsd: 80, maximumBytesBilled: Number(cap), executionAuthorized: false, warehouseResultVerified: false,
+    });
+    await observeDelegatedClaim(owner, audience, intentId, async () => new Response(null, { status: 404 }));
+    expect(await pending(scopeDigest)).toEqual(initial);
+    await terminal();
+    await bill({ ...charge(9), status: "estimated" });
+    expect(await pending(scopeDigest)).toEqual({ ...initial, state: "pending-bill", outcome: "succeeded",
+      observedAt: expect.any(String) });
+    expect(await ledger()).toEqual(before);
+    expect(await bill(charge(0))).toMatchObject({ state: "settled", actualMicroUsd: 0 });
+    expect(await pending(scopeDigest)).toBeNull();
+  });
+
+  it("reviews a pending claim under current ownership without substituting the inspecting owner", async () => {
+    const { scope, scopeDigest } = await preview();
+    const other = { ...inspector, principalId: "google:owner" };
+    const inspect = (pin: string) => inspectPendingDelegatedRead(other, audience, intentId, action, pin);
+    expect((await revoke(delegationId)).status).toBe(200);
+    await terminal("invalidQuery");
+    await sql("UPDATE control_memberships SET active=0 WHERE principal_id='google:operator'");
+    expect(await pending(scopeDigest)).toBeNull();
+    expect(await inspect(scopeDigest)).toMatchObject({ state: "pending-bill", outcome: "failed", actualMicroUsd: null });
+    const wrong = await sha256Text(canonicalControlJson({ ...scope, operatorId: other.principalId }));
+    await expect(inspect(wrong)).rejects.toThrow("does not match reviewed scope");
+  });
+
+  it("reviews a pending claim only for the pinned action, audience, tenant and original funding", async () => {
+    const { scope, scopeDigest } = await preview();
+    await expect(pending("")).rejects.toThrow("digest required");
+    await expect(pending(scope.compiledBodyDigest)).rejects.toThrow("does not match reviewed scope");
+    const sameCap = await sha256Text(canonicalControlJson({ ...scope, reservedMicroUsd: 160, microUsdPerTiB: 10000000 }));
+    await expect(pending(sameCap)).rejects.toThrow("does not match reviewed scope");
+    expect(await inspectPendingDelegatedRead(inspector, "other", intentId, action, scopeDigest)).toBeNull();
+    expect(await inspectPendingDelegatedRead({ ...inspector, tenantId: "other" }, audience, intentId, action, scopeDigest)).toBeNull();
+    expect(await inspectPendingDelegatedRead(inspector, audience, intentId,
+      { ...action, parameters: { year: 2025 } }, scopeDigest)).toBeNull();
+    const later = { ...owner, db: jobDatabase(() => file, "readonly-after-expiry") };
+    expect(await inspectPendingDelegatedRead(later, audience, intentId, action, scopeDigest))
+      .toMatchObject({ maximumBytesBilled: Number(cap), reservedMicroUsd: 80 });
+  });
+
+  it("reviews a pending claim without inferring a charge from a known zero byte observation", async () => {
+    const { scopeDigest } = await preview();
+    await terminal();
+    await observeDelegatedClaim(owner, audience, intentId, async () => Response.json({
+      jobReference: ref, configuration: { jobType: "QUERY", labels: { odap_action: tag }, query: { maximumBytesBilled: cap } },
+      status: { state: "DONE" }, statistics: { query: { totalBytesBilled: "0" } },
+    }));
+    expect(await pending(scopeDigest)).toMatchObject({ state: "pending-bill", outcome: "succeeded",
+      billedBytes: 0, actualMicroUsd: null });
+  });
+
+  it("reviews a pending claim only with unambiguous terminal observations", async () => {
+    const { scopeDigest } = await preview();
+    await terminal();
+    expect(await pending(scopeDigest)).not.toBeNull();
+    await corruptTerminalEnrichment(sql, intentId);
+    expect(await pending(scopeDigest)).toBeNull();
+  });
+
   async function reviewedSettlement() {
-    const action = { target: "orders", metricId: "revenue", parameters: { year: 2026 } };
-    const { scope, scopeDigest } = await previewDelegatedRead({ ...owner, db: jobDatabase(() => prepared, "readonly") },
-      intentId, { audience, principalId: "google:reader", agentId: "reporter" }, action);
+    const { scope, scopeDigest } = await preview();
     await terminal("invalidQuery");
     await bill(charge(125));
     const evidence = await exportSettledEvidence(owner, intentId, audience);
@@ -120,6 +191,7 @@ describe("claim-attributed delegated billing", { timeout:25000 }, () => {
       expect(Boolean(await exportSettledEvidence(owner,intentId,audience))).toBe(settled);
       const id = phase === "settled without final event" ? "final_"+ref.jobId : receiptId;
       await sql("DELETE FROM control_object_events WHERE tenant_id='t' AND object_kind='receipt' AND object_id=?",[id]);
+      if (!settled) expect(await pending((await preview()).scopeDigest)).toBeNull();
       await expect(requesterReceipt()).rejects.toThrow("Unverified receipt chain");
       expect(await exportSettledEvidence(owner,intentId,audience)).toBeNull();
       expect(await readEvidenceCoverage(owner)).toEqual({...coverage,
