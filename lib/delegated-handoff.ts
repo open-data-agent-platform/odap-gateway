@@ -13,11 +13,9 @@ type Terms = {
 };
 const scope = "tenant_id=? AND intent_id=? AND operator_id=? AND audience=? AND principal_id=? AND agent_id=? AND action_digest=?";
 
-// Internal only. No default sender, HTTP route, credential source, or retry.
-export async function handoffDelegatedRead(access: ControlAccess, intentId: string,
-  subject: { audience: string; principalId: string; agentId: string }, action: MetricRead,
-  sendOnce: (canonicalJob: string) => Promise<void>) {
-  if (typeof sendOnce !== "function") throw new Error("Explicit handoff sender required");
+type Subject = { audience: string; principalId: string; agentId: string };
+
+async function compileHandoff(access: ControlAccess, intentId: string, subject: Subject, action: MetricRead) {
   const { db, tenantId, principalId: operator } = access;
   const { audience, principalId, agentId } = subject;
   const { canonicalAction, actionDigest } = await bindMetricRead(action);
@@ -41,6 +39,37 @@ export async function handoffDelegatedRead(access: ControlAccess, intentId: stri
   const compiled = await compileReleasedMetric(release,row.definition_json,canonicalAction,row.project_id);
   const body = canonicalControlJson({ jobReference, configuration: { labels, query: { ...compiled, maximumBytesBilled: String(cap) } } });
   const digest = await sha256Text(body);
+  // The compiler validated the closed definition and its binding to this action.
+  const { table, metricId } = JSON.parse(row.definition_json) as {
+    table: { project: string; dataset: string; name: string }; metricId: string;
+  };
+  const reviewScope = {
+    tenantId, intentId, operatorId: operator, audience, principalId, agentId,
+    contractId: contract.id, policyRevision: contract.policyRevision, expiresAt: contract.expiresAt,
+    releaseId: release.id, sourceRevision: release.sourceRevision, definitionDigest: release.definitionDigest,
+    target: contract.target, metricId, actionDigest, table, jobReference, compiledBodyDigest: digest,
+    reservationId: contract.reservationId, reservedMicroUsd: row.reserved_units,
+    microUsdPerTiB: row.micro_usd_per_tib, maxJobBytes: row.max_job_bytes, maximumBytesBilled: cap,
+  };
+  return { db, args, row, body, digest, receipt, jobReference, reviewScope };
+}
+
+// A point-in-time comparison only. Do not expose the job body or a callable sender.
+export async function previewDelegatedRead(access: ControlAccess, intentId: string, subject: Subject, action: MetricRead) {
+  const { reviewScope } = await compileHandoff(access, intentId, subject, action);
+  return { scope: reviewScope, scopeDigest: await sha256Text(canonicalControlJson(reviewScope)),
+    executionAuthorized: false as const };
+}
+
+// Internal only. No default sender, HTTP route, credential source, or retry.
+export async function handoffDelegatedRead(access: ControlAccess, intentId: string, subject: Subject, action: MetricRead,
+  sendOnce: (canonicalJob: string) => Promise<void>, review?: { expectedScopeDigest: string }) {
+  if (typeof sendOnce !== "function") throw new Error("Explicit handoff sender required");
+  const expected = review?.expectedScopeDigest;
+  const { db, args, row, body, digest, receipt, jobReference, reviewScope } =
+    await compileHandoff(access, intentId, subject, action);
+  if (review !== undefined && expected !== await sha256Text(canonicalControlJson(reviewScope)))
+    throw new Error("Delegated handoff scope changed");
 
   // Claim after compilation. Only confirmed insertion of this exact snapshot
   // permits even one sender call; an ambiguous database response never does.
@@ -59,7 +88,7 @@ export async function handoffDelegatedRead(access: ControlAccess, intentId: stri
     AND contract_payload=? AND release_payload=? AND receipt_payload=? AND definition_json=?
     AND reserved_units=? AND micro_usd_per_tib=? AND max_job_bytes=?
     RETURNING compiled_body_digest AS digest`).bind(digest,...args,row.job_id,row.action_tag,row.receipt_id,row.project_id,
-      row.location,cap,row.contract_payload,row.release_payload,row.receipt_payload,row.definition_json,row.reserved_units,
+      row.location,row.byte_cap,row.contract_payload,row.release_payload,row.receipt_payload,row.definition_json,row.reserved_units,
       row.micro_usd_per_tib,row.max_job_bytes).first<{ digest: string }>();
     return claim?.digest === digest;
   }, new Error("Delegated handoff not confirmed"));

@@ -5,8 +5,9 @@ import { canonicalControlJson } from "../../../lib/control-objects";
 import type { D1Database } from "../../../lib/d1";
 import { readOwnAdmission } from "../../../lib/delegated-admission";
 import { readDelegatedBilling, reconcileDelegatedBill } from "../../../lib/delegated-billing";
-import { handoffDelegatedRead } from "../../../lib/delegated-handoff";
+import { handoffDelegatedRead, previewDelegatedRead } from "../../../lib/delegated-handoff";
 import { observeDelegatedClaim, readDelegatedRecovery } from "../../../lib/delegated-job-recovery";
+import { bindMetricRead } from "../../../lib/dispatch-authority";
 import { readEvidenceCoverage } from "../../../lib/evidence-coverage";
 import { PreDispatchStopUnavailableError, readPreDispatchStop, stopBeforeDispatch } from "../../../lib/pre-dispatch-stop";
 import { verifySettledEvidence } from "../../../lib/settled-evidence";
@@ -19,18 +20,27 @@ async function shutdown(db: D1Database) {
   const parked = await prepare("parked", "paid");
   const uncertain = await prepare("lost", "paid");
   const parkedId = parked.snapshot.intentId, { intentId, contractId } = uncertain.snapshot;
+  const { scope, scopeDigest } = await previewDelegatedRead(operator, intentId, subject, paidRead);
+  assert.deepEqual(scope.table, { project: "demo-project", dataset: "analytics", name: "orders" });
+  assert.equal(scope.jobReference.location, "US");
+  const expected = await bindMetricRead({ target: "orders", metricId: "netCents", parameters: { status: "paid", year: 2026 } });
+  assert.equal(scope.actionDigest, expected.actionDigest);
+  assert.equal(scope.reservedMicroUsd, 80);
+  assert.equal(scope.maximumBytesBilled, 17592186);
   const sent: string[] = [];
-  const submit = (id: string) => handoffDelegatedRead(operator, id, subject, paidRead, async body => {
+  const send = async (body: string) => {
     sent.push(body);
     throw new Error("Synthetic acknowledgement lost");
-  });
+  };
   async function blocked(id: string) {
     const before = sent.length;
-    await assert.rejects(submit(id), { message: "Delegated handoff unavailable" });
+    await assert.rejects(handoffDelegatedRead(operator, id, subject, paidRead, send),
+      { message: "Delegated handoff unavailable" });
     assert.equal(sent.length, before);
   }
 
-  const claim = await submit(intentId);
+  const claim = await handoffDelegatedRead(operator, intentId, subject, paidRead, send,
+    { expectedScopeDigest: scopeDigest });
   assert.equal(claim.state, "observation-required");
   assert.equal(sent.length, 1);
   const { jobReference, configuration } = JSON.parse(sent[0]);

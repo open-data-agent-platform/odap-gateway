@@ -2,7 +2,7 @@ import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { handoffDelegatedRead } from "../lib/delegated-handoff";
+import { handoffDelegatedRead, previewDelegatedRead } from "../lib/delegated-handoff";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
 import { dispatchBigQueryMetricRead } from "../lib/bigquery-governed-transport";
 import { bigQueryByteCeiling } from "../lib/bigquery-byte-ceiling";
@@ -41,6 +41,66 @@ describe("delegated one-time handoff (local sender)", { timeout: 25000 }, () => 
     await jobSqlite(file,"apply-delegated-handoff");
   });
   afterAll(async () => { if (dir) await rm(dir,{ recursive: true, force: true }); });
+
+  it("previews the fixed scope without a claim or SQL and pins the exact sender bytes", async () => {
+    const before = await ledger();
+    const preview = await previewDelegatedRead(owner, intentId, subject, action);
+    const { scope, scopeDigest } = preview;
+    expect(preview.executionAuthorized).toBe(false);
+    expect(scopeDigest).toBe(await sha256Text(canonicalControlJson(scope)));
+    expect(scope).toEqual({
+      tenantId: "t", intentId, operatorId: owner.principalId, ...subject,
+      contractId: expect.any(String), policyRevision: "p1", expiresAt: expect.any(String),
+      releaseId: "released", sourceRevision: "s1", definitionDigest: expect.stringMatching(/^sha256:/),
+      target: "orders", metricId: "revenue",
+      actionDigest: await sha256Text(canonicalControlJson({ profile: "odap.metric-read.v1", ...action })),
+      table: { project: "demo-project", dataset: "analytics", name: "orders" },
+      jobReference: { projectId: "demo-project", location: "US", jobId },
+      compiledBodyDigest: expect.stringMatching(/^sha256:/), reservationId: expect.any(String),
+      reservedMicroUsd: 80, microUsdPerTiB: 5000000, maxJobBytes: 100000000, maximumBytesBilled: 17592186,
+    });
+    expect(await previewDelegatedRead(owner, intentId, subject, action)).toEqual(preview);
+    expect(await ledger()).toEqual(before);
+    const send = vi.fn<(body: string) => Promise<void>>().mockResolvedValue(undefined);
+    const result = await handoffDelegatedRead(owner, intentId, subject, action, send, { expectedScopeDigest: scopeDigest });
+    expect(result.state).toBe("handed-off");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await sha256Text(send.mock.calls[0][0])).toBe(scope.compiledBodyDigest);
+    await expect(previewDelegatedRead(owner, intentId, subject, action)).rejects.toThrow("handoff unavailable");
+    expect(await ledger()).toEqual({ ...before, claims: 1 });
+  });
+
+  it("does not transfer a review between two valid operators, even with identical job bytes", async () => {
+    const before = await ledger(), send = vi.fn();
+    const other = { ...owner, principalId: "google:owner" };
+    const a = await previewDelegatedRead(owner, intentId, subject, action);
+    const b = await previewDelegatedRead(other, intentId, subject, action);
+    expect(b.scope.compiledBodyDigest).toBe(a.scope.compiledBodyDigest);
+    expect(b.scopeDigest).not.toBe(a.scopeDigest);
+    const wrongBudget = await sha256Text(canonicalControlJson({ ...b.scope, reservedMicroUsd: 79 }));
+    for (const expectedScopeDigest of [a.scopeDigest, b.scope.compiledBodyDigest, wrongBudget, ""]) {
+      await expect(handoffDelegatedRead(other, intentId, subject, action, send, { expectedScopeDigest }))
+        .rejects.toThrow("scope changed");
+    }
+    await expect(handoffDelegatedRead(other, intentId, subject, action, send, {} as { expectedScopeDigest: string }))
+      .rejects.toThrow("scope changed");
+    expect(send).not.toHaveBeenCalled();
+    expect(await ledger()).toEqual(before);
+  });
+
+  it("rechecks current eligibility after preview and denies a changed action or a subsequent stop", async () => {
+    const send = vi.fn();
+    const { scopeDigest } = await previewDelegatedRead(owner, intentId, subject, action);
+    await expect(previewDelegatedRead(owner, intentId, subject, { ...action, parameters: { year: 2025 } }))
+      .rejects.toThrow("handoff unavailable");
+    await expect(previewDelegatedRead({ ...owner, tenantId: "other" }, intentId, subject, action))
+      .rejects.toThrow("handoff unavailable");
+    expect((await stopBeforeDispatch(owner, intentId)).state).toBe("stopped");
+    await expect(handoffDelegatedRead(owner, intentId, subject, action, send, { expectedScopeDigest: scopeDigest }))
+      .rejects.toThrow("handoff unavailable");
+    expect(send).not.toHaveBeenCalled();
+    expect((await ledger()).claims).toBe(0);
+  });
 
   it("compiles the approved action and commits the digest of the exact sender bytes before a single concurrent handoff", async () => {
     const before = await ledger();

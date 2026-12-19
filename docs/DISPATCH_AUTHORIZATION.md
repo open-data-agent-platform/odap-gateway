@@ -61,6 +61,24 @@ with integer arithmetic. A unique claim binds the operator and the digest
 of the exact serialized job body; SQL and parameter values are not logged
 in the claim. The digest identifies bytes, not warehouse execution.
 
+For a scope check before dispatch, a trusted host can call
+`previewDelegatedRead(access, intentId, subject, action)` on an already
+prepared read. Compare `scope` with the independently agreed tenant, operator,
+delegated subject, audience, release, table, job location and cost limits.
+Compare the action digest with `bindMetricRead` of the agreed metric and
+parameters. The preview does not return SQL or raw parameter values; the
+identifiers in it are still sensitive. It makes no claim or reservation,
+does not send a job, and always reports `executionAuthorized: false`.
+
+Retain the reviewed `scopeDigest` separately. Pass
+`{ expectedScopeDigest: reviewedDigest }` as the sixth argument to
+`handoffDelegatedRead` to require a match before claiming. The digest covers
+canonical control JSON of the entire scope, including the compiled body
+digest. Equal job bytes alone do not bind the operator. The original
+five-argument call has no preview comparison. Neither path can use a past
+review to replace live authorization or the final conditional insert.
+The reservation and byte limits cover this read, not total workflow cost.
+
 Only confirmation of that insert permits a single callback. A concurrent
 stop or revocation that wins before the claim prevents the call; after a
 claim neither retracts it. An uncertain storage response never calls the
