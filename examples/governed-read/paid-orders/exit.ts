@@ -9,6 +9,7 @@ import { verifyBlockedDelegatedRead } from "../../../lib/delegated-block-review"
 import { DelegatedHandoffBlockedError, handoffDelegatedRead, previewDelegatedRead } from "../../../lib/delegated-handoff";
 import { observeDelegatedClaim, readDelegatedRecovery } from "../../../lib/delegated-job-recovery";
 import { inspectPendingDelegatedRead } from "../../../lib/delegated-pending-review";
+import { compareDelegatedReadPreview } from "../../../lib/delegated-preview-check";
 import { verifyReviewedDelegatedRead } from "../../../lib/delegated-review-evidence";
 import { bindMetricRead } from "../../../lib/dispatch-authority";
 import { readEvidenceCoverage } from "../../../lib/evidence-coverage";
@@ -23,8 +24,16 @@ async function shutdown(db: D1Database) {
   const parked = await prepare("parked", "paid");
   const uncertain = await prepare("lost", "paid");
   const parkedId = parked.snapshot.intentId, { intentId, contractId } = uncertain.snapshot;
-  const { scope, scopeDigest } = await previewDelegatedRead(operator, intentId, subject, paidRead);
+  const { scope } = await previewDelegatedRead(operator, intentId, subject, paidRead);
   const scopeJson = canonicalControlJson(scope);
+  // Use the original admission records and fixture terms, not values copied from the preview.
+  const { scopeDigest, executionAuthorized } = await compareDelegatedReadPreview(scopeJson, {
+    contract: uncertain.snapshot.contract, release: uncertain.snapshot.release, definition,
+    action: { target: "orders", metricId: "netCents", parameters: { status: "paid", year: 2026 } },
+    intentId, operatorId: "google:operator", audience: "test-gateway", reviewedAt: new Date().toISOString(),
+    projectId: "demo-project", location: "US", reservedMicroUsd: 80, microUsdPerTiB: 5000000, maxJobBytes: 100000000,
+  });
+  assert.equal(executionAuthorized, false);
   assert.deepEqual(scope.table, { project: "demo-project", dataset: "analytics", name: "orders" });
   assert.equal(scope.jobReference.location, "US");
   const expected = await bindMetricRead({ target: "orders", metricId: "netCents", parameters: { status: "paid", year: 2026 } });

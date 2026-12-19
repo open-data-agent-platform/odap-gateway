@@ -70,6 +70,30 @@ parameters. The preview does not return SQL or raw parameter values; the
 identifiers in it are still sensitive. It makes no claim or reservation,
 does not send a job, and always reports `executionAuthorized: false`.
 
+For a human-approved delegated read, a reviewer can rebuild the expected
+scope offline with [compareDelegatedReadPreview](../lib/delegated-preview-check.ts).
+Only the first argument comes from the preview. Obtain the issued approval
+payload and released definition for the exact tenant and intent independently.
+Check the actors, authority reference, source, policy, permitted destination,
+expiry and funding terms against the written agreement before comparing.
+
+```ts
+const checked = await compareDelegatedReadPreview(canonicalControlJson(preview.scope), {
+  contract, release, definition, action, // approved objects and exact structured metric read
+  intentId, operatorId, audience, projectId, location,
+  reservedMicroUsd, microUsdPerTiB, maxJobBytes, reviewedAt, // UTC ISO timestamp with milliseconds
+});
+```
+
+The comparison checks the issued snapshot at the supplied review time,
+recompiles the job and compares the complete canonical preview. It throws
+on mismatch, including different rates or limits with the same byte ceiling.
+Keep `checked.scopeDigest` only after the review is accepted. The digest covers
+the scope, not the review time, authority reference or release owner. Keep
+those records separately. This does not authenticate inputs, check current
+permissions or establish who approved the review. The original issued payload
+is distinct from the live lifecycle after admission.
+
 Retain the reviewed `scopeDigest` separately. Pass
 `{ expectedScopeDigest: reviewedDigest }` as the sixth argument to
 `handoffDelegatedRead` to require a match before claiming. The digest covers

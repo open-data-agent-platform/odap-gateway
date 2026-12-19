@@ -4,12 +4,14 @@ import { tmpdir } from "node:os";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { DelegatedHandoffBlockedError, handoffDelegatedRead, previewDelegatedRead } from "../lib/delegated-handoff";
 import { verifyBlockedDelegatedRead } from "../lib/delegated-block-review";
+import { compareDelegatedReadPreview } from "../lib/delegated-preview-check";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
 import { dispatchBigQueryMetricRead } from "../lib/bigquery-governed-transport";
 import { bigQueryByteCeiling } from "../lib/bigquery-byte-ceiling";
 import { stopBeforeDispatch } from "../lib/pre-dispatch-stop";
 import { delegationFixture } from "./fixtures/delegation";
 import { jobSqlite } from "./fixtures/job-sqlite";
+import metric from "./fixtures/revenue-metric.json";
 
 let dir: string, baseline: string, file: string, enrolled: CryptoKeyPair;
 let intentId: string, delegationId: string, jobId: string, receiptId: string;
@@ -31,6 +33,23 @@ async function block(pending: Promise<unknown>) {
 const ledger = () => first(`SELECT (SELECT count(*) FROM dispatch_claims) claims,
   (SELECT reserved_units FROM control_budgets WHERE tenant_id='t' AND id='b') reserved,
   (SELECT count(*) FROM cost_settlements) settlements,(SELECT count(*) FROM evidence_receipts) receipts`);
+
+async function reviewInputs() {
+  const row = await db.prepare(`SELECT c.payload AS contract, r.payload AS release FROM execution_intents e
+    JOIN approval_contracts c ON c.tenant_id=e.tenant_id AND c.id=e.contract_id
+    JOIN semantic_releases r ON r.tenant_id=c.tenant_id AND r.id=c.release_id
+    WHERE e.tenant_id=? AND e.id=?`).bind(owner.tenantId, intentId).first<{ contract: string; release: string }>();
+  if (!row) throw new Error("Missing admitted contract");
+  const agreed = {
+    contract: JSON.parse(row.contract), release: JSON.parse(row.release), definition: structuredClone(metric),
+    action: structuredClone(action), intentId, operatorId: owner.principalId, audience: subject.audience,
+    projectId: "demo-project", location: "US", reservedMicroUsd: 80, microUsdPerTiB: 5000000,
+    maxJobBytes: 100000000, reviewedAt: new Date().toISOString(),
+  };
+  const { scope, scopeDigest } = await previewDelegatedRead(owner, intentId, subject, action);
+  expect(agreed.contract.id).toBe(scope.contractId);
+  return { agreed, scope, scopeDigest, json: canonicalControlJson(scope) };
+}
 
 describe("delegated one-time handoff (local sender)", { timeout: 25000 }, () => {
   beforeAll(async () => {
@@ -78,6 +97,64 @@ describe("delegated one-time handoff (local sender)", { timeout: 25000 }, () => 
     expect(await sha256Text(send.mock.calls[0][0])).toBe(scope.compiledBodyDigest);
     await expect(previewDelegatedRead(owner, intentId, subject, action)).rejects.toThrow("handoff unavailable");
     expect(await ledger()).toEqual({ ...before, claims: 1 });
+  });
+
+  it("derives the handoff pin from agreed terms without granting execution or changing the ledger", async () => {
+    const before = await ledger();
+    const { agreed, scopeDigest, json } = await reviewInputs();
+    const pending = compareDelegatedReadPreview(json, agreed);
+    agreed.contract.policyRevision = "later";
+    agreed.release.id = "later";
+    agreed.definition.measure.column = "later";
+    agreed.action.parameters.year = 2025;
+    const checked = await pending;
+    expect(checked).toEqual({ scopeMatched: true, scopeDigest, executionAuthorized: false });
+    expect(await ledger()).toEqual(before);
+    await stopBeforeDispatch(owner, intentId);
+    const send = vi.fn();
+    await expect(handoffDelegatedRead(owner, intentId, subject, action, send, { expectedScopeDigest: checked.scopeDigest }))
+      .rejects.toThrow("handoff unavailable");
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("rejects drift even when a different reservation and rate buy the same number of bytes", async () => {
+    const { agreed, scope, json } = await reviewInputs();
+    for (const changed of [
+      { reservedMicroUsd: 160, microUsdPerTiB: 10000000 }, { maxJobBytes: 99999999 },
+      { operatorId: "google:owner" }, { audience: "other" }, { intentId: "other" }, { location: "EU" },
+      { contract: { ...agreed.contract, policyRevision: "p2" } },
+      { contract: { ...agreed.contract, principalId: "other" } },
+    ]) {
+      await expect(compareDelegatedReadPreview(json, { ...agreed, ...changed })).rejects.toThrow("Preview does not match");
+    }
+    for (const changed of [
+      { compiledBodyDigest: scope.actionDigest }, { jobReference: { ...scope.jobReference, jobId: "other" } },
+      { maximumBytesBilled: scope.maximumBytesBilled + 1 }, { extra: true },
+    ]) {
+      await expect(compareDelegatedReadPreview(canonicalControlJson({ ...scope, ...changed }), agreed))
+        .rejects.toThrow("Preview does not match");
+    }
+    await expect(compareDelegatedReadPreview(json + " ", agreed)).rejects.toThrow("Preview does not match");
+  });
+
+  it("checks the agreed action, source, release and contract at the exact review time", async () => {
+    const { agreed, json } = await reviewInputs();
+    const { contract, release } = agreed;
+    const last = new Date(Date.parse(contract.expiresAt) - 1).toISOString();
+    expect((await compareDelegatedReadPreview(json, { ...agreed, reviewedAt: last })).scopeMatched).toBe(true);
+    for (const changed of [
+      { reviewedAt: contract.expiresAt }, { reviewedAt: "unknown" }, { operatorId: "" },
+      { contract: { ...contract, state: "revoked" } }, { contract: { ...contract, schemaVersion: "unknown" } },
+      { contract: { ...contract, authority: { mode: "policy", reference: "rule" } } },
+      { release: { ...release, state: "deprecated" } }, { release: { ...release, id: "other" } },
+      { release: { ...release, tenantId: "other" } }, { release: { ...release, sourceRevision: "other" } },
+    ]) {
+      await expect(compareDelegatedReadPreview(json, { ...agreed, ...changed })).rejects.toThrow("Invalid delegated review terms");
+    }
+    await expect(compareDelegatedReadPreview(json, { ...agreed, action: { ...action, parameters: { year: 2025 } } }))
+      .rejects.toThrow("Agreed action mismatch");
+    const definition = { ...metric, measure: { ...metric.measure, column: "net_after_tax" } };
+    await expect(compareDelegatedReadPreview(json, { ...agreed, definition })).rejects.toThrow("Metric release mismatch");
   });
 
   it("binds the attempted inputs and keeps rejected parameters out of the local observation", async () => {
