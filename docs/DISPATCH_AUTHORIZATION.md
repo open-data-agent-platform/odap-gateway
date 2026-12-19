@@ -209,6 +209,24 @@ a stop. A stop is not a warehouse cancellation, a terminal Evidence Receipt
 or evidence of zero cost. It does not release reserved funds, change the
 consumed contract, or rewrite a pending receipt.
 
+For an exit handover, a current tenant owner can call the internal
+[`readPendingSqlReservations(access, budgetId)`](../lib/sql-reservation-handover.ts).
+Match each intent and reservation ID to the original contract. Compare the
+sum against `readBudgetReconciliation(...).sql.pendingReservedMicroUsd`,
+not the overall ledger, which may also include model and tool holds.
+The reads are separate snapshots; recheck any difference before sign-off.
+
+- `claimed`: check the original job and bill, never resubmit.
+- `stopped` or `legacy-stop`: hand the reservation to the budget owner;
+  only an attributed stop has a stop time.
+- `unclaimed`: no claim or stop is recorded. This does not authorize a send.
+
+An unsettled zero reservation remains listed. An empty list means no
+pending SQL reservations in this budget, not that all costs are final.
+Missing access or budget returns `null`; a failed or oversized read (over
+1,024 entries) is an error, not a partial inventory. This local read
+neither contacts the warehouse nor releases or settles any reservation.
+
 `POST /api/control/{tenant}/dispatch-stops` (under the configured mount) accepts
 exactly `{ "intentId": "..." }` from a signed session with current tenant-owner
 membership and exact same-origin JSON. The body is bounded to 2 KiB with the

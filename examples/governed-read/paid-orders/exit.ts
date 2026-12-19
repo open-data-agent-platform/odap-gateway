@@ -13,6 +13,7 @@ import { bindMetricRead } from "../../../lib/dispatch-authority";
 import { readEvidenceCoverage } from "../../../lib/evidence-coverage";
 import { PreDispatchStopUnavailableError, readPreDispatchStop, stopBeforeDispatch } from "../../../lib/pre-dispatch-stop";
 import { exportSettledEvidence } from "../../../lib/settled-evidence-export";
+import { readPendingSqlReservations } from "../../../lib/sql-reservation-handover";
 import { aggregate, definition, setup, withLedger } from "./replay";
 
 async function shutdown(db: D1Database) {
@@ -79,6 +80,20 @@ async function shutdown(db: D1Database) {
     assert.deepEqual(await readPreDispatchStop(operator, parkedId), stop);
     assert.equal(await exportSettledEvidence(operator, parkedId, audience), null);
     const bill = await readDelegatedBilling(operator, audience, intentId);
+    const holds = await readPendingSqlReservations(operator, "b");
+    assert(holds && stop.state === "stopped");
+    assert.equal(holds.pendingReservedMicroUsd, budget.sql.pendingReservedMicroUsd);
+    assert.equal(holds.items.length, bill.state === "settled" ? 1 : 2);
+    assert.deepEqual(holds.items.find(item => item.intentId === parkedId), {
+      intentId: parkedId, reservationId: parked.snapshot.contract.reservationId, state: "stopped",
+      reservedMicroUsd: 80, actualMicroUsd: null, stoppedAt: stop.stoppedAt,
+    });
+    if (bill.state !== "settled") {
+      assert.deepEqual(holds.items.find(item => item.intentId === intentId), {
+        intentId, reservationId: uncertain.snapshot.contract.reservationId, state: "claimed",
+        reservedMicroUsd: 80, actualMicroUsd: null, stoppedAt: null,
+      });
+    }
     const open = await inspectPendingDelegatedRead(operator, audience, intentId, paidRead, scopeDigest);
     if (bill.state === "settled") {
       assert.equal(open, null);
