@@ -233,6 +233,93 @@ describe("Unity Catalog offline metric view review", () => {
       object: expect.stringMatching(/^[a-f0-9]{64}$/) });
   });
 
+  function compare(code: number, reference: string, candidate: string) {
+    writeFileSync(join(dir, "reference.json"), reference);
+    writeFileSync(join(dir, "candidate.json"), candidate);
+    return command(code, "--compare", "--authorized", "reference.json", digest(reference), "candidate.json", digest(candidate));
+  }
+
+  it("compares the entire retained sequence without reading YAML or exposing observations", () => {
+    const replacement = { ...latest, tableId: "table-b" };
+    const all = encode(batch(0, null, [capture, revised, revised, replacement], [view, changed, changed, view]));
+    const first = encode(batch(0, null, [capture, revised], [view, changed]));
+    const split = encode(batch(0, first, [revised, replacement], [changed, view]));
+    for (let i = 0; i < 4; i++) rmSync(join(dir, "view-" + i + ".yaml"));
+    rmSync(join(dir, "private.json"));
+    expect(compare(0, all, split)).toEqual({
+      status: "checked", sourceAuthenticated: false, authorizationGranted: false, published: false,
+      comparison: { observations: 4, reviews: 3, referenceBatches: 1, candidateBatches: 2,
+        sameBatchBoundaries: false, sameReport: false },
+    });
+    expect(compare(0, split, all).comparison).toMatchObject({ referenceBatches: 2, candidateBatches: 1 });
+    expect(compare(0, split, split).comparison).toMatchObject({ sameBatchBoundaries: true, sameReport: true });
+  });
+
+  it("distinguishes moved boundaries from a change in registry serialization alone", () => {
+    const a = encode(batch(0, null, [capture], [view]));
+    const b = encode(batch(0, a, [later, latest], [view, view]));
+    const c = encode(batch(0, null, [capture, later], [view, view]));
+    const d = encode(batch(0, c, [latest], [view]));
+    expect(compare(0, b, d).comparison).toEqual({ observations: 3, reviews: 1,
+      referenceBatches: 2, candidateBatches: 2, sameBatchBoundaries: false, sameReport: false });
+    const pretty = JSON.stringify({ ...scope, captures: [capture] }, null, 2);
+    writeFileSync(join(dir, "pretty.json"), pretty);
+    const e = encode(command(0, "--start", "--authorized", "pretty.json", digest(pretty), "view-0.yaml"));
+    expect(compare(0, a, e).comparison).toMatchObject({ sameBatchBoundaries: true, sameReport: false });
+  });
+
+  it("does not collapse a missing duplicate, a moved timestamp or a stale prefix", () => {
+    const all = encode(batch(0, null, [capture, capture, latest], [view, view, view]));
+    for (const list of [[capture, latest], [capture, later, latest], [capture, capture]]) {
+      const other = encode(batch(0, null, list, list.map(() => view)));
+      expect(compare(1, all, other).reason).toBe("observation-mismatch");
+    }
+  });
+
+  const middleCapture = { ...later, sourceRevision: "rev-b" };
+  it.each([
+    ["mapping", { ...middleCapture, mappingSha256: digest("another") }, view],
+    ["certification", { ...middleCapture, certificationSha256: digest("another") }, view],
+    ["definition", revised, changed],
+    ["table", { ...middleCapture, tableId: "other" }, view],
+    ["name", { ...middleCapture, fullName: "demo.sales.other" }, view],
+  ] as const)("rejects different intermediate %s despite matching first and last revisions", (_, middle, text) => {
+    const last = { ...latest, tableId: "last" };
+    const all = encode(batch(0, null, [capture, middleCapture, last], [view, view, view]));
+    const other = encode(batch(0, null, [capture, middle, last], [view, text, view]));
+    expect(compare(1, all, other).reason).toBe("observation-mismatch");
+  });
+
+  it("requires both pins and explicit acknowledgement before opening either archive", () => {
+    const flags = ["--compare", "--authorized", "missing", digest(view), "also-missing", digest(view)];
+    for (const [i, value] of [[1, "--revoked"], [3, "-"], [5, "-"]] as const) {
+      const args = flags.slice();
+      args[i] = value;
+      expect(command(2, ...args).reason).toBe("access-or-pin");
+    }
+    expect(command(2, ...flags.slice(0, -1)).reason).toBe("access-or-pin");
+    expect(command(2, ...flags, "unused").reason).toBe("access-or-pin");
+    const a = encode(batch(0, null, [capture], [view]));
+    writeFileSync(join(dir, "archive"), a);
+    for (const pins of [[digest(a), digest(view)], [digest(view), digest(a)]]) {
+      expect(command(1, "--compare", "--authorized", "archive", pins[0], "archive", pins[1]).reason).toBe("digest");
+    }
+  });
+
+  it("replays both archives even for matching pins and rejects incompatible scopes", () => {
+    const a = encode(batch(0, null, [capture], [view]));
+    const b = batch(0, a, [later], [view]);
+    const valid = encode(b);
+    b.history.batches[0].registrySha256 = digest("rewritten");
+    expect(compare(1, encode(b), valid).reason).toBe("predecessor");
+    expect(compare(1, valid, encode(b)).reason).toBe("predecessor");
+    const wrong = encode({ ...JSON.parse(a), reviews: 0 });
+    expect(compare(1, wrong, wrong).reason).toBe("history-report");
+    expect(compare(1, a, encode(batch(0, null, [capture], [view], { binding: "other" }))).reason).toBe("scope");
+    expect(compare(3, a, encode(run(0, [capture], [view]))).reason).toBe("history");
+    expect(compare(3, " ".repeat(512 * 1024 + 1), a).reason).toBe("size-or-type");
+  });
+
   it("blocks retired revisions and conflicting definitions even after a table replacement", () => {
     const a = batch(0, null, [capture], [view]);
     const b = batch(0, encode(a), [{ ...later, tableId: "table-b" }], [view]);
@@ -293,5 +380,6 @@ describe("Unity Catalog offline metric view review", () => {
       raw = encode(result);
     }
     expect(batch(3, raw, [later], ["wrong file"]).reason).toBe("history-limit");
+    expect(compare(0, raw!, raw!).comparison).toMatchObject({ observations: 1024, reviews: 1, sameReport: true });
   }, 30000);
 });

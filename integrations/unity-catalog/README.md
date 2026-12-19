@@ -120,6 +120,42 @@ that history are not detected. The limits are 64 batches and 1,024 captures
 in total, with a 512 KiB input report limit. Exceeding a limit stops review;
 nothing is silently discarded.
 
+## Compare two archived deliveries
+
+Use `--compare` when the same observations were delivered in different
+batches. Supply two complete `--start` or `--resume` reports and their
+independently retained SHA-256 digests. No registry or YAML is needed.
+The command replays both histories, checks their scope and compares every
+observation in order, including timestamps and repeated captures.
+
+```sh
+node integrations/unity-catalog/review.mjs --compare --authorized reference.json "$REFERENCE_SHA256" candidate.json "$CANDIDATE_SHA256"
+```
+
+To try this after the POSIX example above, put its two observations in
+one batch and compare that report with the two-batch delivery:
+
+```sh
+node -e '
+  const r = require("./registry.json");
+  r.captures.push(require(process.argv[1]).captures[0]);
+  console.log(JSON.stringify(r));
+' "$dir/next.json" > "$dir/together.json"
+node "$tool" --start --authorized "$dir/together.json" "$(sha "$dir/together.json")" metric.yaml metric.yaml > "$dir/whole.json"
+node "$tool" --compare --authorized "$dir/second.json" "$(sha "$dir/second.json")" "$dir/whole.json" "$(sha "$dir/whole.json")"
+```
+
+Expect exit 0 and a `comparison` of 2 observations and 1 review across
+the **whole history**. Here `referenceBatches` is 2, `candidateBatches` is 1,
+and both `sameBatchBoundaries` and `sameReport` are false. Boundaries can
+match even if the registry bytes and therefore report digests differ.
+Missing or changed observations give exit 1 (`observation-mismatch`).
+A standalone result has no history and cannot be compared.
+
+An observation match does not transfer approvals, authenticate either
+archive or replace the accepted head. Continue with the original report
+and pin. The comparison summary itself is not a continuation report.
+
 ## Trust and scope
 
 - Only use authorized, redacted exports in a trusted local directory.
