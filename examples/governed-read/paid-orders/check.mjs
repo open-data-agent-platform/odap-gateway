@@ -2,9 +2,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
@@ -102,7 +102,7 @@ function inspectBoundaries(trace) {
   assert.notEqual(replacement.bundle.contract.authority.reference, stale.contract.authority.reference);
 }
 
-function inspect(dir, trace) {
+function inspect(dir, trace, used) {
   const { paid, refused, reapproved, recovery, revoked } = trace;
   const { stale, expiry, replacement } = trace;
   assert.equal(trace.version, "paid-orders-review-2");
@@ -111,9 +111,15 @@ function inspect(dir, trace) {
   assert.deepEqual(trace.rows, [["paid", 2026, 1250, 1100], ["paid", 2026, -150, -150],
     ["refunded", 2026, 3900, 3600], ["paid", 2025, 7000, 6400]]);
   const requests = [paid, reapproved, recovery, revoked, stale, expiry, replacement];
-  for (const key of ["contractId", "intentId"]) {
-    assert(requests.every(item => typeof item[key] === "string" && item[key].length > 0));
-    assert.equal(new Set(requests.map(item => item[key])).size, requests.length, "Duplicate " + key);
+  // One set spans every case in both the fixed and fresh synthetic runs.
+  for (const item of requests) {
+    const contract = (item.bundle ?? item).contract;
+    const ids = { contractId: item.contractId, intentId: item.intentId, reservationId: contract.reservationId };
+    for (const [key, id] of Object.entries(ids)) {
+      assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      assert(!used.has(id), "Duplicate " + key);
+      used.add(id);
+    }
   }
   inspectBoundaries(trace);
   for (const item of [paid, reapproved, recovery, replacement]) {
@@ -155,15 +161,23 @@ function inspect(dir, trace) {
 
 export function checkKit(extraFiles = [], checkExtra) {
   assert.equal(process.version, "v24.22.1", "Use the pinned Node runtime");
-  assert.equal(process.argv.length, 3, "Usage: node review.mjs <trusted-manifest-sha256>");
-  checkInventory(process.argv[2], extraFiles);
+  const [pin, mode, destination] = process.argv.slice(2);
+  assert(process.argv.length === 3 || (process.argv.length === 5 && mode === "--save-rerun" && destination.endsWith(".json")),
+    "Usage: node review.mjs <trusted-manifest-sha256> [--save-rerun <new-file.json>]");
+  checkInventory(pin, extraFiles);
+  const output = destination && resolve(destination);
+  if (output) {
+    const parent = statSync(dirname(output)), kit = statSync(root);
+    assert(parent.isDirectory() && (parent.dev !== kit.dev || parent.ino !== kit.ino), "Save outside the review kit");
+  }
   const trace = JSON.parse(read("trace.json").toString("utf8"));
   checkExtra?.(trace, read, digest);
   const dir = mkdtempSync(join(tmpdir(), "odap-check-"));
+  const used = new Set();
+  let fresh;
   try {
-    inspect(dir, trace);
-    const fresh = run("replay.cjs");
-    assert.notEqual(fresh.paid.intentId, trace.paid.intentId);
+    inspect(dir, trace, used);
+    fresh = run("replay.cjs");
     assert.deepEqual(fresh.definition, trace.definition);
     for (const key of ["paid", "reapproved", "recovery", "replacement"]) {
       const fixed = trace[key], current = fresh[key];
@@ -173,8 +187,15 @@ export function checkKit(extraFiles = [], checkExtra) {
         assert.deepEqual(fixed.bundle.contract[field], current.bundle.contract[field]);
       }
     }
-    inspect(dir, fresh);
+    inspect(dir, fresh, used);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+  let rerun;
+  if (output) {
+    const bytes = Buffer.from(JSON.stringify(fresh));
+    writeFileSync(output, bytes, { flag: "wx", mode: 0o600 });
+    rerun = { manifestSha256: pin, traceSha256: hash(bytes), node: process.version,
+      platform: process.platform, arch: process.arch };
+  }
   console.log(JSON.stringify({ version: trace.version, synthetic: true, fixedAndFresh: true,
     paidNetCents: trace.paid.netCents, changedFilterSends: trace.refused.filter.additionalSends,
     newlyApprovedNetCents: trace.reapproved.netCents, tenantAndRevocationBlocked: true,
@@ -185,5 +206,5 @@ export function checkKit(extraFiles = [], checkExtra) {
     maximumBytesBilled: trace.paid.beforeSettlement.maximumBytesBilled,
     pendingActualMicroUsd: trace.paid.beforeSettlement.actualMicroUsd,
     finalMicroUsd: trace.paid.actualMicroUsd, editedAndUnknownRejected: true,
-    issuerAuthenticated: false, providerExecution: false, independentReview: false }));
+    issuerAuthenticated: false, providerExecution: false, independentReview: false, rerun }));
 }

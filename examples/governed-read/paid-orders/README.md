@@ -47,6 +47,31 @@ code 0, `fixedAndFresh: true` and the observations below. Keep reports outside
 the directory. Record the revision, both digests, environment, result and any
 discrepancy. A maintainer run does not count as independent review.
 
+### Keep the trace from this check
+
+To retain the fresh trace that the reviewer actually checked, use this
+**instead of** the command above. Use a new JSON file in an existing
+directory outside the kit. Only use this option with a reviewed build
+that supports it.
+
+```text
+node review.mjs <manifestSha256> --save-rerun ../rerun.json
+```
+
+Require exit 0 and the same checks as above. The report adds
+`rerun.manifestSha256`, `rerun.traceSha256`, Node version, platform and
+architecture. Check the first digest against your trusted manifest pin
+and the second against the exact saved bytes, without reformatting.
+The file contains synthetic inputs, job details, identifiers and timestamps.
+It is written only after both runs pass and never replaces an existing file.
+Treat any file left by a failed or interrupted command as unusable.
+
+Keep the report with the review record. When sharing a trace, communicate
+its digest separately. Do not substitute the kit's fixed `trace.json` or
+another execution of `replay.cjs`. The runner checks for reused contract,
+intent and reservation IDs across the two runs. This does not identify
+the reviewer or prove independent execution.
+
 | Case | What to inspect in trace.json | Expected result |
 | --- | --- | --- |
 | Approved read | `paid`: release, contract, exact job, receipt and local aggregate | 2026, `status=paid`: 1,250 minus 150 = **1,100 USD cents**. Exclude the 2025 and refunded rows. |

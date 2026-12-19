@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -63,6 +63,78 @@ test("never overwrite a review delivery", () => {
   assert.match(result.stderr, /EEXIST/);
   assert.equal(result.stdout, "");
   assert.equal(hash("manifest.json"), built.manifestSha256);
+});
+
+function saveRerun(file, kit = output, pin = built.manifestSha256) {
+  const result = spawnSync(process.execPath, [join(kit, "review.mjs"), pin, "--save-rerun", file], options);
+  assert.ifError(result.error);
+  assert.equal(result.signal, null);
+  return result;
+}
+
+test("retain the checked rerun and bind the report to the original manifest and the exact bytes", () => {
+  const file = join(work, "fresh run.json");
+  const result = saveRerun(file);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  const bytes = readFileSync(file);
+  const fresh = JSON.parse(bytes);
+  const fixed = JSON.parse(readFileSync(join(output, "trace.json")));
+  assert.notEqual(fixed.paid.intentId, fresh.paid.intentId);
+  assert.equal(fresh.paid.bundle.final.intentId, fresh.paid.intentId);
+  assert.equal(fresh.paid.netCents, 1100);
+  assert.deepEqual(JSON.parse(result.stdout), { ...built.result, rerun: {
+    manifestSha256: built.manifestSha256, traceSha256: createHash("sha256").update(bytes).digest("hex"),
+    node: process.version, platform: process.platform, arch: process.arch,
+  } });
+  assert.equal(hash("manifest.json"), built.manifestSha256);
+});
+
+test("never save a rerun inside the kit", () => {
+  const file = join(output, "fresh.json");
+  const result = saveRerun(file);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Save outside the review kit/);
+  assert.equal(result.stdout, "");
+  assert(!existsSync(file));
+});
+
+test("never replace a retained rerun or report a write failure as success", () => {
+  const file = join(work, "prior.json");
+  writeFileSync(file, "prior");
+  const result = saveRerun(file);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /EEXIST/);
+  assert.equal(result.stdout, "");
+  assert.equal(readFileSync(file, "utf8"), "prior");
+});
+
+test("wrong manifest leaves no return trace", () => {
+  const file = join(work, "rejected.json");
+  const result = saveRerun(file, output, "0".repeat(64));
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Unexpected review manifest/);
+  assert.equal(result.stdout, "");
+  assert(!existsSync(file));
+});
+
+test("a fresh paid intent cannot hide another case reusing a fixed reservation", () => {
+  const kit = join(work, "reused"), file = join(work, "mixed.json");
+  cpSync(output, kit, { recursive: true });
+  const fresh = JSON.parse(execFileSync(process.execPath, ["--disable-warning=ExperimentalWarning", join(kit, "replay.cjs")], options));
+  const fixed = JSON.parse(readFileSync(join(kit, "trace.json")));
+  fresh.expiry.contract.reservationId = fixed.stale.contract.reservationId;
+  const replay = "console.log(" + JSON.stringify(JSON.stringify(fresh)) + ");";
+  const manifest = JSON.parse(readFileSync(join(kit, "manifest.json")));
+  writeFileSync(join(kit, "replay.cjs"), replay);
+  manifest.files["replay.cjs"] = createHash("sha256").update(replay).digest("hex");
+  const raw = JSON.stringify(manifest);
+  writeFileSync(join(kit, "manifest.json"), raw);
+  const result = saveRerun(file, kit, createHash("sha256").update(raw).digest("hex"));
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Duplicate reservationId/);
+  assert.equal(result.stdout, "");
+  assert(!existsSync(file));
 });
 
 exerciseKit(output);
