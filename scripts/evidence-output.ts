@@ -13,7 +13,8 @@ type Report = {
   extensions?: number;
   seriesContinuity?: { retainedCaptures: number; appendedCaptures: number };
 } & (
-  | { outcome: string; actualMicroUsd: number }
+  | { outcome: string; actualMicroUsd: number; scopeMatched?: never }
+  | { outcome: string; actualMicroUsd: number; scopeMatched: true; reservedMicroUsd: number; overrunMicroUsd: number }
   | { verified: number; outcomes: Outcomes; inventoryDigest?: string; continuity?: unknown;
       totalMicroUsd?: string; sqlActualMicroUsd?: string; auxiliary?: Components }
   | Components
@@ -81,6 +82,10 @@ function describe(r: Report) {
   if ("outcome" in r) return [
     "BigQuery recorded outcome: " + r.outcome + ".", claimTiming,
     "SQL cost: " + r.actualMicroUsd + " micro-USD.",
+    ...(r.scopeMatched ? [
+      "Retained review and settlement match. Review enforcement and warehouse result not verified.",
+      "Reviewed reservation: " + r.reservedMicroUsd + " micro-USD. Overrun: " + r.overrunMicroUsd + " micro-USD.",
+    ] : []),
   ];
   if ("settledComponents" in r) return [
     "Auxiliary costs. Timing: recorded settlements checked against reservations.", ...components(r),

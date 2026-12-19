@@ -6,6 +6,9 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { canonicalControlJson } from "../lib/control-objects";
+import { compileDelegatedReadScope } from "../lib/delegated-read-scope";
+import { delegatedSettledEvidenceProfile } from "../lib/settled-evidence";
+import metric from "./fixtures/revenue-metric.json";
 import { auxiliaryEvidence } from "./fixtures/auxiliary-evidence";
 import { syntheticCancellationEvidence } from "./fixtures/cancellation-evidence";
 import { settlement } from "./fixtures/settled-history";
@@ -157,6 +160,78 @@ describe("portable evidence verifier", () => {
     for (const { command } of scenarios) {
       expect((await invoke(command, "--help")).stdout).toContain("Usage: " + command + " ");
     }
+  });
+
+  describe("reviewed delegated settlement", () => {
+    const command = "verify-settled-evidence";
+    const args = ["--reviewed-read", "private-bill", "t", "private-intent", "private-audience",
+      "private-bill.pin", "private-scope", "private-scope.pin", "private-definition", "private-action"];
+    const pin = (text: string) => "sha256:" + sha256(text);
+    const write = (name: string, value: string) => writeFile(join(recipient, name), value);
+    beforeAll(async () => {
+      const [, , , intentId, audience] = args;
+      const sql = await settlement(intentId);
+      const { contract, release, job } = sql;
+      const definitionJson = canonicalControlJson(metric);
+      const canonicalAction = canonicalControlJson({ profile: "odap.metric-read.v1", target: metric.target,
+        metricId: metric.metricId, parameters: { year: 2026 } });
+      release.definitionDigest = pin(definitionJson);
+      sql.intent.actionDigest = contract.actionDigest = pin(canonicalAction);
+      const { reviewScope, labels, digest } = await compileDelegatedReadScope({
+        contract, release, intentId, operatorId: job.claimedBy, audience, definitionJson, canonicalAction,
+        projectId: job.projectId, location: job.location, reservedMicroUsd: 80, microUsdPerTiB: 5000000, maxJobBytes: 100000000,
+      });
+      job.actionTag = labels.odap_action;
+      job.maximumBytesBilled = reviewScope.maximumBytesBilled;
+      sql.bill.actualMicroUsd = sql.settlement.actualMicroUsd = 125;
+      const scope = canonicalControlJson(reviewScope);
+      const bill = canonicalControlJson({ ...sql, profile: delegatedSettledEvidenceProfile, delegation: {
+        admissionAudience: audience, claimAudience: audience, observedAudience: audience, billedAudience: audience,
+        claimDigest: digest, observedDigest: digest, billedDigest: digest, billedProject: job.projectId, billedLocation: job.location,
+      } });
+      await write(args[1], bill);
+      await write(args[5], pin(bill) + "\r\n");
+      await write(args[6], scope);
+      await write(args[7], pin(scope));
+      await write(args[8], definitionJson);
+      await write(args[9], canonicalAction);
+    });
+
+    it("distinguishes a matched review from successful execution or an in-budget charge", async () => {
+      expect((await invoke(command, "--help")).stdout).toContain("--reviewed-read");
+      const plain = await invoke(command, ...args);
+      expect(plain.stderr).toBe("");
+      expect(JSON.parse(plain.stdout)).toMatchObject({ scopeMatched: true, outcome: "cancelled",
+        actualMicroUsd: 125, reservedMicroUsd: 80, overrunMicroUsd: 45, issuerAuthenticated: false, warehouseResultVerified: false });
+      const explained = await invoke(command, "--explain", ...args);
+      expect(explained.stdout).toBe(plain.stdout);
+      expect(explained.stderr).toContain("Retained review and settlement match");
+      expect(explained.stderr).toContain("Overrun: 45 micro-USD");
+      expect(explained.stderr).not.toMatch(/private-|sha256:|demo-project|2026|final_/);
+    });
+
+    it("requires both pins and the expected tenant, intent and audience", async () => {
+      for (const [index, value] of [[2, "peer"], [3, "other"], [4, "gateway"], [5, args[7]], [7, args[5]]] as const) {
+        const changed = [...args];
+        changed[index] = value;
+        await expect(invoke(command, ...changed)).rejects.toMatchObject({ code: 1, signal: null, stdout: "" });
+      }
+      await expect(invoke(command, ...args.slice(0, -1))).rejects.toMatchObject({ code: 2, signal: null, stdout: "" });
+    }, 20000);
+
+    it("refuses changed parameters and ambiguous definitions without disclosing their contents", async () => {
+      const action = await readFile(join(recipient, args[9]), "utf8");
+      const definition = await readFile(join(recipient, args[8]), "utf8");
+      for (const [index, value] of [[9, action.replace("2026", "2025")], [8, '{"target":"private-change",' + definition.slice(1)],
+        [8, definition + " ".repeat(32768)], [9, "private-input"]] as const) {
+        await write("private-changed", value);
+        const changed = [...args];
+        changed[index] = "private-changed";
+        await expect(invoke(command, "--explain", ...changed)).rejects.toMatchObject({
+          code: 1, signal: null, stdout: "", stderr: "Unreadable or invalid evidence input\n",
+        });
+      }
+    }, 20000);
   });
 
   it("checks retained request inventories without Gateway or historical bundle paths", async () => {

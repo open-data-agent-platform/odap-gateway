@@ -115,7 +115,8 @@ policy byte limit come from the pinned review, not the bill. Matching
 does not establish that a preview was enforced, authenticate the issuer,
 verify warehouse results or grant permission. Keep raw inputs local;
 parameters and identifiers may be sensitive. The [synthetic exit drill](../examples/governed-read/paid-orders/exit.ts)
-exercises this comparison. The standalone settlement CLI alone does not.
+exercises this comparison. The [portable CLI](EVIDENCE_VERIFIER.md#compare-a-delegated-read-with-its-review)
+requires the explicit `--reviewed-read` mode to include the pre-claim review.
 
 ## Stop before dispatch
 

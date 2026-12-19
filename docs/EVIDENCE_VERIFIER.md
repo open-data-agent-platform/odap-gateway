@@ -104,6 +104,32 @@ failure; exit 2 indicates invalid usage. An interrupted process is not a pass.
 Consistency does not authenticate the issuer, prove provider behavior, grant
 access, or certify protocol conformance.
 
+## Compare a delegated read with its review
+
+For a settled delegated BigQuery job, use a build whose
+`verify-settled-evidence --help` lists `--reviewed-read`. The ordinary
+settlement check does not compare the original [handoff review](DISPATCH_AUTHORIZATION.md#delegated-handoff-offline).
+Run locally in a controlled directory. Replace the three identifiers
+below with the expected tenant, intent and audience from the review record.
+
+```sh
+node odap-evidence.cjs verify-settled-evidence --explain --reviewed-read settlement.json tenant-id intent-id expected-audience settlement.sha256 scope.json scope.sha256 definition.json action.json
+```
+
+- Supply separate trusted pins for the settled export and the earlier
+  preview scope. The latter is the retained `scopeDigest`, not the digest
+  of the compiled job. Neither pin is the package checksum.
+- Use canonical UTF-8 JSON without a BOM or trailing newline for all four
+  records: the settled export, the preview's `scope` object alone, the
+  released metric definition (at most 32,768 bytes) and the exact
+  `canonicalAction` from `bindMetricRead`, including its profile. Keep
+  these files private: the last two can contain table and parameter values.
+- Require `scopeMatched: true` and check `outcome`, `actualMicroUsd`,
+  `reservedMicroUsd` and `overrunMicroUsd` separately. A failed read or
+  a charge above the reservation can still match. This is not a check of
+  total workflow costs, enforced review or warehouse results. Without a
+  final bill, keep the read pending; do not substitute an estimate or zero.
+
 ## Read a verification report
 
 For any of the five Node commands, put `--explain` immediately after the
