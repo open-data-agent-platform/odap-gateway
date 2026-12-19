@@ -1,55 +1,14 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { retainedSeriesChecks } from "./fixtures/retained-series";
+import { at, delivery, pair, sha, snowflakePin as seriesPin } from "./fixtures/observations";
 
 const dir = mkdtempSync(join(tmpdir(), "snowflake-offline-"));
 copyFileSync("integrations/snowflake/reconcile.py", join(dir, "reconcile.py"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
-
-const at = (second: number) => "2026-12-17T12:00:" + String(second).padStart(2, "0") + ".000Z";
-const sha = (text: string) => createHash("sha256").update(text).digest("hex");
-
-function pair() {
-  const scope = {
-    profile: "odap-snowflake-correlation/v1", tenantId: "private-tenant",
-    accountId: "private-account", cutoffAt: at(40),
-  };
-  const view = { viewId: "private-view", definitionDigest: sha("private-revision") };
-  const turns = [1, 2].map(n => ({
-    requestId: "private-request-" + n, traceId: "private-trace-" + n,
-    agentId: "private-agent", threadId: "private-thread",
-  }));
-  const identities = [1, 2].map(n => ({ principalId: "private-user", roleId: "private-role-" + n }));
-  const requests = turns.map((turn, i) => ({
-    ...turn, ...identities[i], ...view, intentId: "private-intent-" + i,
-    issuedAt: at(5 + i), dueAt: at(20),
-  }));
-  const spans = turns.map((turn, i) => ({
-    ...turn, ...view, queryId: "private-query-" + i, spanId: "private-span-" + i,
-    observedAt: at(11),
-  }));
-  const queries = identities.map((identity, i) => ({
-    ...identity, queryId: spans[i].queryId, outcome: "success", endedAt: at(12), observedAt: at(20),
-  }));
-  return {
-    expected: { ...scope, requests },
-    observed: { ...scope, views: [{ ...view, observedAt: at(1) }], spans, queries },
-  };
-}
-
-type Export = ReturnType<typeof pair>["observed"];
-function delivery(second: number, rows: Partial<Pick<Export, "spans" | "queries" | "views">> = {}): Export {
-  return { ...pair().observed, cutoffAt: at(second), spans: [], queries: [], views: [], ...rows };
-}
-
-function seriesPin(input: ReturnType<typeof pair>, extras: string[]) {
-  return sha(JSON.stringify(["odap-snowflake-exports/v1", sha(JSON.stringify(input.expected)),
-    [sha(JSON.stringify(input.observed)), ...extras.map(sha)]]));
-}
 
 function run(input: ReturnType<typeof pair>, exit: number,
   options: { raw?: string; stale?: "requests" | "observations"; extras?: string[]; series?: string | null; flags?: string[] } = {}) {

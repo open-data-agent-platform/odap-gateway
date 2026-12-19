@@ -1,16 +1,15 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { retainedSeriesChecks } from "./fixtures/retained-series";
+import { attempt, event, listener, sha, trinoPin as seriesPin, trinoScope as scope } from "./fixtures/observations";
 
 const dir = mkdtempSync(join(tmpdir(), "trino-probe-"));
 copyFileSync("integrations/trino/observe.py", join(dir, "observe.py"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const python = process.env.ODAP_TEST_PYTHON || (process.platform === "win32" ? "python" : "python3");
-const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 
 function invoke(args: string[], exit: number) {
   const p = spawnSync(python, ["-I", "-B", "-S", ...args],
@@ -41,29 +40,6 @@ print(json.dumps({"row": row, "calls": calls}))
 `, decision, response], 0));
 }
 
-const scope = { profile: "odap-trino-probe/v1", tenantId: "private-tenant", clusterId: "private-cluster" };
-function attempt(n: number) {
-  return {
-    intentId: "private-i" + n, traceToken: "private-t" + n, user: "private-user",
-    decision: "admitted", calls: 1, queryId: "private-q" + n as string | null,
-  };
-}
-
-function event(n: number, error?: { name: string; code: number }) {
-  return {
-    metadata: { queryId: "private-q" + n, queryState: error ? "FAILED" : "FINISHED" },
-    context: {
-      serverVersion: "483", source: "odap-probe", queryType: "SELECT", user: "private-user",
-      traceToken: "private-t" + n,
-    },
-    statistics: {
-      complete: true, physicalInputBytes: 350, physicalInputRows: 11, peakUserMemoryBytes: 177,
-      outputRows: 1, writtenRows: 0, writtenBytes: 0,
-    },
-    failureInfo: error ? { errorCode: error } : null,
-  };
-}
-
 function check(attempts: ReturnType<typeof attempt>[], events: ReturnType<typeof event>[], exit: number,
   options: { change?: Record<string, string>; raw?: (s: string) => string; stale?: "client" | "listener" } = {}) {
   const client = JSON.stringify({ ...scope, attempts });
@@ -81,14 +57,6 @@ function check(attempts: ReturnType<typeof attempt>[], events: ReturnType<typeof
     executionVerified: false, sourceVerified: false, authorizationGranted: false, costVerified: false,
   });
   return report;
-}
-
-function listener(...events: ReturnType<typeof event>[]) {
-  return JSON.stringify({ ...scope, events });
-}
-
-function seriesPin(client: string, batches: string[]) {
-  return sha(JSON.stringify(["odap-trino-listeners/v1", sha(client), batches.map(sha)]));
 }
 
 function series(client: string, batches: string[], exit: number, pin: string | null = seriesPin(client, batches), flags: string[] = []) {

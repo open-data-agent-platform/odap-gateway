@@ -161,6 +161,9 @@ The [Trino reader](../trino/README.md#compare-with-a-retained-delivery)
 uses the same grouping rule, not the same digest or row identities.
 Run the shared cases with `npx vitest run --dir tests tests/snowflake-reconciliation.test.ts tests/trino-observation.test.ts -t "retained delivery series"`.
 
+For independently registered Snowflake and Trino requests, use
+[paired observation coverage](../observations/README.md) to check both series together.
+
 To reproduce the synthetic checks from a checkout with test dependencies
 installed, run `npx vitest run tests/snowflake-reconciliation.test.ts`.
 The suite runs the script alone in a temporary directory with isolated

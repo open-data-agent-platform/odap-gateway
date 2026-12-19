@@ -283,6 +283,8 @@ The comparison neither retries the probe nor authenticates delivery order.
 
 See the [Snowflake counterpart and shared test command](../snowflake/README.md#compare-with-a-retained-delivery).
 Compare the grouping rule, not row numbers across unrelated cohorts.
+Use [paired observation coverage](../observations/README.md) to compare
+predeclared request pairs against both retained series.
 
 From a checkout with test dependencies installed, run
 `npx vitest run --dir tests tests/trino-observation.test.ts tests/trino-ledger.test.ts`.
