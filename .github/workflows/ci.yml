@@ -105,6 +105,9 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Replay the synthetic paid-orders review offline
+        run: node --test examples/governed-read/paid-orders/smoke.mjs
+
       - name: Build PostgreSQL host
         run: npm run postgresql:build
 

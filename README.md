@@ -6,13 +6,16 @@
 >
 > 任何智能体，任何数据平台，治理皆可验证。
 
+**Reference preview for governed, read-only enterprise data access.**
+当前参考预览聚焦企业 AI 智能体的受控只读数据访问。
+
 [ODAP Gateway](https://googlesql.com/gateway) is the reference implementation
 for governed data access. When an agent asks for a metric, a reviewer should
 be able to check which definition it used, who approved the request and what
 the data platform reported. The Gateway connects those questions through a
 **Semantic Release**, an **Approval Contract** and an **Evidence Receipt**.
 
-[About ODAP](https://googlesql.com/odap) · [Verify evidence offline](docs/EVIDENCE_VERIFIER.md) · [Explore integrations](integrations/README.md)
+[About ODAP](https://googlesql.com/odap) · [Replay a governed read](examples/governed-read/paid-orders/README.md) · [Verify evidence offline](docs/EVIDENCE_VERIFIER.md) · [Explore integrations](integrations/README.md)
 
 **Preview 0.3.0-preview.1.** This preview covers BigQuery workflows and a
 bounded PostgreSQL connector on a separate Node host. It is not a completed Gateway acceptance
@@ -55,6 +58,13 @@ It is a historical assessment, not a certification of this preview.
 
 Next.js (App Router) | Cloudflare Workers and Functions | D1 (SQLite) |
 BigQuery API | PostgreSQL via a separate Node.js host | TypeScript.
+
+## Replay without cloud credentials
+
+Follow the [paid-orders example](examples/governed-read/paid-orders/README.md)
+to check a synthetic approved read, then see what happens when the filter
+changes, authority expires, a submission loses its acknowledgement, the bill
+is late or an export is edited. The offline kit runs without a Gateway server.
 
 ## Run locally
 
