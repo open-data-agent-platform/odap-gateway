@@ -137,4 +137,71 @@ test("a fresh paid intent cannot hide another case reusing a fixed reservation",
   assert(!existsSync(file));
 });
 
+function capture(dir, kit = output, reviewer = built.reviewerSha256, manifest = built.manifestSha256) {
+  const script = join(import.meta.dirname, "capture.mjs");
+  const result = spawnSync(process.execPath, [script, reviewer, manifest, dir], { ...options, cwd: kit });
+  assert.ifError(result.error);
+  assert.equal(result.signal, null);
+  return result;
+}
+
+test("capture preserves the runner's exact output and binds both files to this check", () => {
+  const dir = join(work, "review return");
+  const result = capture(dir);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  assert.deepEqual(readdirSync(dir).sort(), ["capture.json", "report.json", "rerun.json"]);
+  const bytes = readFileSync(join(dir, "report.json"));
+  const trace = readFileSync(join(dir, "rerun.json"));
+  const traceSha256 = createHash("sha256").update(trace).digest("hex");
+  const rerun = { manifestSha256: built.manifestSha256, traceSha256,
+    node: process.version, platform: process.platform, arch: process.arch };
+  assert.deepEqual(bytes, Buffer.from(JSON.stringify({ ...built.result, rerun }) + "\n"));
+  const index = { reviewerSha256: built.reviewerSha256, manifestSha256: built.manifestSha256,
+    exitCode: 0, reportSha256: createHash("sha256").update(bytes).digest("hex"), traceSha256 };
+  assert.deepEqual(JSON.parse(result.stdout), index);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "capture.json"))), index);
+  assert.notEqual(JSON.parse(trace).paid.intentId, JSON.parse(readFileSync(join(output, "trace.json"))).paid.intentId);
+  assert.equal(hash("manifest.json"), built.manifestSha256);
+  const again = capture(dir);
+  assert.equal(again.status, 1);
+  assert.match(again.stderr, /EEXIST/);
+  assert.equal(again.stdout, "");
+  assert.deepEqual(readFileSync(join(dir, "report.json")), bytes);
+});
+
+test("capture checks both external pins before creating the return directory", () => {
+  const dir = join(work, "unverified");
+  for (const [runner, manifest, error] of [
+    ["0".repeat(64), built.manifestSha256, /Unexpected reviewer/],
+    [built.reviewerSha256, "0".repeat(64), /Unexpected manifest/],
+  ]) {
+    const result = capture(dir, output, runner, manifest);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, error);
+    assert.equal(result.stdout, "");
+    assert(!existsSync(dir));
+  }
+});
+
+test("capture refuses to create a return inside the kit", () => {
+  const dir = join(output, "unwanted");
+  const result = capture(dir);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Save outside the review kit/);
+  assert.equal(result.stdout, "");
+  assert(!existsSync(dir));
+});
+
+test("failed kit verification cannot leave a completion record", () => {
+  const kit = join(work, "inconsistent kit"), dir = join(work, "unfinished");
+  cpSync(output, kit, { recursive: true });
+  writeFileSync(join(kit, "trace.json"), "{}");
+  const result = capture(dir, kit);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Review exited with status 1/);
+  assert.equal(result.stdout, "");
+  assert.deepEqual(readdirSync(dir), []);
+});
+
 exerciseKit(output);

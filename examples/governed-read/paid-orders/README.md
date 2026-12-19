@@ -72,6 +72,34 @@ another execution of `replay.cjs`. The runner checks for reused contract,
 intent and reservation IDs across the two runs. This does not identify
 the reviewer or prove independent execution.
 
+### Capture both files without shell redirection
+
+For a byte-exact return, use the optional [capture.mjs](capture.mjs) from
+a trusted source revision. Put it **beside** the kit directory, never in
+it. From inside the same isolated, verified kit, run this **instead of**
+the replay commands above. Use an existing parent outside the kit and a
+new directory name. Supply both separately trusted digests in this order:
+
+```text
+node ../capture.mjs <reviewerSha256> <manifestSha256> ../review-return
+```
+
+The helper checks the runner and manifest before invoking the same
+`--save-rerun` command once. It needs only Node, not a checkout. Require
+a normal exit 0 and all three files:
+
+- `report.json`: the runner's original standard output, including its line
+  ending. Inspect the six cases below.
+- `rerun.json`: the fresh trace from that run.
+- `capture.json`: the runner exit code and SHA-256 values for the runner,
+  manifest, report and trace. This index is written last and printed by
+  the helper. It is **not** the report or an independent source of trust.
+
+Reject incomplete or failed captures. Leave their directories untouched;
+a new invocation is a different run. Preserve both data files as bytes
+and communicate their hashes separately. Do not infer reviewer identity
+or independent execution from this index.
+
 | Case | What to inspect in trace.json | Expected result |
 | --- | --- | --- |
 | Approved read | `paid`: release, contract, exact job, receipt and local aggregate | 2026, `status=paid`: 1,250 minus 150 = **1,100 USD cents**. Exclude the 2025 and refunded rows. |
