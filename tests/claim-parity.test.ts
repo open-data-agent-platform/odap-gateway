@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { openPostgresSqliteControl, PostgresControlStoreError } from "../integrations/postgresql/sqlite-control";
 import { revokeContract } from "../lib/contract-lifecycle";
 import type { D1Database, D1Result, D1Value } from "../lib/d1";
-import { handoffDelegatedRead } from "../lib/delegated-handoff";
+import { DelegatedHandoffBlockedError, handoffDelegatedRead } from "../lib/delegated-handoff";
 import { DelegatedClaimUnavailableError, observeDelegatedClaim, readDelegatedRecovery } from "../lib/delegated-job-recovery";
 import { prepareDelegatedJob } from "../lib/delegated-job-preparation";
 import { claimPostgresRead, inspectPostgresRead, observePostgresRead, PostgresControlDenied } from "../lib/postgresql-control";
@@ -96,9 +96,15 @@ async function bigQuery(db: D1Database) {
         expect(result.state).toBe("handed-off");
         return true;
       } catch (error) {
-        const refusal = foreign || id === "retry" ? "Delegated handoff unavailable" : "Delegated handoff not confirmed";
-        if (error instanceof Error && error.message === refusal) return false;
-        throw error;
+        if (!(error instanceof DelegatedHandoffBlockedError)) throw error;
+        const unavailable = foreign || id === "retry";
+        expect(error.observation).toMatchObject({
+          reason: unavailable ? "unavailable" : "claim-unconfirmed",
+          claim: unavailable ? "not-attempted" : "unknown",
+          senderInvoked: false, providerExecution: "unknown",
+        });
+        expect(error.cause).toBeUndefined();
+        return false;
       }
     }
   };
@@ -187,12 +193,25 @@ type Decision = typeof decisions[number];
 type Fixture = Awaited<ReturnType<typeof postgres | typeof bigQuery>>;
 type Interruption = typeof interruptions[number];
 
+// Observe the actual driver fault at the write boundary. BigQuery reports an
+// unconfirmed claim to its caller; PostgreSQL propagates the driver error.
+async function failedClaimWrite(f: Fixture, db: D1Database, id: string, write: Insert) {
+  let fault: unknown;
+  const client = atInsert(db, f.table, async (...args) => {
+    try { return await write(...args); }
+    catch (error) { fault = error; throw error; }
+  });
+  const result = await f.claim(client, false, id).catch((error: unknown) => error);
+  expect(fault).toBeInstanceOf(Error);
+  expect(result).toBe(f.send ? false : fault);
+  return fault;
+}
+
 async function interruptedWrite(f: Fixture, file: string, phase: Interruption, change?: AuthorityChange) {
   // The writer is the only process with a connection. Reopen the actual WAL,
   // not a copy made by a surviving host after a graceful checkpoint.
-  const writer = atInsert(jobTransactionalDatabase(() => file), f.table, (sql, values) =>
+  const failure = await failedClaimWrite(f, jobTransactionalDatabase(() => file), "writer", (sql, values) =>
     heldWrite(file, sql, values, phase, async () => {}));
-  const failure = await f.claim(writer, false, "writer").catch((error: unknown) => error);
   if (!(failure instanceof InterruptedWriter)) throw new Error("Writer did not reach the requested exit", { cause: failure });
   const committed = phase !== "exit-before-commit";
   if (committed) expect((await stat(file + "-wal")).size).toBeGreaterThan(32);
@@ -224,6 +243,7 @@ async function underLock(f: Fixture, file: string, db: D1Database, decision: Dec
   const rollback = decision === "rollback" || decision === "rollback-revoke";
   const python = jobTransactionalDatabase(() => file);
   let collisions = 0;
+  let writerFinished = false;
   const writer = atInsert(python, f.table, (sql, values) =>
     heldWrite(file, sql, values, decision === "rollback-revoke" ? "rollback" : decision, async () => {
       const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
@@ -236,14 +256,18 @@ async function underLock(f: Fixture, file: string, db: D1Database, decision: Dec
       } finally { observer.close(); }
       // Allow preflight reads through WAL; the Node store takes a writer lock
       // even for SELECT, so switch to it only for the competing final write.
-      const contender = atInsert(python, f.table, async (query, params) => {
+      const fault = await failedClaimWrite(f, python, "contender", async (query, params) => {
         collisions++;
         return db.prepare(query).bind(...params).first();
       });
-      await expect(f.claim(contender, false, "contender")).rejects.toBeInstanceOf(PostgresControlStoreError);
+      expect(fault).toBeInstanceOf(PostgresControlStoreError);
       if (f.send) expect(f.send).not.toHaveBeenCalled();
+    }).then(reply => {
+      writerFinished = true;
+      return reply;
     }));
   expect(await f.claim(writer, false, "writer")).toBe(decision === "commit");
+  expect(writerFinished).toBe(true);
   expect(collisions).toBe(1);
   if (f.send) expect(f.send).toHaveBeenCalledTimes(decision === "commit" ? 1 : 0);
   const fresh = openPostgresSqliteControl(file);
