@@ -7,6 +7,7 @@ import { observeDelegatedClaim } from "../lib/delegated-job-recovery";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
 import { previewDelegatedRead } from "../lib/delegated-handoff";
 import { inspectPendingDelegatedRead } from "../lib/delegated-pending-review";
+import { verifyAgreedDelegatedSettlement } from "../lib/delegated-preview-check";
 import { verifyReviewedDelegatedRead } from "../lib/delegated-review-evidence";
 import { bindMetricRead } from "../lib/dispatch-authority";
 import { readEvidenceCoverage } from "../lib/evidence-coverage";
@@ -22,7 +23,7 @@ import { SESSION_COOKIE, signAuthPayload } from "../lib/auth";
 import worker from "../worker";
 
 let dir: string, file: string, baseline: string, prepared: string, enrolled: CryptoKeyPair;
-let intentId: string, delegationId: string, contractId: string, receiptId: string, tag: string, cap: string;
+let intentId: string, delegationId: string, contractId: string, receiptId: string, tag: string, cap: string, reviewedAt: string;
 let ref: { projectId: string; location: string; jobId: string };
 const { db,first,sql,keys,seedAmbiguousDelegation,revoke,env,origin } = delegationFixture(()=>file,()=>enrolled);
 const owner = { db,tenantId:"t",principalId:"google:operator" }, audience = "test-gateway";
@@ -44,7 +45,10 @@ describe("claim-attributed delegated billing", { timeout:25000 }, () => {
     dir = await mkdtemp(join(tmpdir(),"odap-delegated-bill-"));
     file = baseline = join(dir,"claimed-v25.db"); prepared = join(dir,"prepared-v24.db");
     enrolled = await keys();
-    ({ intentId,delegationId,contractId,receiptId,ref,tag,cap } = await seedAmbiguousDelegation(()=>copyFile(file,prepared)));
+    ({ intentId,delegationId,contractId,receiptId,ref,tag,cap } = await seedAmbiguousDelegation(async () => {
+      await copyFile(file, prepared);
+      reviewedAt = new Date().toISOString();
+    }));
     await jobSqlite(file,"apply-delegated-observations");
   },30000);
   beforeEach(async () => {
@@ -137,6 +141,78 @@ describe("claim-attributed delegated billing", { timeout:25000 }, () => {
     const pins = { expectedScopeDigest: scopeDigest, expectedEvidenceDigest: evidence.digest };
     return { records, pins, scope };
   }
+
+  async function agreedSettlement() {
+    const row = await jobDatabase(() => prepared, "readonly").prepare(`
+      SELECT c.payload AS contract,r.payload AS release FROM bigquery_job_bindings b
+      JOIN evidence_receipts p ON p.tenant_id=b.tenant_id AND p.id=b.receipt_id
+      JOIN approval_contracts c ON c.tenant_id=p.tenant_id AND c.id=p.contract_id
+      JOIN semantic_releases r ON r.tenant_id=c.tenant_id AND r.id=c.release_id
+      WHERE b.tenant_id=? AND b.intent_id=? AND b.receipt_id=?`).bind(owner.tenantId, intentId, receiptId)
+      .first<{ contract: string; release: string }>();
+    if (!row) throw new Error("Missing pre-claim records");
+    const agreed = {
+      contract: JSON.parse(row.contract), release: JSON.parse(row.release), definition: structuredClone(metric),
+      action: structuredClone(action), intentId, operatorId: owner.principalId, audience,
+      projectId: "demo-project", location: "US", reservedMicroUsd: 80, microUsdPerTiB: 5000000,
+      maxJobBytes: 100000000, reviewedAt,
+    };
+    return { agreed, ...await reviewedSettlement() };
+  }
+
+  it("compares the original issued objects without returning them or changing the settlement outcome", async () => {
+    const { records, pins, agreed } = await agreedSettlement();
+    const expected = await verifyReviewedDelegatedRead(records, pins);
+    const check = verifyAgreedDelegatedSettlement(records, pins, agreed);
+    agreed.contract.authority.reference = "later";
+    agreed.release.owner = "later";
+    agreed.action.parameters.year = 2025;
+    agreed.definition.measure.column = "later";
+    agreed.reviewedAt = "later";
+    pins.expectedEvidenceDigest = "later";
+    records.evidenceJson = "later";
+    expect(await check).toEqual({ ...expected, issuedObjectsMatched: true, reviewTimeInRange: true, executionAuthorized: false });
+    expect(expected).toMatchObject({ outcome: "failed", overrunMicroUsd: 45, issuerAuthenticated: false });
+  });
+
+  it("distinguishes an unchanged reviewed scope from a match on the grant and release owner", async () => {
+    const { records, pins, agreed } = await agreedSettlement();
+    const data = JSON.parse(records.evidenceJson);
+    for (const change of [
+      { contract: { ...data.contract, authority: { mode: "human", reference: "other-grant" } } },
+      { contract: { ...data.contract, authority: { ...data.contract.authority, mode: "policy" } } },
+      { release: { ...data.release, owner: "other-owner" } },
+    ]) {
+      const evidenceJson = canonicalControlJson({ ...data, ...change });
+      const changed = { ...records, evidenceJson };
+      const otherPins = { ...pins, expectedEvidenceDigest: await sha256Text(evidenceJson) };
+      expect((await verifyReviewedDelegatedRead(changed, otherPins)).scopeMatched).toBe(true);
+      await expect(verifyAgreedDelegatedSettlement(changed, otherPins, agreed)).rejects.toThrow("does not match issued objects");
+    }
+  });
+
+  it("allows equal recorded milliseconds but rejects reviews before preparation or after claim", async () => {
+    const { records, pins, agreed } = await agreedSettlement();
+    const { pending, job } = JSON.parse(records.evidenceJson);
+    for (const reviewedAt of [pending.recordedAt, job.claimedAt]) {
+      expect((await verifyAgreedDelegatedSettlement(records, pins, { ...agreed, reviewedAt })).reviewTimeInRange).toBe(true);
+    }
+    for (const ms of [Date.parse(pending.recordedAt) - 1, Date.parse(job.claimedAt) + 1]) {
+      await expect(verifyAgreedDelegatedSettlement(records, pins, { ...agreed, reviewedAt: new Date(ms).toISOString() }))
+        .rejects.toThrow("Review outside preparation and claim interval");
+    }
+  });
+
+  it("still requires both independent pins and compares the agreed funding even at the same effective cap", async () => {
+    const { records, pins, agreed } = await agreedSettlement();
+    for (const field of ["expectedScopeDigest", "expectedEvidenceDigest"]) {
+      await expect(verifyAgreedDelegatedSettlement(records, { ...pins, [field]: "" }, agreed)).rejects.toThrow("digests required");
+      await expect(verifyAgreedDelegatedSettlement(records, { ...pins, [field]: await sha256Text("other") }, agreed))
+        .rejects.toThrow("checksum mismatch");
+    }
+    await expect(verifyAgreedDelegatedSettlement(records, pins, { ...agreed, reservedMicroUsd: 160, microUsdPerTiB: 10000000 }))
+      .rejects.toThrow("Preview does not match");
+  });
 
   it("matches the original review even for a failed job and reports its overrun without exposing the request", async () => {
     const { records, pins } = await reviewedSettlement();

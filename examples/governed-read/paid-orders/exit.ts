@@ -9,7 +9,7 @@ import { verifyBlockedDelegatedRead } from "../../../lib/delegated-block-review"
 import { DelegatedHandoffBlockedError, handoffDelegatedRead, previewDelegatedRead } from "../../../lib/delegated-handoff";
 import { observeDelegatedClaim, readDelegatedRecovery } from "../../../lib/delegated-job-recovery";
 import { inspectPendingDelegatedRead } from "../../../lib/delegated-pending-review";
-import { compareDelegatedReadPreview } from "../../../lib/delegated-preview-check";
+import { compareDelegatedReadPreview, verifyAgreedDelegatedSettlement } from "../../../lib/delegated-preview-check";
 import { verifyReviewedDelegatedRead } from "../../../lib/delegated-review-evidence";
 import { bindMetricRead } from "../../../lib/dispatch-authority";
 import { readEvidenceCoverage } from "../../../lib/evidence-coverage";
@@ -27,12 +27,13 @@ async function shutdown(db: D1Database) {
   const { scope } = await previewDelegatedRead(operator, intentId, subject, paidRead);
   const scopeJson = canonicalControlJson(scope);
   // Use the original admission records and fixture terms, not values copied from the preview.
-  const { scopeDigest, executionAuthorized } = await compareDelegatedReadPreview(scopeJson, {
+  const agreed = {
     contract: uncertain.snapshot.contract, release: uncertain.snapshot.release, definition,
     action: { target: "orders", metricId: "netCents", parameters: { status: "paid", year: 2026 } },
     intentId, operatorId: "google:operator", audience: "test-gateway", reviewedAt: new Date().toISOString(),
     projectId: "demo-project", location: "US", reservedMicroUsd: 80, microUsdPerTiB: 5000000, maxJobBytes: 100000000,
-  });
+  };
+  const { scopeDigest, executionAuthorized } = await compareDelegatedReadPreview(scopeJson, agreed);
   assert.equal(executionAuthorized, false);
   assert.deepEqual(scope.table, { project: "demo-project", dataset: "analytics", name: "orders" });
   assert.equal(scope.jobReference.location, "US");
@@ -163,7 +164,14 @@ async function shutdown(db: D1Database) {
   const records = { scopeJson, evidenceJson: evidence.json, canonicalAction: expected.canonicalAction,
     definitionJson: canonicalControlJson(definition) };
   const pins = { expectedScopeDigest: scopeDigest, expectedEvidenceDigest: evidence.digest };
-  const verified = await verifyReviewedDelegatedRead(records, pins);
+  const verified = await verifyAgreedDelegatedSettlement({ scopeJson, evidenceJson: evidence.json }, pins, agreed);
+  assert.equal(verified.issuedObjectsMatched, true);
+  assert.equal(verified.reviewTimeInRange, true);
+  assert.equal(verified.executionAuthorized, false);
+  const differentGrant = { ...agreed.contract.authority, reference: "fixture:other-grant" };
+  await assert.rejects(verifyAgreedDelegatedSettlement(records, pins,
+    { ...agreed, contract: { ...agreed.contract, authority: differentGrant } }),
+    { message: "Settlement does not match issued objects" });
   assert.equal(verified.scopeMatched, true);
   assert.equal(verified.warehouseResultVerified, false);
   assert.equal(verified.reservedMicroUsd, 80);

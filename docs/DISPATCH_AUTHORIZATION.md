@@ -78,11 +78,12 @@ Check the actors, authority reference, source, policy, permitted destination,
 expiry and funding terms against the written agreement before comparing.
 
 ```ts
-const checked = await compareDelegatedReadPreview(canonicalControlJson(preview.scope), {
+const agreed = {
   contract, release, definition, action, // approved objects and exact structured metric read
   intentId, operatorId, audience, projectId, location,
   reservedMicroUsd, microUsdPerTiB, maxJobBytes, reviewedAt, // UTC ISO timestamp with milliseconds
-});
+};
+const checked = await compareDelegatedReadPreview(canonicalControlJson(preview.scope), agreed);
 ```
 
 The comparison checks the issued snapshot at the supplied review time,
@@ -237,6 +238,30 @@ verify warehouse results or grant permission. Keep raw inputs local;
 parameters and identifiers may be sensitive. The [synthetic exit drill](../examples/governed-read/paid-orders/exit.ts)
 exercises this comparison. The [portable CLI](EVIDENCE_VERIFIER.md#compare-a-delegated-read-with-its-review)
 requires the explicit `--reviewed-read` mode to include the pre-claim review.
+
+### Checking the original approval after settlement
+
+The scope comparison alone cannot tell whether the human grant reference
+or release owner changed. For a human-approved read, retain the original
+`agreed` inputs above in a trusted review record. Do **not** reconstruct them
+from the settlement or use the current time for `reviewedAt`. In a local host:
+
+```ts
+import { verifyAgreedDelegatedSettlement } from "./lib/delegated-preview-check";
+
+const audit = await verifyAgreedDelegatedSettlement(
+  { scopeJson, evidenceJson }, { expectedScopeDigest, expectedEvidenceDigest }, agreed,
+);
+```
+
+This runs both comparisons above and checks the complete issued contract
+and release against the export. It requires the recorded review time to fall
+between preparation and claim, inclusive. Equal milliseconds do not prove
+event order. Use comparable UTC clocks; investigate discrepancies rather
+than adjusting the timestamps. Without the original record, leave these
+checks unverified. Neither `issuedObjectsMatched` nor `reviewTimeInRange`
+authenticates the reviewer or authorizes another read. These additional
+checks are not part of the portable CLI.
 
 ## Stop before dispatch
 
