@@ -166,6 +166,8 @@ describe("portable evidence verifier", () => {
     const command = "verify-settled-evidence";
     const args = ["--reviewed-read", "private-bill", "t", "private-intent", "private-audience",
       "private-bill.pin", "private-scope", "private-scope.pin", "private-definition", "private-action"];
+    const approved = ["--agreed-read", ...args.slice(1, 8), "private-agreed", "private-agreed.pin"];
+    const handover = ["--read-handover", ...approved.slice(1), "private-pending", "private-pending.pin"];
     const pin = (text: string) => "sha256:" + sha256(text);
     const write = (name: string, value: string) => writeFile(join(recipient, name), value);
     beforeAll(async () => {
@@ -177,10 +179,11 @@ describe("portable evidence verifier", () => {
         metricId: metric.metricId, parameters: { year: 2026 } });
       release.definitionDigest = pin(definitionJson);
       sql.intent.actionDigest = contract.actionDigest = pin(canonicalAction);
-      const { reviewScope, labels, digest } = await compileDelegatedReadScope({
-        contract, release, intentId, operatorId: job.claimedBy, audience, definitionJson, canonicalAction,
+      const terms = {
+        contract, release, intentId, operatorId: job.claimedBy, audience,
         projectId: job.projectId, location: job.location, reservedMicroUsd: 80, microUsdPerTiB: 5000000, maxJobBytes: 100000000,
-      });
+      };
+      const { reviewScope, labels, digest } = await compileDelegatedReadScope({ ...terms, definitionJson, canonicalAction });
       job.actionTag = labels.odap_action;
       job.maximumBytesBilled = reviewScope.maximumBytesBilled;
       sql.bill.actualMicroUsd = sql.settlement.actualMicroUsd = 125;
@@ -195,7 +198,66 @@ describe("portable evidence verifier", () => {
       await write(args[7], pin(scope));
       await write(args[8], definitionJson);
       await write(args[9], canonicalAction);
+      const agreed = canonicalControlJson({ ...terms, reviewedAt: sql.pending.recordedAt, definition: metric,
+        action: { target: metric.target, metricId: metric.metricId, parameters: { year: 2026 } } });
+      const pending = canonicalControlJson({ scopeDigest: pin(scope), pendingReceiptId: sql.pending.id, claimedAt: job.claimedAt,
+        state: "pending-bill", outcome: sql.observation.outcome, observedAt: sql.observation.observedAt, billedBytes: 0,
+        reservedMicroUsd: 80, maximumBytesBilled: job.maximumBytesBilled, actualMicroUsd: null,
+        executionAuthorized: false, warehouseResultVerified: false });
+      await write(approved[8], agreed);
+      await write(approved[9], pin(agreed));
+      await write(handover[10], pending);
+      await write(handover[11], pin(pending));
     });
+
+    it("matches the pinned original approval without claiming a handover or granting execution", async () => {
+      const { stdout, stderr } = await invoke(command, "--explain", ...approved);
+      const report = JSON.parse(stdout);
+      expect(report).toMatchObject({ issuedObjectsMatched: true, reviewTimeInRange: true, scopeMatched: true,
+        agreementDigest: await readFile(join(recipient, approved[9]), "utf8"), executionAuthorized: false,
+        outcome: "cancelled", actualMicroUsd: 125, overrunMicroUsd: 45, issuerAuthenticated: false });
+      expect(report).not.toHaveProperty("pendingState");
+      expect(stderr).toContain("Issued objects match");
+      expect(stderr).not.toMatch(/private-|sha256:|demo-project|2026|final_|Handover/);
+    });
+
+    it("keeps a one-sided zero byte observation separate from a final overrun", async () => {
+      const { stdout, stderr } = await invoke(command, "--explain", ...handover);
+      expect(JSON.parse(stdout)).toMatchObject({ issuedObjectsMatched: true, pendingState: "pending-bill",
+        pendingDigest: await readFile(join(recipient, handover[11]), "utf8"), billedBytesComparison: "pending-only",
+        actualMicroUsd: 125, overrunMicroUsd: 45, executionAuthorized: false, warehouseResultVerified: false });
+      expect(stderr).toContain("Billed bytes: pending-only");
+      expect(stderr).not.toMatch(/private-|sha256:|demo-project|2026|final_/);
+    });
+
+    it("does not downgrade incomplete handovers or silently accept swapped pins or another scope", async () => {
+      for (const input of [handover.slice(0, -2), handover.slice(0, -1), [...approved, ...handover.slice(-2)]])
+        await expect(invoke(command, ...input)).rejects.toMatchObject({ code: 2, signal: null, stdout: "" });
+      for (const [index, value] of [[3, "other"], [5, args[7]], [7, args[5]], [9, handover[11]], [11, approved[9]]] as const) {
+        const changed = [...handover];
+        changed[index] = value;
+        await expect(invoke(command, ...changed)).rejects.toMatchObject({ code: 1, signal: null, stdout: "" });
+      }
+    }, 20000);
+
+    it("rejects conflicting or ambiguous records even with new pins and never echoes them", async () => {
+      const agreed = await readFile(join(recipient, approved[8]), "utf8");
+      const pending = await readFile(join(recipient, handover[10]), "utf8");
+      const changedTerms = { ...JSON.parse(agreed), reviewedAt: "2026-01-01T00:00:02.000Z" };
+      for (const [index, value] of [[8, agreed.replace('"reference":"review"', '"reference":"private-other"')],
+        [8, canonicalControlJson(changedTerms)], [8, canonicalControlJson({ ...JSON.parse(agreed), extra: true })],
+        [8, '{"intentId":"private-other",' + agreed.slice(1)], [8, agreed + "\n"],
+        [10, pending.replace('"actualMicroUsd":null', '"actualMicroUsd":0')],
+        [10, pending.replace('"cancelled"', '"succeeded"')]] as const) {
+        const changed = [...handover];
+        await write("private-record", value);
+        await write("private-record.pin", pin(value));
+        changed.splice(index, 2, "private-record", "private-record.pin");
+        await expect(invoke(command, "--explain", ...changed)).rejects.toMatchObject({
+          code: 1, signal: null, stdout: "", stderr: "Unreadable or invalid evidence input\n",
+        });
+      }
+    }, 20000);
 
     it("distinguishes a matched review from successful execution or an in-budget charge", async () => {
       expect((await invoke(command, "--help")).stdout).toContain("--reviewed-read");

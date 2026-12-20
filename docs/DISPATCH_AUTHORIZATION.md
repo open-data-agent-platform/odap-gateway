@@ -260,15 +260,17 @@ between preparation and claim, inclusive. Equal milliseconds do not prove
 event order. Use comparable UTC clocks; investigate discrepancies rather
 than adjusting the timestamps. Without the original record, leave these
 checks unverified. Neither `issuedObjectsMatched` nor `reviewTimeInRange`
-authenticates the reviewer or authorizes another read. These additional
-checks are not part of the portable CLI.
+authenticates the reviewer or authorizes another read. For the
+[portable CLI](EVIDENCE_VERIFIER.md#check-the-original-approval-and-a-pending-handover),
+retain the canonical agreement and its separate pin for `--agreed-read`.
 
 ### Closing a pending handover
 
 Before settlement, retain `canonicalControlJson(pending)` from a non-null
 [`inspectPendingDelegatedRead`](#checking-an-unsettled-read-against-the-review)
 and keep its digest separately. Do not reconstruct that snapshot after billing.
-With the original terms and the three independently retained digests:
+The portable `--read-handover` mode requires the pinned agreement above in
+addition to the three pins below. In a local host with trusted original terms:
 
 ```ts
 import { verifyDelegatedReadHandover } from "./lib/delegated-preview-check";

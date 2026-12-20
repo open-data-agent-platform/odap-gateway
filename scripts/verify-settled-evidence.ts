@@ -1,5 +1,6 @@
 import { evidenceOutput } from "./evidence-output";
-import { canonicalControlJson } from "../lib/control-objects";
+import { canonicalControlJson, sha256Text } from "../lib/control-objects";
+import { verifyAgreedDelegatedSettlement, verifyDelegatedReadHandover } from "../lib/delegated-preview-check";
 import { verifyReviewedDelegatedRead } from "../lib/delegated-review-evidence";
 import { settledEvidenceMaxBytes, verifySettledEvidence } from "../lib/settled-evidence";
 import { batchUsage, diagnoseTransfers, loadInventory, parseInventoryFiles, readPin, verifyInventory } from "./settled-inventory";
@@ -9,6 +10,8 @@ import { matchingResponses, readMatchingResponses } from "./evidence-responses";
 const { args: input, print } = evidenceOutput(process.argv.slice(2));
 const usage = "Usage: verify-settled-evidence <bundle.json> <tenant> <intent> <expected.sha256> [--audience <expected-audience>]\n" +
   "   or: verify-settled-evidence --reviewed-read <bundle.json> <tenant> <intent> <audience> <evidence.sha256> <scope.json> <scope.sha256> <definition.json> <action.json>\n" +
+  "   or: verify-settled-evidence --agreed-read <bundle.json> <tenant> <intent> <audience> <evidence.sha256> <scope.json> <scope.sha256> <agreed.json> <agreed.sha256>\n" +
+  "   or: verify-settled-evidence --read-handover <bundle.json> <tenant> <intent> <audience> <evidence.sha256> <scope.json> <scope.sha256> <agreed.json> <agreed.sha256> <pending.json> <pending.sha256>\n" +
   "   or: verify-settled-evidence --compare-responses <rest.json> <mcp.json> <rpc-id-json> <tenant> <intent> <audience> <expected.sha256>\n" +
   "   or: verify-settled-evidence --inventory <pins.jsonl> <tenant> <bundle.json> ...\n" +
   "   or: verify-settled-evidence [--diagnose-transfers] --pinned-inventory <expected.sha256> <pins.jsonl> <tenant> <bundle.json> ...\n" +
@@ -17,26 +20,52 @@ const usage = "Usage: verify-settled-evidence <bundle.json> <tenant> <intent> <e
   "   or: verify-settled-evidence (--paired-history | --paired-growth) <current.sha256> <current.jsonl> <previous.sha256> <previous.jsonl> <tenant> <sql.json> <current-aux.json> <previous-aux.json> ...\n" +
   batchUsage;
 
+async function readAgreement(file: string, pin: string) {
+  const expected = await readPin(pin);
+  const json = await readText(file, settledEvidenceMaxBytes);
+  if (await sha256Text(json) !== expected) throw new Error("Agreement checksum mismatch");
+  const agreed = JSON.parse(json);
+  const fields = ["contract", "release", "definition", "action", "intentId", "operatorId", "audience",
+    "projectId", "location", "reservedMicroUsd", "microUsdPerTiB", "maxJobBytes", "reviewedAt"];
+  if (canonicalControlJson(agreed) !== json || Object.keys(agreed).length !== fields.length ||
+      !fields.every(key => Object.hasOwn(agreed, key)) || Buffer.byteLength(canonicalControlJson(agreed.definition)) > 32_768)
+    throw new Error("Invalid agreement");
+  return { agreed, agreementDigest: expected };
+}
+
 async function main(args: string[]) {
   if (args.length === 1 && args[0] === "--help") {
     console.log(usage);
     return;
   }
-  if (args[0] === "--reviewed-read") {
-    if (args.length !== 10 || args.slice(1).some(v => !v.trim() || v.startsWith("--"))) {
+  const handover = args[0] === "--read-handover";
+  if (args[0] === "--reviewed-read" || args[0] === "--agreed-read" || handover) {
+    if (args.length !== (handover ? 12 : 10) || args.slice(1).some(v => !v.trim() || v.startsWith("--"))) {
       console.error(usage); process.exitCode = 2; return;
     }
-    const [, bundle, tenantId, intentId, audience, evidencePin, scopeFile, scopePin, definition, action] = args;
+    const [, bundle, tenantId, intentId, audience, evidencePin, scopeFile, scopePin] = args;
     const expectedEvidenceDigest = await readPin(evidencePin);
     const expectedScopeDigest = await readPin(scopePin);
     const scopeJson = await readText(scopeFile, settledEvidenceMaxBytes);
     const scope = JSON.parse(scopeJson);
     if (scope?.tenantId !== tenantId || scope.intentId !== intentId || scope.audience !== audience)
       throw new Error("Evidence scope mismatch");
+    const evidenceJson = await readText(bundle, settledEvidenceMaxBytes);
+    if (args[0] !== "--reviewed-read") {
+      const [agreement, agreementPin, pending, pendingPin] = args.slice(8);
+      const { agreed, agreementDigest } = await readAgreement(agreement, agreementPin);
+      const records = { scopeJson, evidenceJson }, pins = { expectedScopeDigest, expectedEvidenceDigest };
+      const report = handover
+        ? await verifyDelegatedReadHandover({ ...records, pendingJson: await readText(pending, 4096) },
+          { ...pins, expectedPendingDigest: await readPin(pendingPin) }, agreed)
+        : await verifyAgreedDelegatedSettlement(records, pins, agreed);
+      print({ ...report, agreementDigest });
+      return;
+    }
+    const [definition, action] = args.slice(8);
     const definitionJson = await readText(definition, 32_768);
     if (canonicalControlJson(JSON.parse(definitionJson)) !== definitionJson) throw new Error("Noncanonical definition");
     const canonicalAction = await readText(action, settledEvidenceMaxBytes);
-    const evidenceJson = await readText(bundle, settledEvidenceMaxBytes);
     const report = await verifyReviewedDelegatedRead({ scopeJson, definitionJson, canonicalAction, evidenceJson },
       { expectedScopeDigest, expectedEvidenceDigest });
     print(report);

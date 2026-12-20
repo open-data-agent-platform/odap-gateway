@@ -130,6 +130,37 @@ node odap-evidence.cjs verify-settled-evidence --explain --reviewed-read settlem
   total workflow costs, enforced review or warehouse results. Without a
   final bill, keep the read pending; do not substitute an estimate or zero.
 
+### Check the original approval and a pending handover
+
+For human-approved delegated BigQuery reads, the scope alone omits the grant
+reference, release owner and review time. Use the original
+[`agreed` record](DISPATCH_AUTHORIZATION.md#delegated-handoff-offline), kept
+separately at review time. Do not reconstruct it from the bill. Use exactly
+the fields shown there, with the original `contract`, `release`, `definition`
+and `action: { target, metricId, parameters }` (no action profile). Store
+`canonicalControlJson(agreed)` as UTF-8 without BOM or newline. Retain its
+own trusted pin: the scope pin does not cover that record.
+
+```sh
+node odap-evidence.cjs verify-settled-evidence --explain --agreed-read settlement.json tenant-id intent-id expected-audience settlement.sha256 scope.json scope.sha256 agreed.json agreed.sha256
+node odap-evidence.cjs verify-settled-evidence --explain --read-handover settlement.json tenant-id intent-id expected-audience settlement.sha256 scope.json scope.sha256 agreed.json agreed.sha256 pending.json pending.sha256
+```
+
+Both modes include the scope check above. Require exit 0, the expected
+`agreementDigest`, `issuedObjectsMatched: true` and `reviewTimeInRange: true`.
+The recorded review must fall between preparation and claim, inclusive.
+This does not authenticate the reviewer or establish event order within a
+millisecond. The agreement is limited to 4 MiB, its definition to 32,768 bytes.
+
+For an outstanding handover, require the second mode. Supply the
+[original pending snapshot](DISPATCH_AUTHORIZATION.md#closing-a-pending-handover)
+as canonical JSON (at most 4,096 bytes) and its separately retained pin.
+Check `pendingDigest`, `pendingState` and `billedBytesComparison`. Only
+`matched` corroborates a recorded byte count. Neither a one-sided count
+nor `unknown` confirms usage. Check the final monetary charge separately.
+Missing inputs leave the handover unverified; do not substitute a narrower
+check. Neither mode authorizes execution.
+
 ## Read a verification report
 
 For any of the five Node commands, put `--explain` immediately after the

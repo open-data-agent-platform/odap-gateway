@@ -14,7 +14,8 @@ type Report = {
   seriesContinuity?: { retainedCaptures: number; appendedCaptures: number };
 } & (
   | { outcome: string; actualMicroUsd: number; scopeMatched?: never }
-  | { outcome: string; actualMicroUsd: number; scopeMatched: true; reservedMicroUsd: number; overrunMicroUsd: number }
+  | { outcome: string; actualMicroUsd: number; scopeMatched: true; reservedMicroUsd: number; overrunMicroUsd: number;
+      issuedObjectsMatched?: true; pendingState?: string; billedBytesComparison?: string }
   | { verified: number; outcomes: Outcomes; inventoryDigest?: string; continuity?: unknown;
       totalMicroUsd?: string; sqlActualMicroUsd?: string; auxiliary?: Components }
   | Components
@@ -85,6 +86,9 @@ function describe(r: Report) {
     ...(r.scopeMatched ? [
       "Retained review and settlement match. Review enforcement and warehouse result not verified.",
       "Reviewed reservation: " + r.reservedMicroUsd + " micro-USD. Overrun: " + r.overrunMicroUsd + " micro-USD.",
+      ...(r.issuedObjectsMatched ? ["Issued objects match. Recorded review time is within preparation and claim. No execution authorized."] : []),
+      ...(r.pendingState ? ["Handover: " + r.pendingState + ". Billed bytes: " + r.billedBytesComparison +
+        ". One-sided counts are not confirmed."] : []),
     ] : []),
   ];
   if ("settledComponents" in r) return [
