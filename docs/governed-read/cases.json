@@ -1,0 +1,179 @@
+[
+  {
+    "name": "success",
+    "receiver": {
+      "tenantId": "t",
+      "intentId": "5b24295f-a3d5-41c2-b591-75607051b18d",
+      "digest": "sha256:45632040fa886e128a7d6794998d1f9738746ee6c2c576fdb78b33ef6f177ab7"
+    },
+    "projection": {
+      "contract": {
+        "actionDigest": "sha256:9223c0accc6a1edd3e5855f8dbfa95cb28a160f153d4112f85777a88bc4a042b",
+        "actionType": "data.read",
+        "agentId": "reporter",
+        "authority": {
+          "mode": "human",
+          "reference": "grant-original"
+        },
+        "expiresAt": "2026-12-19T12:23:03.077Z",
+        "id": "fb2b90dd-17bf-4a0a-ae0f-51278799aeed",
+        "policyRevision": "p1",
+        "principalId": "google:reader",
+        "reservationId": "f30730a3-d5db-442d-b97a-2f82198aeb38",
+        "schemaVersion": "0.1",
+        "semanticReleaseId": "released",
+        "sourceRevision": "s1",
+        "state": "authorized",
+        "target": "orders",
+        "tenantId": "t"
+      },
+      "receipt": {
+        "contractId": "fb2b90dd-17bf-4a0a-ae0f-51278799aeed",
+        "id": "final_odap_4baafb346e58051ddee9eb22e582affc874dd9743f3f61bac4226411db29c105",
+        "intentId": "5b24295f-a3d5-41c2-b591-75607051b18d",
+        "outcome": "succeeded",
+        "reason": "BigQuery terminal observation and final job charge",
+        "recordedAt": "2026-12-19T12:13:03.314Z",
+        "schemaVersion": "0.1",
+        "semanticReleaseId": "released",
+        "tenantId": "t"
+      },
+      "release": {
+        "definitionDigest": "sha256:bbbd5989bf77c60bd2951d108f8b0543c06a41b02e7fa7eb47759b04232cf4e3",
+        "id": "released",
+        "owner": "google:owner",
+        "schemaVersion": "0.1",
+        "sourceRevision": "s1",
+        "state": "released",
+        "tenantId": "t"
+      },
+      "version": "control-exchange-review-1"
+    }
+  },
+  {
+    "name": "denial",
+    "receiver": {
+      "tenantId": "t",
+      "intentId": "5b24295f-a3d5-41c2-b591-75607051b18d",
+      "digest": "sha256:089b4973ba5f2935d6f76328a3ef83625d44a1eff48ac5d58f19ac422c73a63d"
+    },
+    "projection": {
+      "contract": null,
+      "receipt": {
+        "contractId": null,
+        "id": "denied-1",
+        "intentId": "5b24295f-a3d5-41c2-b591-75607051b18d",
+        "outcome": "denied",
+        "reason": "No approved release in scope",
+        "recordedAt": "2026-12-19T12:13:03.314Z",
+        "schemaVersion": "0.1",
+        "semanticReleaseId": null,
+        "tenantId": "t"
+      },
+      "release": null,
+      "version": "control-exchange-review-1"
+    }
+  },
+  {
+    "name": "badState",
+    "receiver": {
+      "tenantId": "t",
+      "intentId": "5b24295f-a3d5-41c2-b591-75607051b18d",
+      "digest": "sha256:004ffad54503921fce0fd6618f9f94b99f1391924911d6d9288c0bd59cc7d976"
+    },
+    "projection": {
+      "contract": {
+        "actionDigest": "sha256:9223c0accc6a1edd3e5855f8dbfa95cb28a160f153d4112f85777a88bc4a042b",
+        "actionType": "data.read",
+        "agentId": "reporter",
+        "authority": {
+          "mode": "human",
+          "reference": "grant-original"
+        },
+        "expiresAt": "2026-12-19T12:23:03.077Z",
+        "id": "fb2b90dd-17bf-4a0a-ae0f-51278799aeed",
+        "policyRevision": "p1",
+        "principalId": "google:reader",
+        "reservationId": "f30730a3-d5db-442d-b97a-2f82198aeb38",
+        "schemaVersion": "0.1",
+        "semanticReleaseId": "released",
+        "sourceRevision": "s1",
+        "state": "authorized",
+        "target": "orders",
+        "tenantId": "t"
+      },
+      "receipt": {
+        "contractId": "fb2b90dd-17bf-4a0a-ae0f-51278799aeed",
+        "id": "final_odap_4baafb346e58051ddee9eb22e582affc874dd9743f3f61bac4226411db29c105",
+        "intentId": "5b24295f-a3d5-41c2-b591-75607051b18d",
+        "outcome": "unknown",
+        "reason": "BigQuery terminal observation and final job charge",
+        "recordedAt": "2026-12-19T12:13:03.314Z",
+        "schemaVersion": "0.1",
+        "semanticReleaseId": "released",
+        "tenantId": "t"
+      },
+      "release": {
+        "definitionDigest": "sha256:bbbd5989bf77c60bd2951d108f8b0543c06a41b02e7fa7eb47759b04232cf4e3",
+        "id": "released",
+        "owner": "google:owner",
+        "schemaVersion": "0.1",
+        "sourceRevision": "s1",
+        "state": "released",
+        "tenantId": "t"
+      },
+      "version": "control-exchange-review-1"
+    }
+  },
+  {
+    "name": "badReference",
+    "receiver": {
+      "tenantId": "t",
+      "intentId": "5b24295f-a3d5-41c2-b591-75607051b18d",
+      "digest": "sha256:e7460c322c429b0ca1fff6c60529c9f775ca829e9aa91afff1d8bef4ad6f71f3"
+    },
+    "projection": {
+      "contract": {
+        "actionDigest": "sha256:9223c0accc6a1edd3e5855f8dbfa95cb28a160f153d4112f85777a88bc4a042b",
+        "actionType": "data.read",
+        "agentId": "reporter",
+        "authority": {
+          "mode": "human",
+          "reference": "grant-original"
+        },
+        "expiresAt": "2026-12-19T12:23:03.077Z",
+        "id": "fb2b90dd-17bf-4a0a-ae0f-51278799aeed",
+        "policyRevision": "p1",
+        "principalId": "google:reader",
+        "reservationId": "f30730a3-d5db-442d-b97a-2f82198aeb38",
+        "schemaVersion": "0.1",
+        "semanticReleaseId": "released",
+        "sourceRevision": "s1",
+        "state": "authorized",
+        "target": "orders",
+        "tenantId": "t"
+      },
+      "receipt": {
+        "contractId": "other",
+        "id": "final_odap_4baafb346e58051ddee9eb22e582affc874dd9743f3f61bac4226411db29c105",
+        "intentId": "5b24295f-a3d5-41c2-b591-75607051b18d",
+        "outcome": "succeeded",
+        "reason": "BigQuery terminal observation and final job charge",
+        "recordedAt": "2026-12-19T12:13:03.314Z",
+        "schemaVersion": "0.1",
+        "semanticReleaseId": "released",
+        "tenantId": "t"
+      },
+      "release": {
+        "definitionDigest": "sha256:bbbd5989bf77c60bd2951d108f8b0543c06a41b02e7fa7eb47759b04232cf4e3",
+        "id": "released",
+        "owner": "google:owner",
+        "schemaVersion": "0.1",
+        "sourceRevision": "s1",
+        "state": "released",
+        "tenantId": "t"
+      },
+      "version": "control-exchange-review-1"
+    }
+  }
+]

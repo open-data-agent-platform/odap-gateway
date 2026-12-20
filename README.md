@@ -15,6 +15,8 @@ be able to check which definition it used, who approved the request and what
 the data platform reported. The Gateway connects those questions through a
 **Semantic Release**, an **Approval Contract** and an **Evidence Receipt**.
 
+[Governed Read Profile 0.1 (public draft)](docs/governed-read/README.md) · [中文草案](docs/governed-read/profile.zh-CN.md)
+
 [About ODAP](https://googlesql.com/odap) · [Replay a governed read](examples/governed-read/paid-orders/README.md) · [Verify evidence offline](docs/EVIDENCE_VERIFIER.md) · [Explore integrations](integrations/README.md)
 
 **Preview 0.3.0-preview.1.** This preview covers BigQuery workflows and a
