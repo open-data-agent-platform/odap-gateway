@@ -1,31 +1,30 @@
 import Link from "next/link";
 import {
   AlertTriangle,
-  CheckCircle2,
   Clock3,
   FileDiff,
-  MessageSquareText,
   ShieldCheck,
-  XCircle
 } from "lucide-react";
 import {
   formatBytes,
   formatCost,
   reviewQueue,
+  sampleSql,
   type QueryRunStatus
 } from "@/lib/phase2";
 
 const selectedApproval = reviewQueue.find(
   (item) => item.status === "needs_approval"
-) ?? reviewQueue[0];
+);
 
 const violationList = [
   "Cost exceeds approval threshold",
-  "Missing partition filter on event_date",
+  "90-day scan window",
   "Touches PII-adjacent customer identifier"
 ];
 
 export function ApprovalsPage() {
+  if (!selectedApproval) return <p>No pending examples.</p>;
   return (
     <section className="app-shell-bg min-h-[calc(100vh-56px)] py-6 lg:py-8">
       <div className="relative mx-auto grid max-w-[1480px] gap-5 px-4 sm:px-6 lg:grid-cols-[380px_minmax(0,1fr)] lg:px-8">
@@ -35,11 +34,11 @@ export function ApprovalsPage() {
               <div className="flex items-center gap-3">
                 <ShieldCheck className="h-5 w-5 text-[#60a5fa]" />
                 <h1 className="text-base font-semibold text-slate-50">
-                  Approvals
+                  Approvals (examples)
                 </h1>
               </div>
               <span className="rounded border border-[#fbbc05]/25 bg-[#fbbc05]/10 px-2 py-1 text-[11px] font-semibold text-[#facc15]">
-                {reviewQueue.filter((item) => item.status !== "approved").length} open
+                {reviewQueue.filter((item) => item.status === "needs_approval").length} open
               </span>
             </div>
           </div>
@@ -51,14 +50,14 @@ export function ApprovalsPage() {
           </Link>
           <div className="divide-y divide-white/[0.07]">
             {reviewQueue.map((item) => (
-              <button
+              <Link
                 key={item.id}
-                type="button"
+                href={`/sql/${item.id}`}
                 className="focus-ring block w-full px-5 py-4 text-left transition hover:bg-white/[0.04]"
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <p className="truncate text-sm font-semibold text-slate-100">
+                    <p className="break-words text-sm font-semibold text-slate-100">
                       {item.queryType}
                     </p>
                     <p className="mt-1 text-xs text-slate-600">
@@ -71,7 +70,7 @@ export function ApprovalsPage() {
                   <TinyStat label="Cost" value={formatCost(item.estimatedCostUsd)} />
                   <TinyStat label="Scan" value={formatBytes(item.scannedBytes)} />
                 </div>
-              </button>
+              </Link>
             ))}
           </div>
         </aside>
@@ -87,36 +86,17 @@ export function ApprovalsPage() {
                   <StatusPill status={selectedApproval.status} />
                 </div>
                 <p className="mt-4 max-w-3xl text-base leading-7 text-slate-500">
-                  Review the SQL diff, dry-run result, triggered policy rules,
-                  and request context before approving execution.
+                  Read-only example. Decisions cannot be submitted here.
                 </p>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <DecisionButton tone="approve" icon={CheckCircle2} label="Approve" />
-                <DecisionButton tone="reject" icon={XCircle} label="Reject" />
-                <DecisionButton
-                  tone="neutral"
-                  icon={MessageSquareText}
-                  label="Request changes"
-                />
               </div>
             </div>
           </section>
 
           <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_360px]">
             <section className="glass-panel overflow-hidden rounded-lg">
-              <SectionTitle icon={FileDiff} title="SQL diff" action="Latest version" />
-              <pre className="sql-code min-h-[360px] overflow-auto bg-[#090c14] p-5 text-slate-200">
-                <code>{`-- requested by editor@acme.test
-SELECT
-  campaign_id,
-  session_ref,
-  actor_ref,
-  COUNT(*) AS sessions
-FROM \`demo.events\`
-WHERE event_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY)
-GROUP BY campaign_id, session_ref, actor_ref
-ORDER BY sessions DESC;`}</code>
+              <SectionTitle icon={FileDiff} title="Requested SQL" action="Example" />
+              <pre role="region" tabIndex={0} aria-label="Requested SQL" className="sql-code min-h-[360px] overflow-auto bg-[#090c14] p-5 text-slate-200">
+                <code>{sampleSql[selectedApproval.id] ?? "SQL unavailable"}</code>
               </pre>
             </section>
 
@@ -145,7 +125,7 @@ ORDER BY sessions DESC;`}</code>
               </section>
 
               <section className="glass-panel overflow-hidden rounded-lg">
-                <SectionTitle icon={Clock3} title="Dry-run result" action="Fresh" />
+                <SectionTitle icon={Clock3} title="Dry-run result" action="Snapshot" />
                 <div className="grid grid-cols-3 gap-2 p-4 text-xs">
                   <TinyStat
                     label="Cost"
@@ -187,32 +167,6 @@ function SectionTitle({
       </div>
       <span className="text-xs font-semibold text-slate-600">{action}</span>
     </div>
-  );
-}
-
-function DecisionButton({
-  icon: Icon,
-  label,
-  tone
-}: {
-  icon: React.ComponentType<{ className?: string }>;
-  label: string;
-  tone: "approve" | "reject" | "neutral";
-}) {
-  const className = {
-    approve: "bg-[#34a853] text-white hover:bg-[#3fc365]",
-    reject: "border border-[#ea4335]/30 text-[#f87171] hover:bg-[#ea4335]/10",
-    neutral: "border border-white/10 text-slate-200 hover:bg-white/[0.06]"
-  }[tone];
-
-  return (
-    <button
-      type="button"
-      className={`focus-ring inline-flex h-10 items-center justify-center gap-2 rounded-lg px-4 text-sm font-semibold transition ${className}`}
-    >
-      <Icon className="h-4 w-4" />
-      {label}
-    </button>
   );
 }
 

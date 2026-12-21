@@ -65,7 +65,7 @@ export default function HomePage() {
             </div>
           </div>
           <div className="rounded-lg border border-white/10 bg-white/[0.035] p-5">
-            <pre className="sql-code overflow-auto rounded-md bg-black/30 p-4 text-sm text-slate-200">
+            <pre role="region" tabIndex={0} aria-label="Sample revenue query" className="sql-code overflow-auto rounded-md bg-black/30 p-4 text-sm text-slate-200">
               <code>{`-- Demo data only
 SELECT
   DATE_TRUNC(order_date, WEEK) AS week_start,

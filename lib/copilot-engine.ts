@@ -46,16 +46,19 @@ const piiFieldPattern =
   /(^|_)(email|phone|ssn|social_security|address|ip_address|birthdate|dob|first_name|last_name|full_name)($|_)/i;
 
 export function generateBigQuerySql(question: string): CopilotResult {
-  const normalized = question.toLowerCase();
-
-  if (normalized.includes("customer") || normalized.includes("retention")) {
+  const normalized = question.trim().toLowerCase().replace(/\s+/g, " ").replace(/[?.]$/, "");
+  const unsupported = { notes: ["No matching example. Try weekly revenue by acquisition channel, sessions in the last 3 days, or customer cohorts by plan."] };
+  const customers = /^(?:show )?customer cohorts by plan(?: (?:for |in )?the last (\d{1,2}) months?)?$/.exec(normalized);
+  if (customers) {
+    const months = Number(customers[1] ?? 12);
+    if (!months || months > 24) return unsupported;
     return {
       sql: `SELECT
   DATE_TRUNC(created_at, MONTH) AS cohort_month,
   plan,
   COUNT(DISTINCT customer_id) AS customers
 FROM \`demo.customers\`
-WHERE created_at >= DATE_SUB(CURRENT_DATE(), INTERVAL 12 MONTH)
+WHERE created_at >= DATE_SUB(CURRENT_DATE(), INTERVAL ${months} MONTH)
 GROUP BY cohort_month, plan
 ORDER BY cohort_month DESC, customers DESC;`,
       notes: [
@@ -66,7 +69,10 @@ ORDER BY cohort_month DESC, customers DESC;`,
     };
   }
 
-  if (normalized.includes("event") || normalized.includes("session")) {
+  const events = /^(?:show |count )?(?:daily )?(?:events(?: and sessions)?|sessions)(?: by event name)?(?: (?:for |in |over )?(?:the )?(?:last |past )?(\d{1,3}) days?)?$/.exec(normalized);
+  if (events) {
+    const days = Number(events[1] ?? 14);
+    if (!days || days > 365) return unsupported;
     return {
       sql: `SELECT
   DATE(event_time) AS event_date,
@@ -74,7 +80,7 @@ ORDER BY cohort_month DESC, customers DESC;`,
   COUNT(*) AS events,
   COUNT(DISTINCT session_ref) AS sessions
 FROM \`demo.events\`
-WHERE event_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 14 DAY)
+WHERE event_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${days} DAY)
 GROUP BY event_date, event_name
 ORDER BY event_date DESC, events DESC;`,
       notes: [
@@ -85,10 +91,12 @@ ORDER BY event_date DESC, events DESC;`,
     };
   }
 
+  const revenue = /^(?:show )?weekly revenue(?: and order count)?(?: (?:for |in )?the last (\d{1,2}) weeks?,?)?(?: grouped)? by acquisition channel$/.exec(normalized);
+  const weeks = Number(revenue?.[1] ?? 8);
+  if (!revenue || !weeks || weeks > 52) return unsupported;
   return {
     sql: `SELECT DATE_TRUNC(order_date, WEEK) AS week_start, acquisition_channel, SUM(revenue) AS weekly_revenue,
-COUNT(*) AS order_count FROM \`demo.orders\` WHERE order_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 8
-WEEK) AND order_date < CURRENT_DATE() AND status = 'completed' GROUP BY DATE_TRUNC(order_date, WEEK),
+COUNT(*) AS order_count FROM \`demo.orders\` WHERE order_date >= DATE_SUB(CURRENT_DATE(), INTERVAL ${weeks} WEEK) AND order_date < CURRENT_DATE() AND status = 'completed' GROUP BY DATE_TRUNC(order_date, WEEK),
 acquisition_channel ORDER BY week_start DESC, weekly_revenue DESC;`,
     notes: [
       "Answers the business question at weekly grain.",

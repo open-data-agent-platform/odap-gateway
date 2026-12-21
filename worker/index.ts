@@ -435,6 +435,14 @@ async function serveStaticAsset(request: Request, env: WorkerEnv) {
     }
   }
 
+  if (request.headers.get("Accept")?.includes("text/html") &&
+      !url.pathname.startsWith("/api/") && !hasFileExtension(url.pathname)) {
+    const home = gatewayPath("/", env.GATEWAY_BASE_PATH ?? "");
+    const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Not found | ODAP Gateway</title></head><body><main><h1>Page not found</h1><a href="${home}">ODAP Gateway</a></main></body></html>`;
+    return new Response(request.method === "HEAD" ? null : page, {
+      status: 404, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }
+    });
+  }
   return response;
 }
 

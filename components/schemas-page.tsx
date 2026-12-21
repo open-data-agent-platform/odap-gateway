@@ -285,7 +285,7 @@ export function SchemasPage() {
                     "Import BigQuery schema metadata and govern queryable fields."}
                 </p>
               </div>
-              <div className="grid grid-cols-3 gap-2 text-xs lg:min-w-[320px]">
+              <div className="grid grid-cols-[1fr_1.4fr_1fr] gap-2 text-xs lg:min-w-[320px]">
                 <TinyStat label="Tables" value={String(tables.length)} />
                 <TinyStat label="Queryable" value={String(totalQueryable)} />
                 <TinyStat label="PII" value={String(totalPii)} />
@@ -468,7 +468,7 @@ function SchemaImportPanel({
             placeholder="service account project"
           />
         </label>
-        <div className="grid grid-cols-[minmax(0,1fr)_92px] gap-3">
+        <div className="grid sm:grid-cols-[minmax(0,1fr)_92px] gap-3">
           <label className="grid gap-1.5 text-xs font-semibold text-slate-400">
             Table prefix
             <input

@@ -4,6 +4,13 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Secondary labels on the dark workspace must remain legible on raised panels. */
+.text-slate-500, .text-slate-600, .text-slate-700 { color: #a6b6cb; }
+label.grid, label.grid :is(input, select, textarea) { min-width: 0; }
+label.grid :is(input:not([type=checkbox],[type=radio]), select, textarea) { width: 100%; }
+.bg-\[\#4285f4\].text-white { background-color: #185aba; }
+.text-\[\#4285f4\] { color: #87b9ff; }
+
 :root {
   color-scheme: dark;
   --background: #070a12;

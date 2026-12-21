@@ -55,7 +55,8 @@ export function LiveSqlWorkbench({ compact = false }: { compact?: boolean }) {
   const [sqlDraft, setSqlDraft] = useState(initialSql || fallbackSql);
   const [workspace, setWorkspace] = useState("demo");
   const [queryType, setQueryType] = useState("Revenue rollup");
-  const [isGenerating, setIsGenerating] = useState(false);
+  const [templateNotice, setTemplateNotice] = useState("");
+  const Heading = compact ? "h2" : "h1";
   const { view, inspect, clear } = usePrivateInspection<WorkbenchResult>();
   const isDryRunning = view.state === "loading";
   const runPreview = view.state === "ready" ? view.preview : null;
@@ -67,14 +68,14 @@ export function LiveSqlWorkbench({ compact = false }: { compact?: boolean }) {
   const riskChecks = checks.length - approvedChecks;
 
   function generateSql() {
-    setIsGenerating(true);
-    window.setTimeout(() => {
-      const nextResult = generateBigQuerySql(question);
-      setSqlDraft(nextResult.sql ?? fallbackSql);
-      clear();
-      setIsGenerating(false);
-      showToast("Generated SQL draft");
-    }, 420);
+    clear();
+    const result = generateBigQuerySql(question);
+    if (!result.sql) {
+      setTemplateNotice(result.notes[0] + " Draft unchanged.");
+      return;
+    }
+    setSqlDraft(result.sql);
+    setTemplateNotice("Example SQL generated. Review the draft before running.");
   }
 
   function dryRunQuery() {
@@ -89,11 +90,11 @@ export function LiveSqlWorkbench({ compact = false }: { compact?: boolean }) {
             <div className="flex flex-col gap-3 border-b border-white/10 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex items-center gap-3">
                 <WandSparkles className="h-5 w-5 text-[#4285f4]" />
-                <h1 className="text-base font-semibold text-slate-50">
+                <Heading className="text-base font-semibold text-slate-50">
                   Real SQL Workspace
-                </h1>
+                </Heading>
               </div>
-              <div className="grid grid-cols-3 gap-2 text-xs sm:min-w-[360px]">
+              <div className="grid grid-cols-[1.5fr_1fr_1fr] gap-2 text-xs sm:min-w-[360px]">
                 <RunMetric label="Workspace" value={workspace} />
                 <RunMetric
                   label="Checks"
@@ -105,10 +106,10 @@ export function LiveSqlWorkbench({ compact = false }: { compact?: boolean }) {
 
             <div className="grid gap-4 p-5">
               <label className="grid gap-2 text-xs font-semibold text-slate-400">
-                Business question
+                Business question (example templates)
                 <textarea
                   value={question}
-                  onChange={(event) => setQuestion(event.currentTarget.value)}
+                  onChange={(event) => { setQuestion(event.currentTarget.value); setTemplateNotice(""); }}
                   className="focus-ring min-h-[92px] w-full resize-y rounded-lg border border-white/10 bg-[#05070d] px-4 py-3 text-sm font-medium leading-7 text-slate-100 transition hover:border-[#4285f4]/[0.35] placeholder:text-slate-700"
                 />
               </label>
@@ -143,17 +144,14 @@ export function LiveSqlWorkbench({ compact = false }: { compact?: boolean }) {
                 <button
                   type="button"
                   onClick={generateSql}
-                  disabled={isGenerating || !question.trim()}
+                  disabled={!question.trim()}
                   className="focus-ring inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-[#4285f4] px-4 text-sm font-semibold text-white shadow-[0_0_28px_rgba(66,133,244,0.32)] transition hover:bg-blue-500 disabled:cursor-wait disabled:opacity-70"
                 >
-                  {isGenerating ? (
-                    <LoaderCircle className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Sparkles className="h-4 w-4" />
-                  )}
+                  <Sparkles className="h-4 w-4" />
                   Generate SQL
                 </button>
               </div>
+              {templateNotice && <p role="status" className="text-sm">{templateNotice}</p>}
             </div>
           </section>
 
@@ -169,6 +167,7 @@ export function LiveSqlWorkbench({ compact = false }: { compact?: boolean }) {
                 <button
                   type="button"
                   title="Copy SQL"
+                  disabled={!sql.trim()}
                   onClick={() => void copySql(sql)}
                   className="focus-ring inline-flex h-8 items-center gap-1.5 rounded-md px-2 transition hover:bg-white/[0.06] hover:text-slate-200"
                 >
@@ -179,6 +178,8 @@ export function LiveSqlWorkbench({ compact = false }: { compact?: boolean }) {
                   type="button"
                   title="Reset generated SQL"
                   onClick={() => {
+                    setTemplateNotice("");
+                    setQuestion(sampleQuestion);
                     setSqlDraft(initialSql || fallbackSql);
                     clear();
                   }}
@@ -207,6 +208,7 @@ export function LiveSqlWorkbench({ compact = false }: { compact?: boolean }) {
             <SqlEditor
               sql={sqlDraft}
               onChange={(value) => {
+                setTemplateNotice("");
                 setSqlDraft(value);
                 clear();
               }}
@@ -485,7 +487,7 @@ function RunMetric({ label, value }: { label: string; value: string }) {
       <span className="block text-[11px] font-medium text-slate-600">
         {label}
       </span>
-      <span className="mt-1 block truncate font-semibold text-slate-200">
+      <span className="mt-1 block break-words font-semibold text-slate-200">
         {value}
       </span>
     </span>

@@ -107,6 +107,20 @@ describe("Worker authentication ahead of the native static asset router", () => 
     expect(await response.text()).not.toContain("private-admin");
   });
 
+  it("returns a mounted home link only for missing HTML documents", async () => {
+    const headers = { accept: "text/html" };
+    const missing = "http://localhost/gateway/missing";
+    const response = await mounted.dispatchFetch(missing, { headers });
+    expect(response.status).toBe(404);
+    expect(await response.text()).toContain('href="/gateway"');
+    const head = await mounted.dispatchFetch(missing, { headers, method: "HEAD" });
+    expect(head.status).toBe(404);
+    expect(await head.text()).toBe("");
+    const api = await mounted.dispatchFetch("http://localhost/gateway/api/missing", { headers });
+    expect(api.status).toBe(404);
+    expect(await api.text()).not.toContain('href="/gateway"');
+  });
+
   it.each(["/gateway", "/gateway/login"])("serves the mounted native asset %s", async path => {
     const response = await mounted.dispatchFetch(`http://localhost${path}`, { redirect: "manual" });
     expect(response.status).toBe(200);

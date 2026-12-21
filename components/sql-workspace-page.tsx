@@ -41,7 +41,7 @@ const workflowSteps = [
 
 export function SqlWorkspacePage() {
   const activeReviewCount = reviewQueue.filter(
-    (item) => item.status !== "approved"
+    (item) => item.status === "needs_approval"
   ).length;
   const reviewedBytes = reviewQueue.reduce(
     (total, item) => total + item.scannedBytes,
@@ -137,18 +137,19 @@ export function SqlWorkspacePage() {
               </h2>
             </div>
             <div className="mt-5 overflow-hidden rounded-lg border border-white/[0.08]">
-              <div className="grid grid-cols-[1fr_130px_120px] border-b border-white/[0.08] bg-white/[0.035] px-4 py-2 text-xs font-semibold text-slate-500">
+              <div className="hidden sm:grid sm:grid-cols-[1fr_130px_120px] border-b border-white/[0.08] bg-white/[0.035] px-4 py-2 text-xs font-semibold text-slate-500">
                 <span>Query</span>
                 <span>Scan</span>
                 <span>Status</span>
               </div>
               {reviewQueue.map((item) => (
-                <div
+                <Link
+                  href={`/sql/${item.id}`}
                   key={item.id}
-                  className="grid grid-cols-[1fr_130px_120px] items-center border-b border-white/[0.06] px-4 py-3 text-sm last:border-b-0"
+                  className="focus-ring grid gap-y-2 sm:grid-cols-[1fr_130px_120px] items-center border-b border-white/[0.06] px-4 py-3 text-sm last:border-b-0"
                 >
                   <span className="min-w-0">
-                    <span className="block truncate font-semibold text-slate-100">
+                    <span className="block break-words font-semibold underline text-slate-100">
                       {item.queryType}
                     </span>
                     <span className="mt-1 block text-xs text-slate-600">
@@ -159,7 +160,7 @@ export function SqlWorkspacePage() {
                     {formatBytes(item.scannedBytes)}
                   </span>
                   <RunStatus status={item.status} />
-                </div>
+                </Link>
               ))}
             </div>
           </div>

@@ -6,6 +6,14 @@ import {
 } from "../lib/copilot-engine";
 
 describe("copilot engine", () => {
+  it("does not substitute unrelated templates or silently change periods", () => {
+    for (const question of ["warehouse inventory", "refunds yesterday", "customer refunds", "sessions last week", "sessions last 500 days"]) {
+      expect(generateBigQuerySql(question).sql).toBeUndefined();
+    }
+    expect(generateBigQuerySql("Show sessions in the last 3 days").sql).toContain("INTERVAL 3 DAY");
+    expect(generateBigQuerySql("customer cohorts by plan for the last 6 months").sql).toContain("INTERVAL 6 MONTH");
+  });
+
   it("generates read-only BigQuery SQL with a bounded date filter", () => {
     const result = generateBigQuerySql("weekly revenue by acquisition channel");
 

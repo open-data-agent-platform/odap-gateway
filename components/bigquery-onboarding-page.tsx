@@ -1,11 +1,9 @@
 import {
-  CheckCircle2,
   Cloud,
   Database,
   FileJson,
   KeyRound,
   LoaderCircle,
-  RefreshCcw,
   ShieldCheck
 } from "lucide-react";
 
@@ -46,8 +44,7 @@ export function BigQueryOnboardingPage() {
                 </h1>
               </div>
               <p className="mt-4 max-w-3xl text-base leading-7 text-slate-500">
-                Admins and owners can connect a BigQuery project, validate
-                credentials, then start schema sync for the SQL workbench.
+                Read-only example. No connection or schema sync will be started.
               </p>
             </div>
             <div className="rounded-lg border border-[#fbbc05]/20 bg-[#fbbc05]/10 p-4">
@@ -99,40 +96,24 @@ export function BigQueryOnboardingPage() {
               <div className="grid gap-4 md:grid-cols-2">
                 <label className="grid gap-1.5 text-xs font-semibold text-slate-400">
                   Connection name
-                  <input
+                  <input readOnly
                     defaultValue="Acme Analytics Production"
                     className="focus-ring h-10 rounded-lg border border-white/[0.08] bg-black/[0.22] px-3 text-sm text-slate-100 outline-none"
                   />
                 </label>
                 <label className="grid gap-1.5 text-xs font-semibold text-slate-400">
                   Project ID
-                  <input
+                  <input readOnly
                     defaultValue="acme-demo-project"
                     className="focus-ring h-10 rounded-lg border border-white/[0.08] bg-black/[0.22] px-3 text-sm text-slate-100 outline-none"
                   />
                 </label>
               </div>
-              <div className="mt-4 flex flex-wrap gap-3">
-                <button
-                  type="button"
-                  className="focus-ring inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-[#4285f4] px-4 text-sm font-semibold text-white transition hover:bg-blue-500"
-                >
-                  <CheckCircle2 className="h-4 w-4" />
-                  Test connection
-                </button>
-                <button
-                  type="button"
-                  className="focus-ring inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-white/10 px-4 text-sm font-semibold text-slate-200 transition hover:bg-white/[0.06]"
-                >
-                  <RefreshCcw className="h-4 w-4" />
-                  Start schema sync
-                </button>
-              </div>
             </section>
           </div>
 
           <aside className="glass-panel overflow-hidden rounded-lg">
-            <SectionTitle icon={LoaderCircle} title="Schema sync plan" action="Queued" />
+            <SectionTitle icon={LoaderCircle} title="Schema sync plan" action="Example" />
             <div className="space-y-3 p-4">
               {syncSteps.map((step, index) => (
                 <div

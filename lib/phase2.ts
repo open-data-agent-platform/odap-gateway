@@ -168,6 +168,29 @@ export const workspaceAllowlist: WorkspaceAccess[] = [
   }
 ];
 
+export const sampleSql: Partial<Record<string, string>> = {
+  "run-1027": `SELECT
+  DATE_TRUNC(order_date, WEEK) AS week_start,
+  acquisition_channel,
+  SUM(revenue) AS weekly_revenue,
+  COUNT(*) AS order_count
+FROM \`demo.orders\`
+WHERE order_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 8 WEEK)
+  AND status = 'completed'
+GROUP BY week_start, acquisition_channel
+ORDER BY week_start DESC, weekly_revenue DESC;`,
+  "run-1026": `-- requested by editor@acme.test
+SELECT
+  campaign_id,
+  session_ref,
+  actor_ref,
+  COUNT(*) AS sessions
+FROM \`demo.events\`
+WHERE event_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY)
+GROUP BY campaign_id, session_ref, actor_ref
+ORDER BY sessions DESC;`
+};
+
 export const reviewQueue: ReviewQueueItem[] = [
   {
     id: "run-1027",

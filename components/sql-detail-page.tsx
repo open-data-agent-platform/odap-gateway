@@ -1,15 +1,14 @@
+import Link from "next/link";
 import {
   Clock3,
   Code2,
   FileClock,
-  GitBranch,
   MessageSquareText,
-  RotateCcw,
   ShieldCheck
 } from "lucide-react";
-import { formatBytes, formatCost, reviewQueue } from "@/lib/phase2";
+import { formatBytes, formatCost, reviewQueue, sampleSql } from "@/lib/phase2";
 
-const versions = [
+const revenueVersions = [
   {
     id: "ver_003",
     label: "Added channel grouping",
@@ -30,7 +29,7 @@ const versions = [
   }
 ];
 
-const comments = [
+const revenueComments = [
   {
     author: "avery@company.com",
     body: "Please keep the rolling window at 8 weeks and avoid customer-level identifiers.",
@@ -43,15 +42,19 @@ const comments = [
   }
 ];
 
-const executionLogs = [
-  "dry_run.created",
-  "policy.checked",
-  "approval.requested",
-  "approval.approved"
-];
-
 export function SqlDetailPage({ id }: { id: string }) {
-  const run = reviewQueue[0];
+  const run = reviewQueue.find(item => item.id === id);
+  if (!run) {
+    return <section className="p-6"><h1>Unknown query</h1><Link className="underline" href="/sql">Back to SQL</Link></section>;
+  }
+  const versions = id === "run-1027" ? revenueVersions : [];
+  const comments = id === "run-1027" ? revenueComments : [];
+  const events = {
+    approved: ["dry_run.created", "policy.checked", "approval.requested", "approval.approved"],
+    needs_approval: ["dry_run.created", "policy.checked", "approval.requested"],
+    blocked: ["policy.checked", "policy.blocked"]
+  };
+  const executionLogs = events[run.status];
 
   return (
     <section className="app-shell-bg min-h-[calc(100vh-56px)] py-6 lg:py-8">
@@ -62,37 +65,20 @@ export function SqlDetailPage({ id }: { id: string }) {
               <div className="flex flex-wrap items-center gap-3">
                 <Code2 className="h-6 w-6 text-[#60a5fa]" />
                 <h1 className="text-3xl font-semibold tracking-normal text-slate-50 sm:text-4xl">
-                  Revenue rollup
+                  {run.queryType}
                 </h1>
-                <span className="rounded border border-[#34a853]/25 bg-[#34a853]/10 px-2 py-1 text-[11px] font-semibold text-[#4ade80]">
-                  approved
+                <span className="rounded border border-current px-2 py-1 text-xs font-semibold">
+                  {run.status.replace("_", " ")}
                 </span>
               </div>
               <p className="mt-3 font-[var(--font-mono)] text-xs text-slate-600">
-                {id} / analytics / current version ver_003
+                {id} / {run.workspace} / {run.submittedAt}
               </p>
               <p className="mt-4 max-w-3xl text-base leading-7 text-slate-500">
-                Full lifecycle view for a governed SQL query: current SQL,
-                versions, comments, approval history, dry-run cost, policy
-                violations, and execution logs.
+                Read-only example. No live approval or execution.
               </p>
             </div>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                className="focus-ring inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-white/10 px-4 text-sm font-semibold text-slate-200 transition hover:bg-white/[0.06]"
-              >
-                <GitBranch className="h-4 w-4" />
-                Compare version
-              </button>
-              <button
-                type="button"
-                className="focus-ring inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-[#4285f4] px-4 text-sm font-semibold text-white transition hover:bg-blue-500"
-              >
-                <ShieldCheck className="h-4 w-4" />
-                Request approval
-              </button>
-            </div>
+            <Link href="/sql" className="focus-ring underline">Back to SQL workspace</Link>
           </div>
         </section>
 
@@ -100,17 +86,8 @@ export function SqlDetailPage({ id }: { id: string }) {
           <div className="min-w-0 space-y-5">
             <section className="glass-panel overflow-hidden rounded-lg">
               <SectionTitle icon={Code2} title="Current SQL" action="BigQuery Standard SQL" />
-              <pre className="sql-code min-h-[420px] overflow-auto bg-[#090c14] p-5 text-slate-200">
-                <code>{`SELECT
-  DATE_TRUNC(order_date, WEEK) AS week_start,
-  acquisition_channel,
-  SUM(revenue) AS weekly_revenue,
-  COUNT(*) AS order_count
-FROM \`demo.orders\`
-WHERE order_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 8 WEEK)
-  AND status = 'completed'
-GROUP BY week_start, acquisition_channel
-ORDER BY week_start DESC, weekly_revenue DESC;`}</code>
+              <pre tabIndex={0} role="region" aria-label="Example SQL" className="sql-code min-h-[160px] overflow-auto bg-[#090c14] p-5 text-slate-200">
+                <code>{sampleSql[run.id] ?? "SQL not included in this snapshot."}</code>
               </pre>
             </section>
 
@@ -142,7 +119,7 @@ ORDER BY week_start DESC, weekly_revenue DESC;`}</code>
 
           <aside className="space-y-5">
             <section className="glass-panel overflow-hidden rounded-lg">
-              <SectionTitle icon={FileClock} title="Version history" action="3 versions" />
+              <SectionTitle icon={FileClock} title="Version history" action={`${versions.length} versions`} />
               <div className="divide-y divide-white/[0.07]">
                 {versions.map((version) => (
                   <div key={version.id} className="px-5 py-4">
@@ -158,13 +135,6 @@ ORDER BY week_start DESC, weekly_revenue DESC;`}</code>
                           {version.author} / {version.createdAt}
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        title="Restore version"
-                        className="focus-ring rounded-md p-2 text-slate-500 transition hover:bg-white/[0.06] hover:text-slate-200"
-                      >
-                        <RotateCcw className="h-4 w-4" />
-                      </button>
                     </div>
                   </div>
                 ))}
@@ -172,8 +142,8 @@ ORDER BY week_start DESC, weekly_revenue DESC;`}</code>
             </section>
 
             <section className="glass-panel overflow-hidden rounded-lg">
-              <SectionTitle icon={ShieldCheck} title="Approval and cost" action="Passed" />
-              <div className="grid grid-cols-3 gap-2 p-4 text-xs">
+              <SectionTitle icon={ShieldCheck} title="Approval and cost" action="Snapshot" />
+              <div className="grid gap-2 p-4 text-xs sm:grid-cols-3">
                 <TinyStat label="Cost" value={formatCost(run.estimatedCostUsd)} />
                 <TinyStat label="Scan" value={formatBytes(run.scannedBytes)} />
                 <TinyStat label="Status" value={run.status.replace("_", " ")} />
@@ -181,7 +151,7 @@ ORDER BY week_start DESC, weekly_revenue DESC;`}</code>
             </section>
 
             <section className="glass-panel overflow-hidden rounded-lg">
-              <SectionTitle icon={Clock3} title="Execution log" action="Audit" />
+              <SectionTitle icon={Clock3} title="Execution log" action="Example" />
               <div className="space-y-3 p-4">
                 {executionLogs.map((log) => (
                   <div

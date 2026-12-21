@@ -105,7 +105,7 @@ export default function DocsPage() {
       <section className="mx-auto grid max-w-[1180px] gap-5 px-5 py-10 sm:px-8 lg:grid-cols-[240px_minmax(0,1fr)] lg:py-14">
         <aside className="lg:sticky lg:top-20 lg:self-start">
           <nav className="rounded-lg border border-[#edeae1]/10 bg-[#111a2e] p-4">
-            <p className="font-[var(--font-mono)] text-xs uppercase text-[#6e7690]">
+            <p className="font-[var(--font-mono)] text-xs uppercase text-slate-400">
               Contents
             </p>
             <div className="mt-4 grid gap-2 text-sm">
