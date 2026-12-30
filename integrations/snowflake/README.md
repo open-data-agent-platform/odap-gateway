@@ -79,6 +79,58 @@ under one identity are not silently merged. No cost is inferred from a
 duplicate or absent event; credits, currency and hard budget enforcement
 are outside this profile. This report is not a signed receipt.
 
+## Check SQL generation, admission and client return separately
+
+For one initial pair, optionally pin a third file. A [Cortex Analyst SQL
+generation](https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-mcp)
+does not establish submission. A [SQL API 202 response](https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses)
+does not establish completion. A successful history row alone cannot tell
+you whether the client received the result.
+
+Use the same JSON, size, alias and timestamp rules as above. Set
+`profile` to `odap-snowflake-stages/v1`, repeat `tenantId`, `accountId`,
+`cutoffAt`, and bind `requestsSha256` and `observationsSha256` to the exact
+two original files. Include all three arrays below. Use an empty array
+for an unavailable stage; never synthesize later records from earlier ones.
+These are operator projections, not native response fields.
+
+| Array | Required fields |
+| --- | --- |
+| `generations` | `requestId`, `agentId`, `threadId`, `traceId`, `viewId`, `definitionDigest`, `intentId`, `statementDigest`, `generatedAt` |
+| `admissions` | `requestId`, `intentId`, `statementDigest`, `queryId`, `principalId`, `roleId`, `acceptedAt` |
+| `returns` | `requestId`, `intentId`, `queryId`, `principalId`, `returnedAt` |
+
+Use lowercase SHA-256 over the exact UTF-8 statement bytes at generation
+and submission; never include SQL or result rows. Record admission only
+with independent acceptance evidence and an explicit job mapping to the
+span and history. Do not assume an API handle is a history ID. Record
+return only for successful, complete result receipt at the calling client,
+not a polling response, partial fetch or downstream delivery. Use event
+times from issue through generation, acceptance, query end and return,
+in that order, up to the cutoff. Generation must not postdate the SQL
+span observation. History **capture** can occur after client return.
+This mode supports at most one event per stage per request. Duplicates,
+cross-request job reuse and contradictory records are conflicts even when
+other stages are missing. Do not combine with series or supplement options.
+
+```sh
+python3 -I -B -S integrations/snowflake/reconcile.py requests.json observations.json \
+  --requests-sha256 "$REQUESTS_SHA256" --observations-sha256 "$OBSERVATIONS_SHA256" \
+  --stages stages.json --stages-sha256 "$STAGES_SHA256"
+```
+
+Check the batch status first and require `stageProfile` on stage reports.
+`generationRecorded`, `admissionRecorded` and `clientReturnRecorded` indicate
+record presence only. False means unknown, not zero activity. For example,
+history success without a client receipt gives exit 2,
+`recordedOutcome: success`, `missing: ["client_return"]`, and `resultReturnCorrelated: false`.
+Only a complete success chain can set the last flag to true. Failure or
+incident history can match without a return; a positive return then
+conflicts. Even a full match cannot authenticate the exports, authorize
+a read, prove live execution, establish cost or verify end-user delivery.
+Omit both stage options to run the original pair check. Supplying only
+one is unsupported. Spell out each pin once.
+
 ## Late exports
 
 If query history arrives after the spans, keep both initial files intact.
@@ -165,6 +217,6 @@ For independently registered Snowflake and Trino requests, use
 [paired observation coverage](../observations/README.md) to check both series together.
 
 To reproduce the synthetic checks from a checkout with test dependencies
-installed, run `npx vitest run tests/snowflake-reconciliation.test.ts`.
+installed, run `npx vitest run tests/snowflake-reconciliation.test.ts tests/snowflake-stages.test.ts`.
 The suite runs the script alone in a temporary directory with isolated
 Python. Set `ODAP_TEST_PYTHON` to override the interpreter.
