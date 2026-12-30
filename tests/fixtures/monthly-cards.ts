@@ -73,7 +73,8 @@ export async function cardReader(owner: ReturnType<typeof pgAccess>, line: "acti
     const signature = await sign(challenge.execute), inspection = await sign(challenge.inspect);
     const verify = (tenantId = "T1") => verifyPostgresAgent(db, pgAgentOrigin, tenantId, delegationId, signature, "execute");
     const inspect = (ledger = db) => verifyPostgresAgent(ledger, pgAgentOrigin, "T1", delegationId, inspection, "inspect");
-    return { verify, inspect, contractId, delegationId, requestId };
+    const signed = (operation: "execute" | "inspect") => operation === "execute" ? signature : inspection;
+    return { verify, inspect, signed, contractId, delegationId, requestId };
   }
   return { reader, grant, agentId: agent.agentId };
 }
