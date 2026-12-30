@@ -11,6 +11,7 @@ import { cardWorkspace } from "../fixtures/monthly-cards";
 import { pgAgentOrigin } from "../fixtures/postgresql-agent";
 import { initializeSemanticFixture } from "../fixtures/postgresql-local-store";
 import { prepareRead, review } from "./semantic-cases";
+import { exportSemanticReviewPacket, verifySemanticReviewPacket } from "../../integrations/postgresql/semantic-review-packet";
 import { runReadGraph } from "./graph";
 
 export async function disclosureCases(admin: Client, config: PostgresHostConfig,
@@ -68,6 +69,10 @@ export async function disclosureCases(admin: Client, config: PostgresHostConfig,
     expect(modelInput).toEqual([]);
     const first = await readAttempts();
     expect(first).toEqual(["direct", "cache", "retry"].map(channel => ({ channel, decision: "denied" })));
+    const packet = await exportSemanticReviewPacket(active.owner, "withdrawn");
+    expect(await verifySemanticReviewPacket(packet.json, packet.digest)).toMatchObject({
+      consistent: true, outcome: "succeeded", lastDecision: "denied", delivery: "not-released",
+    });
     await check(1);
 
     const noConsent = await prepare("absent", false);

@@ -54,3 +54,32 @@ resume. Each caller has a separate identity and one-use grant. The host
 performs recipient checks before delivery; a missing acknowledgement
 triggers status inspection, not redispatch. These checks do not verify
 hosted model behavior, customer authorization or end-user receipt.
+
+### Reviewing a claimed semantic read offline
+
+Build with `npm run postgresql:build`. In the trusted Node host, the active
+source owner can call `exportSemanticReviewPacket(ownerAccess, requestId)`
+from `dist/postgresql/integrations/postgresql/semantic-review-packet.js`.
+Only committed semantic claims are eligible. Keep the detailed ledger
+private. Share the exact canonical `json` only with the intended reviewer
+and pin its `digest` separately over a trusted channel. References are
+pseudonymous, not anonymous; two packets may refer to the same binding.
+
+1. Call `verifySemanticReviewPacket(json, expectedDigest)` from that module.
+   No database or provider is needed. Record the host commit, expected pin,
+   observed status and any gaps in your own review notes.
+2. Compare the definition, action, binding and deployment digests with
+   independently retained records. An absent reference is not a zero.
+   Remove the contract and release fields in a copy and repeat with the
+   original pin: expect `consistent: false` and both fields named in `gaps`.
+3. A confirmed claim does not prove dispatch. A terminal acknowledgement
+   is a local record, not provider verification. A reservation leaves
+   delivery unconfirmed even after a later denial. Never redispatch from
+   this summary. Unpriced does not mean free.
+
+The packet checks consistency against a pin. It does not authenticate an
+issuer, prove that a source executed the query, grant access, establish
+freshness or certify independent review. Record missing corroboration
+separately. Run `npx vitest run tests/postgresql-semantic-review.test.ts`
+for the synthetic ledger checks, or the isolated engine suite above for
+the provider-side test observations.
