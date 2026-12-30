@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
 
@@ -13,4 +13,12 @@ export function initializePostgresLocalFixture(path: string, through?: number) {
     }
     native.exec("COMMIT");
   } finally { native.close(); }
+}
+
+export function initializeSemanticFixture(path: string) {
+  closeSync(openSync(path, "wx"));
+  initializePostgresLocalFixture(path);
+  const native = new DatabaseSync(path);
+  try { native.exec(readFileSync("integrations/postgresql/semantic-ledger.sql", "utf8")); }
+  finally { native.close(); }
 }

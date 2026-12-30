@@ -1,0 +1,60 @@
+version: 2
+sources:
+  - name: synthetic
+    tables:
+      - name: card_totals
+      - name: card_issues
+
+models:
+  - name: calendar
+    time_spine:
+      standard_granularity_column: day_date
+    columns:
+      - name: day_date
+        granularity: day
+
+  - name: card_month
+    semantic_model:
+      enabled: true
+    agg_time_dimension: report_month
+    columns:
+      - name: report_month
+        dimension: {type: time}
+        granularity: month
+      - name: is_active
+        dimension: {type: categorical}
+    derived_semantics:
+      entities:
+        - name: activity
+          type: primary
+          expr: "(tenant_id, report_month, card_id)"
+    metrics:
+      - name: monthly_active_cards
+        label: Monthly active cards
+        type: simple
+        agg: count
+        expr: card_id
+        filter: "{{ Dimension('activity__is_active') }} = true"
+
+  - name: issuance_events
+    semantic_model:
+      enabled: true
+    agg_time_dimension: report_month
+    columns:
+      - name: report_month
+        dimension: {type: time}
+        granularity: month
+      - name: is_success
+        dimension: {type: categorical}
+    derived_semantics:
+      entities:
+        - name: issuance
+          type: primary
+          expr: "(tenant_id, report_month, card_id)"
+    metrics:
+      - name: monthly_issued_cards
+        label: Monthly issued cards
+        type: simple
+        agg: count
+        expr: card_id
+        filter: "{{ Dimension('issuance__is_success') }} = true"

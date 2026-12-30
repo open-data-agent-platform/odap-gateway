@@ -7,6 +7,7 @@ import type { D1Database, D1PreparedStatement, D1Result, D1Value } from "../../l
 // 0040 only changes a BigQuery grant view. Pin both full schemas so existing
 // 0039 control stores can still open without an automatic migration.
 const SCHEMA_0039 = "sha256:0b619162afc44374daa3a9fbfbea7850ecea2ad0057e066b16424f1c352bfe94";
+const SEMANTIC_SCHEMA = "sha256:d1739b97df64b62c0af1539c36869b20c1212fe56c499a0f48f3a548a7cd6e46";
 export const POSTGRES_CONTROL_SCHEMA_DIGEST = "sha256:d6b9cf5547b793be008dfe84bb32a4be3b2082defad7b8340cb9748679a9da4f";
 const { DatabaseSync, constants } = process.getBuiltinModule("node:sqlite");
 type NativeStatement = ReturnType<Database["prepare"]> & { close(): void };
@@ -33,6 +34,14 @@ function bindValue(value: D1Value): Bound {
  * Keep its parent directory private and share this binding within one host.
  */
 export function openPostgresSqliteControl(path: string): { db: D1Database; close(): void } {
+  return openControl(path, false);
+}
+
+export function openSemanticPostgresControl(path: string) {
+  return openControl(path, true);
+}
+
+function openControl(path: string, semantic: boolean) {
   let native: NativeDatabase | undefined;
   let closed = false, internalTransaction = false;
   const fail = () => { throw new PostgresControlStoreError(); };
@@ -53,7 +62,7 @@ export function openPostgresSqliteControl(path: string): { db: D1Database; close
     try { rows = schema.all().map(row => ({ ...row, sql: typeof row.sql === "string" ? row.sql.replaceAll("\r\n", "\n") : row.sql })); }
     finally { schema.close(); }
     const digest = "sha256:" + createHash("sha256").update(JSON.stringify(rows)).digest("hex");
-    if (digest !== POSTGRES_CONTROL_SCHEMA_DIGEST && digest !== SCHEMA_0039) fail();
+    if (semantic ? digest !== SEMANTIC_SCHEMA : digest !== POSTGRES_CONTROL_SCHEMA_DIGEST && digest !== SCHEMA_0039) fail();
     native.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
     const check = native.prepare("SELECT (SELECT journal_mode FROM pragma_journal_mode) AS journal,(SELECT synchronous FROM pragma_synchronous) AS sync,(SELECT foreign_keys FROM pragma_foreign_keys) AS fk") as NativeStatement;
     try {

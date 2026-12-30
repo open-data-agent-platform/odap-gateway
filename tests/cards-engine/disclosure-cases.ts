@@ -1,0 +1,124 @@
+import { join } from "node:path";
+import type { Client } from "pg";
+import { expect } from "vitest";
+import { revokePostgresDelegation } from "../../lib/postgresql-agent";
+import type { PostgresHostConfig } from "../../integrations/postgresql";
+import { checkSemanticPostgresRead, deliverSemanticPostgresRead, postgresConnectionDigest } from "../../integrations/postgresql/control";
+import { deploymentImpact, observeDeployment } from "../../integrations/postgresql/deployment";
+import { approveRecipient, revokeRecipient } from "../../integrations/postgresql/disclosure";
+import { openSemanticPostgresControl } from "../../integrations/postgresql/sqlite-control";
+import { cardWorkspace } from "../fixtures/monthly-cards";
+import { pgAgentOrigin } from "../fixtures/postgresql-agent";
+import { initializeSemanticFixture } from "../fixtures/postgresql-local-store";
+import { prepareRead, review } from "./semantic-cases";
+import { runReadGraph } from "./graph";
+
+export async function disclosureCases(admin: Client, config: PostgresHostConfig,
+  counts: () => Promise<number>, directory: string) {
+  const path = join(directory, "disclosure.db");
+  initializeSemanticFixture(path);
+  const store = openSemanticPostgresControl(path), db = store.db;
+  try {
+    const { active } = await cardWorkspace(db, 10, await postgresConnectionDigest("T1", config));
+    const { owner, reader } = active;
+    const observed = await observeDeployment(owner, active.sourceId, admin);
+    if (!observed.deployment) throw new Error("Missing deployment");
+    const terms = await review(active, observed.deployment);
+    const prepare = (id: string, permit = true) => prepareRead(active, id, config, terms, undefined, permit);
+    const denied = { delivery: "denied" };
+    const check = async (expected: number) => {
+      const claims = await db.prepare("SELECT count(*) AS n FROM postgresql_read_claims").first<number>("n");
+      expect(claims).toBe(expected);
+      await expect.poll(counts, { timeout: 3000 }).toBe(expected);
+      expect(await counts()).toBe(expected);
+    };
+    const readAttempts = async () => (await db.prepare(
+      "SELECT channel,decision FROM pg_semantic_disclosures ORDER BY id").all()).results ?? [];
+
+    // The real graph carries statuses only. Revoke recipient access after the
+    // warehouse observation and receipt commit, not the execution grant.
+    const call = await prepare("withdrawn");
+    const { access, proof } = call.verified;
+    await expect(revokeRecipient(reader, "withdrawn")).rejects.toThrow();
+    const trace: unknown[] = [], modelInput: unknown[] = [];
+    await runReadGraph(() => checkSemanticPostgresRead(access, "withdrawn", proof, call.request), async () => {
+      const result = await call.run();
+      if (result.outcome !== "succeeded") throw new Error("Missing execution: " + result.outcome + "/" + result.claim);
+      const { intentId } = result;
+      expect(result).toEqual({ outcome: "succeeded", claim: "confirmed", requestId: "withdrawn", intentId,
+        receiptId: "pg-observed-" + intentId, statementDigest: expect.any(String), monetaryCost: "unpriced" });
+      const history = () => db.prepare(`SELECT o.outcome, r.payload FROM postgresql_read_observations o
+        JOIN evidence_receipts r ON r.tenant_id=o.tenant_id AND r.id='pg-observed-'||o.intent_id
+        WHERE o.tenant_id='T1' AND o.request_id='withdrawn' AND o.intent_id=?`).bind(intentId).first<{outcome: string; payload: string}>();
+      const before = await history();
+      expect(before?.outcome).toBe("succeeded");
+      expect(JSON.parse(before!.payload)).not.toHaveProperty("value");
+      await check(1);
+      await revokeRecipient(owner, "withdrawn");
+      for (const channel of ["direct", "cache", "retry"] as const) {
+        const outbound = await call.deliver(result, channel);
+        trace.push(JSON.stringify(outbound));
+        if ("value" in outbound) modelInput.push(outbound.value);
+        expect(outbound).toEqual(denied);
+      }
+      expect(await history()).toEqual(before);
+      return "denied";
+    });
+    expect(trace).toEqual(Array(3).fill(JSON.stringify(denied)));
+    expect(modelInput).toEqual([]);
+    const first = await readAttempts();
+    expect(first).toEqual(["direct", "cache", "retry"].map(channel => ({ channel, decision: "denied" })));
+    await check(1);
+
+    const noConsent = await prepare("absent", false);
+    await expect(approveRecipient(reader, "absent", reader.principalId, terms.bindingDigest)).rejects.toThrow();
+    await expect(approveRecipient(owner, "absent", owner.principalId, terms.bindingDigest)).rejects.toThrow();
+    await expect(approveRecipient(owner, "absent", reader.principalId, "other")).rejects.toThrow();
+    const noResult = await noConsent.run();
+    expect(noResult.outcome).toBe("succeeded");
+    expect(await noConsent.deliver(noResult)).toEqual(denied);
+    await expect(approveRecipient(owner, "absent", reader.principalId, terms.bindingDigest)).rejects.toThrow();
+    await check(2);
+
+    const allowed = await prepare("approved");
+    const held = await allowed.run();
+    expect(held.outcome).toBe("succeeded");
+    expect(await allowed.deliver(JSON.parse(JSON.stringify(held)))).toEqual(denied);
+    expect(await call.deliver(held)).toEqual(denied);
+    const v = allowed.verified;
+    expect(await deliverSemanticPostgresRead({ ...v.access, tenantId: "T2" }, v.proof, allowed.request, held,
+      "cache", async () => config)).toEqual(denied);
+    for (const change of [{ tenantId: "T2" }, { recipient: "other" }, { principalId: "other" },
+      { purpose: "export" }, { agentId: "other" }, { bindingDigest: "other" }, { action: {} }]) {
+      expect(await allowed.deliver(held, "cache", { ...allowed.request, ...change })).toEqual(denied);
+    }
+    const race = await Promise.all([allowed.deliver(held, "direct"), allowed.deliver(held, "cache")]);
+    expect(race).toContainEqual({ delivery: "authorized", value: "4" });
+    expect(race).toContainEqual({ delivery: "unconfirmed" });
+    expect(await allowed.deliver(held, "retry")).toEqual({ delivery: "unconfirmed" });
+    await revokeRecipient(owner, "approved");
+    expect(await allowed.deliver(held, "cache")).toEqual(denied);
+    await check(3);
+
+    const revoked = await prepare("revoked");
+    const old = await revoked.run();
+    expect(old.outcome).toBe("succeeded");
+    await revokePostgresDelegation(reader, pgAgentOrigin, revoked.grant.delegationId);
+    expect(await revoked.deliver(old, "cache")).toEqual(denied);
+    await check(4);
+
+    const drift = await prepare("changed");
+    const past = await drift.run();
+    expect(past.outcome).toBe("succeeded");
+    await admin.query(`ALTER TABLE metrics.card_month DROP COLUMN is_active,
+      ADD COLUMN is_active boolean GENERATED ALWAYS AS (successful_txn_count >= 3) STORED NOT NULL`);
+    expect(await drift.deliver(past, "cache")).toEqual(denied);
+    expect(await deploymentImpact(owner, active.releaseId)).toMatchObject({ status: "REAPPROVAL_REQUIRED" });
+    await check(5);
+    const attempts = await readAttempts();
+    expect(attempts.filter(a => a.decision === "authorized")).toHaveLength(1);
+    console.info(JSON.stringify({ warehouse: "succeeded", afterWithdrawal: first, withheldModelInputs: modelInput.length,
+      executionCount: await counts(), deliveryReservations: attempts.filter(a => a.decision === "authorized").length,
+      acknowledgement: "unknown", cost: "unpriced" }));
+  } finally { store.close(); }
+}

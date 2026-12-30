@@ -1,0 +1,12 @@
+cards_parse_only:
+  target: offline
+  outputs:
+    offline:
+      type: postgres
+      host: 127.0.0.1
+      port: 1
+      user: fixture
+      password: "not-a-credential"
+      dbname: odap_pg_fixture
+      schema: metrics
+      threads: 1

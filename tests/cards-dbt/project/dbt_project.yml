@@ -1,0 +1,7 @@
+name: odap_cards
+version: '1.0.0'
+config-version: 2
+profile: cards_parse_only
+models:
+  odap_cards:
+    +materialized: table

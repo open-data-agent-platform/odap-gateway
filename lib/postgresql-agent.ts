@@ -98,10 +98,18 @@ export function postgresAgentBinding(access: ControlAccess, row: { delegation_id
   return { delegationId: bound.row.delegation_id, publicHex: bound.row.public_hex };
 }
 
-export async function inspectPostgresAgent(access: ControlAccess, proof: PostgresAgentProof) {
+// Only supplies query bindings. Each inspection must still read postgresql_agent_scopes
+// in the same statement as the protected status.
+export function postgresInspectionBinding(access: ControlAccess, proof: PostgresAgentProof) {
   const bound = verified.get(proof);
   if (!bound || bound.operation !== "inspect" || bound.db !== access.db || bound.row.tenant_id !== access.tenantId ||
       bound.row.requester_id !== access.principalId) denied();
+  const { delegation_id, audience, public_hex, contract_id } = bound.row;
+  return { delegation_id, audience, public_hex, contract_id };
+}
+
+export async function inspectPostgresAgent(access: ControlAccess, proof: PostgresAgentProof) {
+  const scope = postgresInspectionBinding(access, proof);
   // Same-statement current key/consent gate, not a reusable authorization boolean.
   const row = await access.db.prepare(`SELECT q.id AS requestId,q.delegation_id AS delegationId,q.agent_id AS agentId,
     l.state AS contractState,q.expires_at AS expiresAt,r.release_id IS NOT NULL AS releaseRetired,
@@ -119,7 +127,7 @@ export async function inspectPostgresAgent(access: ControlAccess, proof: Postgre
     LEFT JOIN postgresql_terminal_failures t ON t.tenant_id=q.tenant_id AND t.request_id=q.id
     LEFT JOIN postgresql_cancellation_requests k ON k.tenant_id=q.tenant_id AND k.request_id=q.id
     WHERE q.tenant_id=? AND q.delegation_id=? AND q.audience=? AND q.public_hex=? AND q.contract_id=?`)
-    .bind(access.tenantId, bound.row.delegation_id, bound.row.audience, bound.row.public_hex, bound.row.contract_id)
+    .bind(access.tenantId, scope.delegation_id, scope.audience, scope.public_hex, scope.contract_id)
     .first<{ requestId: string; delegationId: string; agentId: string; contractId: string;
       contractState: ApprovalContract["state"]; expiresAt: string; releaseRetired: 0 | 1;
       sourceCurrent: 0 | 1; expiryReached: 0 | 1;
