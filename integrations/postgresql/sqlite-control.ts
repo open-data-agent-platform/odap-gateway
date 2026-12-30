@@ -8,6 +8,8 @@ import type { D1Database, D1PreparedStatement, D1Result, D1Value } from "../../l
 // 0039 control stores can still open without an automatic migration.
 const SCHEMA_0039 = "sha256:0b619162afc44374daa3a9fbfbea7850ecea2ad0057e066b16424f1c352bfe94";
 const SEMANTIC_SCHEMA = "sha256:d1739b97df64b62c0af1539c36869b20c1212fe56c499a0f48f3a548a7cd6e46";
+const NVIDIA_REVIEW_SCHEMA = "sha256:4c3c62141f407e5b3c9c5ecd9c78cca0897badbd9cfc04e86296524b11c4ab97";
+const reviewStores = new WeakSet<D1Database>();
 export const POSTGRES_CONTROL_SCHEMA_DIGEST = "sha256:d6b9cf5547b793be008dfe84bb32a4be3b2082defad7b8340cb9748679a9da4f";
 const { DatabaseSync, constants } = process.getBuiltinModule("node:sqlite");
 type NativeStatement = ReturnType<Database["prepare"]> & { close(): void };
@@ -34,14 +36,24 @@ function bindValue(value: D1Value): Bound {
  * Keep its parent directory private and share this binding within one host.
  */
 export function openPostgresSqliteControl(path: string): { db: D1Database; close(): void } {
-  return openControl(path, false);
+  return openControl(path);
 }
 
 export function openSemanticPostgresControl(path: string) {
-  return openControl(path, true);
+  return openControl(path, SEMANTIC_SCHEMA);
 }
 
-function openControl(path: string, semantic: boolean) {
+export function openNvidiaPostgresControl(path: string) {
+  const store = openControl(path, NVIDIA_REVIEW_SCHEMA);
+  reviewStores.add(store.db);
+  return store;
+}
+
+export function isNvidiaPostgresControl(db: D1Database) {
+  return reviewStores.has(db);
+}
+
+function openControl(path: string, schemaPin?: string) {
   let native: NativeDatabase | undefined;
   let closed = false, internalTransaction = false;
   const fail = () => { throw new PostgresControlStoreError(); };
@@ -62,7 +74,7 @@ function openControl(path: string, semantic: boolean) {
     try { rows = schema.all().map(row => ({ ...row, sql: typeof row.sql === "string" ? row.sql.replaceAll("\r\n", "\n") : row.sql })); }
     finally { schema.close(); }
     const digest = "sha256:" + createHash("sha256").update(JSON.stringify(rows)).digest("hex");
-    if (semantic ? digest !== SEMANTIC_SCHEMA : digest !== POSTGRES_CONTROL_SCHEMA_DIGEST && digest !== SCHEMA_0039) fail();
+    if (schemaPin ? digest !== schemaPin : digest !== POSTGRES_CONTROL_SCHEMA_DIGEST && digest !== SCHEMA_0039) fail();
     native.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
     const check = native.prepare("SELECT (SELECT journal_mode FROM pragma_journal_mode) AS journal,(SELECT synchronous FROM pragma_synchronous) AS sync,(SELECT foreign_keys FROM pragma_foreign_keys) AS fk") as NativeStatement;
     try {

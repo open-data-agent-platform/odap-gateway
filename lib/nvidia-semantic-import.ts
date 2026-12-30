@@ -59,6 +59,13 @@ function readAttribute(value: unknown, commit: typeof NVIDIA_IMPORT_COMMIT | typ
   return { data, reviewStatus: status } as const;
 }
 
+// Reuse the pinned detail decoder without forwarding SQL, tags or upstream identity.
+export function inspectNvidiaAttribute(value: unknown, commit: unknown) {
+  if (commit !== NVIDIA_IMPORT_COMMIT && commit !== NVIDIA_REVIEW_IMPORT_COMMIT) throw new Error("Invalid upstream revision");
+  const { data, reviewStatus } = readAttribute(value, commit);
+  return { attributeId: data.id, reviewStatus };
+}
+
 /** Stages untrusted context and an explicit operator mapping; does not authenticate or run SQL. */
 export async function prepareNvidiaSemanticImport(sourceJson: string, mappingJson: string) {
   const mapping = parse(mappingJson, 48 * 1024);
