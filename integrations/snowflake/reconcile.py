@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 PROFILE = "odap-snowflake-correlation/v1"
+STAGES = "odap-snowflake-stages/v1"
 LIMIT = 4 * 1024 * 1024
 MAX_BATCHES = 64
 SCOPE = ("tenantId", "accountId")
@@ -20,6 +21,11 @@ REQUEST = (*TURN, *IDENTITY, *VIEW, "intentId", "issuedAt", "dueAt")
 SPAN = (*TURN, *VIEW, "spanId", "queryId", "observedAt")
 QUERY = (*IDENTITY, "queryId", "outcome", "endedAt", "observedAt")
 TABLES = {"views": (*VIEW, "observedAt"), "spans": SPAN, "queries": QUERY}
+STAGE_TABLES = {
+    "generations": (*TURN, *VIEW, "intentId", "statementDigest", "generatedAt"),
+    "admissions": ("requestId", "intentId", "statementDigest", "queryId", *IDENTITY, "acceptedAt"),
+    "returns": ("requestId", "intentId", "queryId", "principalId", "returnedAt"),
+}
 EXIT = {"matched": 0, "conflict": 1, "insufficient": 2, "unsupported": 3}
 
 
@@ -59,7 +65,7 @@ def validate(row, fields):
         if key.endswith("At"):
             require(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", value))
             datetime.fromisoformat(value[:-1])
-        elif key == "definitionDigest":
+        elif key in ("definitionDigest", "statementDigest"):
             require(re.fullmatch(r"[a-f0-9]{64}", value))
         elif key == "outcome":
             require(value in ("success", "fail", "incident"))
@@ -220,6 +226,96 @@ def reconcile(expected, export, *, supplements=()):
                   unexpectedRequests=extra, unexpectedViews=unexpected_views, unlinkedQueries=orphans)
 
 
+def stage_report(status, **details):
+    return report(status, **details, deliveryVerified=False, stageProfile=STAGES)
+
+
+def reconcile_stages(args):
+    if (not args.stages or not args.stages_sha256 or args.supplement
+            or args.series_sha256 is not None or args.retain_series):
+        return stage_report("unsupported", reason="stage_options")
+    expected = load(args.requests, args.requests_sha256)
+    export = load(args.observations, args.observations_sha256)
+    stages = load(args.stages, args.stages_sha256)
+    if stages is None or expected is None or export is None:
+        return stage_report("conflict", reason="pin")
+    base = reconcile(expected, export)
+    if base["status"] == "conflict":
+        return stage_report("conflict", reason=base.get("reason", "correlation"))
+
+    require(stages.keys() == {"profile", *SCOPE, "cutoffAt", "requestsSha256",
+                              "observationsSha256", *STAGE_TABLES} and stages["profile"] == STAGES)
+    horizon = (*SCOPE, "cutoffAt")
+    validate({key: stages[key] for key in horizon}, horizon)
+    if (select(stages, horizon) != select(expected, horizon)
+            or stages["requestsSha256"] != args.requests_sha256
+            or stages["observationsSha256"] != args.observations_sha256):
+        return stage_report("conflict", reason="stage_binding")
+
+    receivers = {row["requestId"]: row for row in expected["requests"]}
+    events = defaultdict(dict)
+    for name, fields in STAGE_TABLES.items():
+        require(isinstance(stages[name], list))
+        for event in stages[name]:
+            validate(event, fields)
+            key = event["requestId"]
+            if key not in receivers or name in events[key]:
+                return stage_report("conflict", reason="stage_identity")
+            request = receivers[key]
+            if any(event[k] != request[k] for k in event.keys() & request.keys()):
+                return stage_report("conflict", reason="stage_request")
+            events[key][name] = event
+
+    # Base reconciliation has already rejected distinct spans/history rows
+    # sharing an identity. Check the remaining links even across missing stages.
+    spans = {row["requestId"]: row for row in export["spans"]}
+    history = {row["queryId"]: row for row in export["queries"]}
+    used_jobs = set()
+    results = []
+    for request, prior in zip(expected["requests"], base["results"], strict=True):
+        key = request["requestId"]
+        turn = events[key]
+        generated = turn.get("generations", {})
+        admitted = turn.get("admissions", {})
+        returned = turn.get("returns", {})
+        if generated and admitted and generated["statementDigest"] != admitted["statementDigest"]:
+            return stage_report("conflict", reason="statement")
+        span = spans.get(key, {})
+        jobs = {row["queryId"] for row in (span, admitted, returned) if row}
+        query = {}
+        if len(jobs) > 1 or jobs & used_jobs:
+            return stage_report("conflict", reason="stage_query")
+        if jobs:
+            job, = jobs
+            used_jobs.add(job)
+            query = history.get(job, {})
+            if query and select(query, IDENTITY) != select(request, IDENTITY):
+                return stage_report("conflict", reason="query_identity")
+        times = [request["issuedAt"], generated.get("generatedAt"), admitted.get("acceptedAt"),
+                 query.get("endedAt"), returned.get("returnedAt"), stages["cutoffAt"]]
+        known = [time for time in times if time is not None]
+        if known != sorted(known) or (generated and span and generated["generatedAt"] > span["observedAt"]):
+            return stage_report("conflict", reason="stage_time")
+        if returned and query and query["outcome"] != "success":
+            return stage_report("conflict", reason="failed_return")
+
+        missing = list(prior.get("missing", ()))
+        if not generated:
+            missing.append("generation")
+        if not admitted:
+            missing.append("admission")
+        if not returned and query.get("outcome") not in ("fail", "incident"):
+            missing.append("client_return")
+        results.append(dict(index=prior["index"], status="insufficient" if missing else "matched",
+                            missing=missing, generationRecorded=bool(generated),
+                            admissionRecorded=bool(admitted), clientReturnRecorded=bool(returned),
+                            recordedOutcome=query["outcome"] if span and query else "unknown",
+                            resultReturnCorrelated=not missing and bool(returned)))
+    incomplete = base["unlinkedQueries"] or any(row["missing"] for row in results)
+    return stage_report("insufficient" if incomplete else "matched", results=results,
+                        unlinkedQueries=base["unlinkedQueries"])
+
+
 def reconcile_files(args, *, retain_series=None):
     require(len(args.supplement) < MAX_BATCHES)
     if (args.supplement or retain_series) and args.series_sha256 is None:
@@ -279,22 +375,39 @@ def reconcile_files(args, *, retain_series=None):
     return result
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Default diagnostics can include private input paths.
+        raise ValueError("arguments")
+
+
+class Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        require(getattr(namespace, self.dest) is None)
+        setattr(namespace, self.dest, values)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("requests")
     parser.add_argument("observations")
-    parser.add_argument("--requests-sha256", required=True)
-    parser.add_argument("--observations-sha256", required=True)
+    parser.add_argument("--requests-sha256", action=Once, required=True)
+    parser.add_argument("--observations-sha256", action=Once, required=True)
+    parser.add_argument("--stages", action=Once, metavar="FILE",
+                        help="correlate generation, admission and client return for a single pair")
+    parser.add_argument("--stages-sha256", action=Once, metavar="SHA256")
     parser.add_argument("--supplement", action="append", default=[], metavar="FILE",
                         help="append a later metadata export in cutoff order (repeatable)")
-    parser.add_argument("--series-sha256", help="trusted receiver and ordered export series pin")
+    parser.add_argument("--series-sha256", action=Once, help="trusted receiver and ordered export series pin")
     parser.add_argument("--retain-series", nargs=2, action="append", metavar=("COUNT", "SHA256"),
                         help="check a prior series count and pin against the start of this series")
-    args = parser.parse_args()
+    staged = False
     try:
-        result = reconcile_files(args, retain_series=args.retain_series)
+        args = parser.parse_args()
+        staged = args.stages is not None or args.stages_sha256 is not None
+        result = reconcile_stages(args) if staged else reconcile_files(args, retain_series=args.retain_series)
     except (OSError, ValueError, RecursionError):
-        result = report("unsupported", reason="input")
+        result = (stage_report if staged else report)("unsupported", reason="input")
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))
     return EXIT[result["status"]]
 
