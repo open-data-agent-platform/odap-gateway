@@ -578,6 +578,10 @@ For `reapproval-required`, direct the user to a new owner review and a
 separate approval outside MCP. For `unavailable`, stop without exposing
 request existence. Neither tool approves requests or accepts identity fields.
 
+The [Dify workflow builder](../integrations/dify/README.md) creates separate
+inspection and single-read apps. Start with inspection only. The read app
+requires a workspace authorized to receive and retain the aggregate.
+
 **Test boundary:** official MCP client/server 2.4.0, stateless HTTP revisions
 2025-11-25 and 2026-07-28 via in-process Fetch. Run
 `node node_modules/vitest/vitest.mjs run tests/postgresql-dify-mcp.test.ts`

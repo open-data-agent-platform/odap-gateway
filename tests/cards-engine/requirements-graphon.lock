@@ -1,0 +1,2 @@
+# Dify 1.21.1 workflow engine only. See README for the shared test dependencies.
+graphon==0.10.0 --hash=sha256:6769491ac5fb1c6316c678c3607304e7ac7f873ded22fcca5c42eb4d97946b82

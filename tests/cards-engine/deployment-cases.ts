@@ -20,7 +20,7 @@ import { prepareRead, review } from "./semantic-cases";
 
 // The upstream publisher materializes a stored flag. The reader never evaluates
 // thresholds, executes dbt code or sees transaction totals in its result.
-async function deploy(admin: Client, minimum: 1 | 3) {
+export async function deploy(admin: Client, minimum: 1 | 3) {
   await admin.query(`ALTER TABLE metrics.card_month DROP COLUMN is_active,
     ADD COLUMN is_active boolean GENERATED ALWAYS AS (successful_txn_count >= ${minimum}) STORED NOT NULL`);
 }

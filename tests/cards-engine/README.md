@@ -10,7 +10,7 @@ Use an unprivileged local account and leave at least one loopback port free.
 ## Install test dependencies
 
 Run from the repository root in PowerShell. Use fresh installation targets
-and stop on any unsuccessful command. The three Python targets are separate.
+and stop on any unsuccessful command. Keep the four Python targets separate.
 
 ```powershell
 npm.cmd ci
@@ -19,6 +19,7 @@ $p = (Get-Command python.exe).Source
 & $p -I -m pip install --target .tmp/integration-python/Lib/site-packages -r integrations/python/requirements-test.lock
 & $p -I -m pip install --target .tmp/parallel-dbt -c integrations/python/requirements-catalog-test.lock dbt-core==1.12.7 dbt-postgres==1.11.0 psycopg2-binary==2.9.11
 & $p -I -m pip install --target .tmp/cards-agents-0300 --only-binary=:all: --require-hashes -r tests/cards-engine/requirements-agents-win.lock
+& $p -I -m pip install --target .tmp/cards-graphon --only-binary=:all: --no-deps --require-hashes -r tests/cards-engine/requirements-graphon.lock
 ```
 
 ## Generate and verify the inputs
@@ -54,6 +55,16 @@ resume. Each caller has a separate identity and one-use grant. The host
 performs recipient checks before delivery; a missing acknowledgement
 triggers status inspection, not redispatch. These checks do not verify
 hosted model behavior, customer authorization or end-user receipt.
+
+The [Dify templates](../../integrations/dify/README.md) use the Graphon
+engine wheel with the shared Python test packages above, not a full Dify
+installation. The bridge only exercises the four required nodes; it needs
+no model, document processor, file service or plugin daemon. The test
+implements the provider and code-execution interfaces locally. Each run
+must produce exactly one MCP call and one final output. The host still
+verifies the operation, actor and grant. To check the builder and malformed
+responses alone, set `$env:ODAP_TEST_PYTHON = $p` and run
+`node node_modules/vitest/vitest.mjs run tests/dify-workflow.test.ts`.
 
 ### Reviewing a claimed semantic read offline
 
