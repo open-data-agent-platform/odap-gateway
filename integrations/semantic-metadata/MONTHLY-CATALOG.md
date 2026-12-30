@@ -63,3 +63,65 @@ For synthetic reproduction, follow the [isolated dbt instructions](../../tests/c
 through the cards-dbt suite; no PostgreSQL server is required for this
 comparison. [Cases](../../tests/cards-dbt/scope.integration.ts) cover a real
 parsed dbt fixture and synthetic catalog encodings, not vendor acceptance.
+
+## Hand off a comparison for independent replay
+
+The comparison above answers **do these scopes agree?** The separate replay
+tool asks **does the recorded decision follow from the same inputs?** A
+faithfully recorded filter difference passes replay and remains a difference.
+
+### Prepare
+
+1. In a trusted checkout with the locked dependencies run
+   `node scripts/build-catalog-review.mjs`. Record the source revision, Node
+   version and reported SHA-256 of `dist/catalog-review/review-monthly-catalog.cjs`.
+   Verify the executable against an independently trusted build before running
+   it. The reviewer needs only this file and Node 24.22.1, not a Gateway,
+   installed packages, catalog account or warehouse.
+2. Keep the exact authorized `input.json` described above as a **private**
+   sidecar. The manifest and its model text can contain sensitive information.
+   Use a private directory, regular single-link files, and no symlinks. Never
+   attach the sidecar to a public issue or log. Do not transfer it if the
+   reviewer lacks permission. The redacted packet by itself is insufficient.
+3. Obtain the two review pins from the registry, one per file (`dbt.pin` and
+   `catalog.pin`, UTF-8 without BOM, optional final LF or CRLF). Use the
+   wrapper digest for **neither** source pin. Place the executable and private
+   inputs in the working directory. Run in a POSIX shell, using new output files:
+
+```sh
+node review-monthly-catalog.cjs --authorized export input.json dbt.pin catalog.pin > handoff.json
+```
+
+Stop on nonzero exit or missing output. The envelope contains a versioned
+packet and its digest over canonical packet JSON. It pins the exact bytes
+of the input file, each capture and dependency, both review pins, the
+format versions and the verdict with differing field names. No SQL, row,
+tenant name, private path or difference value is included. Digests are
+linkable; share only for the intended review.
+
+### Replay
+
+Deliver the trusted packet digest separately from the envelope. The reviewer
+must authenticate its provenance, put it in `handoff.pin` (same pin format)
+and obtain the original input and both registry pins independently. Do not
+copy the digest from an untrusted handoff. Keep the original line endings
+and whitespace in `input.json`; even a reformat changes the file digest.
+
+```sh
+node review-monthly-catalog.cjs --authorized replay input.json dbt.pin catalog.pin handoff.json handoff.pin > replay.json 2> gaps.json
+```
+
+For **these two commands** exit 0 indicates a complete export or consistent
+replay. Check `decision.status` in the replay result for the actual verdict.
+Exit 2 means blocked; read the fixed gap names on stderr. For example,
+`handoff.packet.catalog.dependency:missing` means the packet omitted the
+catalog dependency reference, while `input.catalog.dependency` means the
+underlying evidence was not supplied. Additional fields, changed verdicts
+and missing references fail even with a newly computed envelope digest.
+Any other exit, crash or missing report is not a verification.
+
+Keep the reviewer's own stdout, stderr, exit code, tool digest, input pins,
+review date and notes on disagreements separately. Do not overwrite the
+original decision or infer reviewer identity from a hash. Even a consistent
+replay does not authenticate the issuer, check deployment, establish a job,
+price or delivery, or approve a read.

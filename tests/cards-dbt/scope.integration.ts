@@ -1,10 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { build } from "esbuild";
 import { beforeAll, expect, it } from "vitest";
 import { compareDbtField } from "../../integrations/dbt/field-impact";
 import { compareMonthlyCatalog } from "../../integrations/semantic-metadata/monthly-catalog";
+import { exportCatalogReview, replayCatalogReview } from "../../integrations/semantic-metadata/monthly-catalog-review";
 import { compareMonthlyScopes, type MonthlyReview } from "../../integrations/semantic-metadata/monthly-scope";
 import { canonicalControlJson, sha256Text } from "../../lib/control-objects";
 import { cardReviews, originalManifestDigest, pair, revisedManifestDigest } from "./fixture";
@@ -98,6 +100,124 @@ async function catalog(source: "unity-catalog" | "snowflake", capture: string, o
 }
 const approvedPath = (snapshot: typeof v1, field = activity) =>
   sha256Text(canonicalControlJson({ review: snapshot.review, field }));
+
+it("recomputes each decision independently and reports missing references without echoing inputs", async () => {
+  const dbt = { ...v1, field: activity };
+  const uc = await catalog("unity-catalog", unity);
+  const sf = await catalog("snowflake", JSON.stringify(snow));
+  const pins = [await approvedPath(v1), await pin(sf.review)] as const;
+  const raw = JSON.stringify({ dbt, catalog: sf });
+  const handoff = await exportCatalogReview(raw, pins);
+  if (!("packet" in handoff)) throw new Error("Expected a reviewed capture");
+  const { packet, digest } = handoff;
+  const text = JSON.stringify(handoff);
+  expect(text).not.toMatch(/demo\.|card_month|monthly_active|is_active|SELECT|raw_code|active-not-closed/i);
+  expect(packet).toMatchObject({ dbt: { capture: originalManifestDigest, dependency: v1.review.dependencyDigest },
+    catalog: { capture: sf.review.captureDigest, dependency: sf.review.dependencyDigest },
+    decision: { status: "different", differences: ["filter"] }, issuerAuthenticated: false,
+    deploymentVerified: false, authority: "none", warehouseJob: "unverified", monetaryCost: "unknown", delivery: "unverified" });
+  expect(await replayCatalogReview(raw, pins, text, digest)).toMatchObject({ consistent: true, digest,
+    decision: packet.decision, authority: "none", gaps: [] });
+  const replay = (src: string, json = text, expected = digest) => replayCatalogReview(src, pins, json, expected);
+  expect(await replay(raw, text, originalManifestDigest)).toMatchObject({
+    consistent: false, gaps: ["registry.digest:mismatch"] });
+  expect(await replay(raw + "\n")).toMatchObject({
+    consistent: false, gaps: expect.arrayContaining(["handoff.packet.inputDigest:mismatch"]) });
+  expect(await replay(JSON.stringify({ dbt, catalog: uc }))).toMatchObject({
+    consistent: false, gaps: ["UNREVIEWED_MAPPING"] });
+  expect(await replay(JSON.stringify({ dbt: { ...dbt, dependency: v2.dependency }, catalog: sf }))).toMatchObject({
+    consistent: false, gaps: ["input.dbt.DEPENDENCY_UNVERIFIED"] });
+  const mixed = { dbt: { ...dbt, capture: v2.capture }, catalog: { ...sf, dependency: uc.dependency } };
+  expect(await replay(JSON.stringify(mixed))).toMatchObject({
+    consistent: false, gaps: ["input.dbt.CAPTURE_UNVERIFIED", "input.catalog.DEPENDENCY_UNVERIFIED"] });
+  const incompleteInputs = { dbt: { ...dbt, field: undefined }, catalog: { ...sf, dependency: undefined } };
+  expect(await replay(JSON.stringify(incompleteInputs))).toMatchObject({
+    consistent: false, gaps: ["input.dbt.field", "input.catalog.dependency"] });
+  const incomplete = { ...packet, dbt: { ...packet.dbt, capture: undefined },
+    catalog: { ...packet.catalog, dependency: undefined } };
+  expect(await replay(raw, JSON.stringify({ packet: incomplete, digest }))).toMatchObject({ consistent: false,
+    gaps: ["handoff.packet.dbt.capture:missing", "handoff.packet.catalog.dependency:missing"] });
+
+  // A matching hash of the submitted report must never stand in for a fresh comparison.
+  for (const [change, gap] of [
+    [{ decision: { status: "same-within-scope", differences: [] } }, "decision.status:mismatch"],
+    [{ authority: "approved" }, "authority:mismatch"],
+    [{ issuerAuthenticated: true }, "issuerAuthenticated:mismatch"],
+    [{ warehouseJob: "succeeded" }, "warehouseJob:mismatch"],
+    [{ monetaryCost: 0 }, "monetaryCost:mismatch"],
+    [{ delivery: "received" }, "delivery:mismatch"],
+  ] as const) {
+    const replacement = { ...packet, ...change };
+    const replacementDigest = await sha256Text(canonicalControlJson(replacement));
+    const result = await replay(raw, JSON.stringify({ packet: replacement, digest: replacementDigest }), replacementDigest);
+    expect(result).toMatchObject({ consistent: false, authority: "none",
+      gaps: expect.arrayContaining(["handoff.packet." + gap]) });
+    expect(result).not.toHaveProperty("decision");
+  }
+  const extra = await replay(raw, JSON.stringify({ ...handoff, "private-field": "private-value" }));
+  expect(extra).toMatchObject({ consistent: false, gaps: ["handoff:unexpected-field"] });
+  expect(JSON.stringify(extra)).not.toContain("private");
+  expect(await replay(raw, text.replace("{", '{"digest":"duplicate",'))).toMatchObject({
+    consistent: false, gaps: ["handoff"] });
+});
+
+it("cannot substitute another reviewed deployment input even when both decisions say different", async () => {
+  const sf = await catalog("snowflake", JSON.stringify(snow)), sfPin = await pin(sf.review);
+  const first = JSON.stringify({ dbt: { ...v1, field: activity }, catalog: sf });
+  const field = cardReviews(revisedManifestDigest).activity;
+  const next = JSON.stringify({ dbt: { ...v2, field }, catalog: sf });
+  const pins = [await approvedPath(v2, field), sfPin] as const;
+  const original = await exportCatalogReview(first, [await approvedPath(v1), sfPin]);
+  const revised = await exportCatalogReview(next, pins);
+  if (!("packet" in original && "packet" in revised)) throw new Error("Missing reviewed inputs");
+  expect(original.packet.decision).toEqual({ status: "different", differences: ["filter"] });
+  expect(await replayCatalogReview(next, pins, JSON.stringify(revised), revised.digest)).toMatchObject({
+    consistent: true, decision: { status: "different", differences: ["filter", "minimumSuccessfulTransactions"] },
+  });
+  expect(await replayCatalogReview(next, pins, JSON.stringify(original), original.digest)).toMatchObject({
+    consistent: false, gaps: expect.arrayContaining(["handoff.packet.dbt.pin:mismatch",
+      "handoff.packet.dbt.capture:mismatch", "handoff.packet.dbt.dependency:mismatch",
+      "handoff.packet.decision.differences:mismatch", "registry.digest:mismatch"]),
+  });
+});
+
+it("replays a known match and a known difference with the standalone reviewer and original captures", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "odap-catalog-"));
+  try {
+    const env: NodeJS.ProcessEnv = { NODE_ENV: "test", SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP };
+    const run = (args: string[], code = 0) => {
+      const child = spawnSync(process.execPath, args, { cwd: directory, env, encoding: "utf8", timeout: 20000 });
+      expect(child.error).toBeUndefined();
+      expect(child.signal).toBeNull();
+      expect(child.status).toBe(code);
+      expect(code ? child.stdout : child.stderr).toBe("");
+      const output = code ? child.stderr : child.stdout;
+      expect(output).not.toMatch(/demo\.|monthly_active|is_active|SELECT|card_month|active-not-closed/i);
+      return JSON.parse(output);
+    };
+    const built = run([resolve("scripts/build-catalog-review.mjs")]);
+    const tool = join(directory, "dist/catalog-review/review-monthly-catalog.cjs");
+    expect(await sha256Text(await readFile(tool, "utf8"))).toEqual("sha256:" + built.sha256);
+    const files = ["input.json", "dbt.pin", "catalog.pin"];
+    const put = (file: string, text: string) => writeFile(join(directory, file), text);
+    const dbt = { ...v1, field: activity };
+    await put(files[1], await approvedPath(v1) + "\r\n");
+    for (const [capture, status] of [[await catalog("unity-catalog", unity), "same-within-scope"],
+      [await catalog("snowflake", JSON.stringify(snow)), "different"]] as const) {
+      await put(files[0], JSON.stringify({ dbt, catalog: capture }));
+      await put(files[2], await pin(capture.review));
+      const handoff = run([tool, "--authorized", "export", ...files]);
+      expect(handoff.packet.decision.status).toBe(status);
+      await put("handoff.json", JSON.stringify(handoff));
+      await put("handoff.pin", handoff.digest);
+      const replay = [tool, "--authorized", "replay", ...files, "handoff.json", "handoff.pin"];
+      expect(run(replay)).toMatchObject({ consistent: true, decision: { status }, digest: handoff.digest });
+      delete handoff.packet.dbt.dependency;
+      await put("handoff.json", JSON.stringify(handoff));
+      expect(run(replay, 2)).toMatchObject({ consistent: false, gaps: ["handoff.packet.dbt.dependency:missing"] });
+    }
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
 
 it("compares a pinned dbt path to a modeled metric view and a narrower Snowflake projection", async () => {
   const left = { ...v1, field: activity }, approved = await approvedPath(v1);
