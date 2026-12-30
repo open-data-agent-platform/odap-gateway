@@ -1,0 +1,68 @@
+name: Synthetic semantic impact
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/cards-impact.yml'
+      - 'tests/cards-dbt/project/**'
+
+permissions:
+  contents: read
+
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+        working-directory: baseline
+    steps:
+      - name: Checkout trusted comparison code and project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Build the trusted reporter
+        run: |
+          npm ci --ignore-scripts --no-fund --no-audit
+          node_modules/.bin/esbuild tests/cards-dbt/summary-cli.ts --bundle --platform=node --packages=external --outfile=.tmp/cards-summary.cjs
+          python -m pip install -c integrations/python/requirements-catalog-test.lock dbt-core==1.12.7 dbt-postgres==1.11.0 psycopg2-binary==2.9.11
+      - name: Verify positive and negative controls against the trusted base
+        run: |
+          set -euo pipefail
+          python -I -B tests/cards-dbt/verify_pr.py -v
+          python -I -B tests/cards-dbt/verify_pr.py --emit-reviewed-change > .tmp/control-pair.json
+          control_field() {
+            node -e '
+              const pair = require("./.tmp/control-pair.json");
+              const field = pair[process.argv[1]];
+              if (pair.selected !== "v2" || typeof field !== "string" || !field) process.exit(1);
+              console.log(field);
+            ' "$1"
+          }
+          CARDS_DBT_PAIR="$(control_field directory)"
+          CARDS_DBT_BASELINE="$(control_field v1)"
+          CARDS_DBT_REVISED="$(control_field v2)"
+          export CARDS_DBT_PAIR CARDS_DBT_BASELINE CARDS_DBT_REVISED
+          python -I -B tests/cards-dbt/verify_pair.py "$CARDS_DBT_PAIR" -v
+          node node_modules/vitest/vitest.mjs run --config tests/cards-dbt/vitest.config.mts --silent --testTimeout=90000
+      - name: Checkout proposed merge as data only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: incoming
+          sparse-checkout: tests/cards-dbt/project
+          persist-credentials: false
+      - name: Predict impact without publishing or querying
+        run: |
+          set -eo pipefail
+          python -I -B tests/cards-dbt/pr_input.py ../incoming | node .tmp/cards-summary.cjs >> "$GITHUB_STEP_SUMMARY"
