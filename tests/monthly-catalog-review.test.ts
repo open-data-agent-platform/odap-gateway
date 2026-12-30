@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
-import { exportCatalogReview, replayCatalogReview } from "../integrations/semantic-metadata/monthly-catalog-review";
+import { catalogReviewFindings, exportCatalogReview, replayCatalogReview } from "../integrations/semantic-metadata/monthly-catalog-review";
 import { sha256Text } from "../lib/control-objects";
 
 const exec = promisify(execFile);
@@ -19,6 +19,8 @@ it("does not compare or report evidence for invalid, unpinned or incomplete inpu
   ] });
   expect(result).not.toHaveProperty("packet");
   expect(await replayCatalogReview(raw, pins, "{}", pin)).toEqual(result);
+  expect(await catalogReviewFindings(raw, pins, "{}", pin)).toEqual(result);
+  expect(await catalogReviewFindings(raw, pins, "{}", "private")).toMatchObject({ gaps: ["registry.digest"] });
   expect(await replayCatalogReview(raw, pins, "{}", "")).toMatchObject({ gaps: ["registry.digest"] });
   expect(await exportCatalogReview(raw, [pin, ""])).toMatchObject({ gaps: ["registry.pins"] });
   for (const malformed of ['{"dbt":1,"dbt":2}', '{"dbt":null,}', "not-json", "[]"]) {
@@ -60,11 +62,16 @@ it("builds a detached catalog reviewer that fails closed without disclosing path
       await reject(args, "input");
     }
     const replay = ["--authorized", "replay", ...args.slice(2), "private-report.json", "packet.pin"];
+    const findings = ["--authorized", "findings", ...replay.slice(2)];
+    await reject(findings.slice(1), "AUTHORIZATION_REQUIRED");
+    await reject(findings.slice(0, -1), "arguments");
     await writeFile(join(cwd, input), "{}");
     await reject(replay, "registry.digest");
+    await reject(findings, "registry.digest");
     await writeFile(join(cwd, "packet.pin"), digest);
     await reject(replay, "handoff");
     await writeFile(join(cwd, "private-report.json"), Buffer.alloc(8193));
     await reject(replay, "handoff");
+    await reject(findings, "handoff");
   } finally { await rm(cwd, { recursive: true, force: true }); }
 }, 60000);

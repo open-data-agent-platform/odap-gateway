@@ -6,7 +6,7 @@ import { build } from "esbuild";
 import { beforeAll, expect, it } from "vitest";
 import { compareDbtField } from "../../integrations/dbt/field-impact";
 import { compareMonthlyCatalog } from "../../integrations/semantic-metadata/monthly-catalog";
-import { exportCatalogReview, replayCatalogReview } from "../../integrations/semantic-metadata/monthly-catalog-review";
+import { catalogReviewFindings, exportCatalogReview, replayCatalogReview } from "../../integrations/semantic-metadata/monthly-catalog-review";
 import { compareMonthlyScopes, type MonthlyReview } from "../../integrations/semantic-metadata/monthly-scope";
 import { canonicalControlJson, sha256Text } from "../../lib/control-objects";
 import { cardReviews, originalManifestDigest, pair, revisedManifestDigest } from "./fixture";
@@ -161,6 +161,72 @@ it("recomputes each decision independently and reports missing references withou
     consistent: false, gaps: ["handoff"] });
 });
 
+it("retains both findings for the same registered inputs even when both say different", async () => {
+  const sf = await catalog("snowflake", JSON.stringify(snow), { endExclusive: "2026-11-30" });
+  sf.review.endExclusive = "2026-11-30";
+  const raw = JSON.stringify({ dbt: { ...v1, field: activity }, catalog: sf });
+  const pins = [await approvedPath(v1), await pin(sf.review)] as const;
+  const actual = await exportCatalogReview(raw, pins);
+  if (!("packet" in actual)) throw new Error("Expected a reviewed capture");
+  const { packet } = actual;
+  const recorded = { status: "different", differences: ["zone", "endExclusive"] };
+  const prior = { ...packet, decision: recorded };
+  const digest = await sha256Text(canonicalControlJson(prior));
+  const envelope = JSON.stringify({ packet: prior, digest });
+  const findings = await catalogReviewFindings(raw, pins, envelope, digest);
+  expect(findings).toEqual({
+    profile: "monthly-catalog-findings-v1", consistent: false, comparison: "disagree",
+    recordedDigest: digest, recomputedDigest: actual.digest, recorded,
+    recomputed: { status: "different", differences: ["endExclusive", "filter"] },
+    shared: ["endExclusive"], recordedOnly: ["zone"], recomputedOnly: ["filter"], gaps: [],
+    reviewerAuthenticated: false, issuerAuthenticated: false, authority: "none", deploymentVerified: false,
+    warehouseJob: "unverified", monetaryCost: "unknown", delivery: "unverified",
+  });
+  expect(await replayCatalogReview(raw, pins, envelope, digest)).toMatchObject({
+    consistent: false, gaps: expect.arrayContaining(["handoff.packet.decision.differences:mismatch"]),
+  });
+  const stale = JSON.stringify({ packet: prior, digest: actual.digest });
+  expect(await catalogReviewFindings(raw, pins, stale, actual.digest)).toMatchObject({
+    consistent: false, gaps: ["registry.digest:mismatch"],
+  });
+  expect(await catalogReviewFindings(raw, pins, envelope, actual.digest)).toMatchObject({
+    consistent: false, gaps: ["handoff.digest:mismatch"],
+  });
+  expect(await catalogReviewFindings(raw + "\n", pins, envelope, digest)).toMatchObject({
+    consistent: false, gaps: ["handoff.packet.inputDigest:mismatch"],
+  });
+});
+
+it("does not classify malformed or unrelated packets as reviewer disagreements even when re-pinned", async () => {
+  const uc = await catalog("unity-catalog", unity);
+  const raw = JSON.stringify({ dbt: { ...v1, field: activity }, catalog: uc });
+  const pins = [await approvedPath(v1), await pin(uc.review)] as const;
+  const actual = await exportCatalogReview(raw, pins);
+  if (!("packet" in actual)) throw new Error("Expected a reviewed capture");
+  const { packet } = actual;
+  for (const change of [
+    { decision: { status: "different", differences: [] } },
+    { decision: { status: "same-within-scope", differences: ["unit"] } },
+    { decision: { status: "different", differences: ["filter", "filter"] } },
+    { decision: { status: "different", differences: ["filter", "unit"] } },
+    { decision: { status: "different", differences: ["filter", "private-axis"] } },
+    { decision: { ...packet.decision, "private-field": "private-value" } },
+    { decision: null }, { decision: { status: "unknown" } },
+    { dbt: { ...packet.dbt, capture: revisedManifestDigest } },
+    { catalog: { ...packet.catalog, dependency: revisedManifestDigest } },
+    { issuerAuthenticated: true }, { authority: "approved" }, { delivery: "received" },
+  ]) {
+    const changed = { ...packet, ...change };
+    const digest = await sha256Text(canonicalControlJson(changed));
+    const result = await catalogReviewFindings(raw, pins, JSON.stringify({ packet: changed, digest }), digest);
+    expect(result).toMatchObject({ consistent: false, authority: "none" });
+    expect(result.gaps.length).toBeGreaterThan(0);
+    expect(result).not.toHaveProperty("comparison");
+    expect(result).not.toHaveProperty("recomputed");
+    expect(JSON.stringify(result)).not.toMatch(/private|demo\.|approved|received|sha256:/);
+  }
+});
+
 it("cannot substitute another reviewed deployment input even when both decisions say different", async () => {
   const sf = await catalog("snowflake", JSON.stringify(snow)), sfPin = await pin(sf.review);
   const first = JSON.stringify({ dbt: { ...v1, field: activity }, catalog: sf });
@@ -212,9 +278,28 @@ it("replays a known match and a known difference with the standalone reviewer an
       await put("handoff.pin", handoff.digest);
       const replay = [tool, "--authorized", "replay", ...files, "handoff.json", "handoff.pin"];
       expect(run(replay)).toMatchObject({ consistent: true, decision: { status }, digest: handoff.digest });
+      const findings = [tool, "--authorized", "findings", ...files, "handoff.json", "handoff.pin"];
+      expect(run(findings)).toMatchObject({
+        consistent: true, comparison: "agree", recorded: { status }, recomputed: { status },
+        recordedDigest: handoff.digest, recomputedDigest: handoff.digest, recordedOnly: [], recomputedOnly: [],
+      });
+      const changed = status === "different" ? { status: "same-within-scope", differences: [] }
+        : { status: "different", differences: ["filter"] };
+      const prior = { ...handoff.packet, decision: changed };
+      const digest = await sha256Text(canonicalControlJson(prior));
+      await put("handoff.json", JSON.stringify({ packet: prior, digest }));
+      await put("handoff.pin", digest);
+      expect(run(findings, 2)).toMatchObject({
+        consistent: false, comparison: "disagree", recorded: changed, recomputed: handoff.packet.decision,
+        recordedDigest: digest, recomputedDigest: handoff.digest, reviewerAuthenticated: false,
+      });
+      await put("handoff.pin", handoff.digest);
       delete handoff.packet.dbt.dependency;
       await put("handoff.json", JSON.stringify(handoff));
       expect(run(replay, 2)).toMatchObject({ consistent: false, gaps: ["handoff.packet.dbt.dependency:missing"] });
+      const blocked = run(findings, 2);
+      expect(blocked).toMatchObject({ consistent: false, gaps: ["handoff.packet.dbt.dependency:missing"] });
+      expect(blocked).not.toHaveProperty("comparison");
     }
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
