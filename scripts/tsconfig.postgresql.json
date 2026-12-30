@@ -16,6 +16,7 @@
     "../integrations/postgresql/control.ts",
     "../integrations/postgresql/reconciliation.ts",
     "../integrations/postgresql/semantic-review-packet.ts",
+    "../integrations/nvidia/postgres-candidate.ts",
     "../integrations/postgresql/gateway.ts",
     "../integrations/postgresql/agent.ts",
     "../integrations/postgresql/sqlite-control.ts",
