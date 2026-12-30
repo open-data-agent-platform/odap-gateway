@@ -270,8 +270,9 @@ export async function listPostgresApprovalQueue(access: ControlAccess, origin: s
   return { requests, nextAfterRequestId: rows.length > queuePageSize ? requests[queuePageSize - 1].requestId : null };
 }
 
-export async function listUnclaimedPostgresGrants(access: ControlAccess, origin: string, input: unknown) {
+export async function listUnclaimedPostgresGrants(access: ControlAccess, origin: string, input: unknown, releaseId?: string) {
   const after = queueCursor(input, "afterRequestId");
+  if (releaseId !== undefined) postgresControlId(releaseId);
   // An owner can stop an outstanding grant even when the requester or source
   // is temporarily inactive. Do not use the dispatch view or reserve capacity.
   const result = await access.db.prepare(`WITH viewer AS (
@@ -287,6 +288,7 @@ export async function listUnclaimedPostgresGrants(access: ControlAccess, origin:
     JOIN contract_lifecycle l ON l.tenant_id=a.tenant_id AND l.contract_id=a.contract_id AND l.state='authorized'
     LEFT JOIN postgresql_agent_delegations d ON d.tenant_id=q.tenant_id AND d.request_id=q.id
     WHERE a.request_id>? AND julianday(a.expires_at)>julianday('now')
+      AND (? IS NULL OR q.release_id=?)
       AND NOT EXISTS(SELECT 1 FROM postgresql_read_claims c WHERE c.tenant_id=q.tenant_id AND c.request_id=q.id)
       AND NOT EXISTS(SELECT 1 FROM postgresql_read_stops b WHERE b.tenant_id=q.tenant_id AND b.request_id=q.id)
       AND NOT EXISTS(SELECT 1 FROM dispatch_retired_releases r WHERE r.tenant_id=q.tenant_id AND r.release_id=q.release_id)
@@ -297,7 +299,7 @@ export async function listUnclaimedPostgresGrants(access: ControlAccess, origin:
     ORDER BY a.request_id LIMIT ?
   )
   SELECT outstanding.* FROM viewer LEFT JOIN outstanding ON 1 ORDER BY outstanding.requestId`)
-    .bind(access.tenantId, access.principalId, after, origin, queuePageSize + 1)
+    .bind(access.tenantId, access.principalId, after, releaseId ?? null, releaseId ?? null, origin, queuePageSize + 1)
     .all<{ requestId: string | null; contractId: string; mode: "session" | "agent"; expiresAt: string }>();
   const rows = queueRows(result, "requestId");
   const grants = rows.slice(0, queuePageSize).map(({ requestId, contractId, mode, expiresAt }) => {

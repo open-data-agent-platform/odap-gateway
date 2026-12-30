@@ -19,6 +19,7 @@ it("builds the Node host with declarations and loads it outside the TypeScript t
       const entry = name => require(path.join(process.argv[1], 'integrations/postgresql', name + '.js'));
       assert.equal(typeof entry('index').executePostgresMetric, 'function');
       assert.equal(typeof entry('control').executeGovernedPostgresRead, 'function');
+      assert.equal(typeof entry('reconciliation').reconcileSemanticPostgresRead, 'function');
       assert.equal(typeof entry('agent').signPostgresAgentCommand, 'function');
       assert.equal(typeof entry('sqlite-control').openPostgresSqliteControl, 'function');
       assert.equal(typeof entry('server').startPostgresHttpHost, 'function');

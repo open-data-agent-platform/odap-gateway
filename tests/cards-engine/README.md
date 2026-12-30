@@ -1,0 +1,56 @@
+# Synthetic card reads
+
+This is a local Node host integration test, not a Worker endpoint. It uses a
+new loopback PostgreSQL cluster for each case and a temporary SQLite control
+store. It does not accept an existing database or require a model API key.
+The dbt project is parsed, not executed. Run in a clean Windows x64 checkout
+with Node 24.22.1, CPython 3.12 x64 and LF line endings for the dbt project.
+Use an unprivileged local account and leave at least one loopback port free.
+
+## Install test dependencies
+
+Run from the repository root in PowerShell. Use fresh installation targets
+and stop on any unsuccessful command. The three Python targets are separate.
+
+```powershell
+npm.cmd ci
+npm.cmd install --prefix .tmp/parallel-pg --ignore-scripts --no-audit --no-fund @embedded-postgres/windows-x64@17.12.0-beta.19
+$p = (Get-Command python.exe).Source
+& $p -I -m pip install --target .tmp/integration-python/Lib/site-packages -r integrations/python/requirements-test.lock
+& $p -I -m pip install --target .tmp/parallel-dbt -c integrations/python/requirements-catalog-test.lock dbt-core==1.12.7 dbt-postgres==1.11.0 psycopg2-binary==2.9.11
+& $p -I -m pip install --target .tmp/cards-agents-0300 --only-binary=:all: --require-hashes -r tests/cards-engine/requirements-agents-win.lock
+```
+
+## Generate and verify the inputs
+
+The manifests have run-specific metadata. Pin both digests from the same
+local export. Never substitute a path or digest from a proposed change.
+
+```powershell
+$output = @(& $p -I -B tests/cards-dbt/parse_pair.py)
+if ($LASTEXITCODE -ne 0) { throw 'dbt parse failed' }
+$pair = $output[-1] | ConvertFrom-Json
+& $p -I -B tests/cards-dbt/verify_pair.py $pair.directory -v
+if ($LASTEXITCODE -ne 0) { throw 'dbt pair failed verification' }
+$env:CARDS_PYTHON = $p
+$env:CARDS_DBT_PAIR = $pair.directory
+$env:CARDS_DBT_BASELINE = $pair.v1
+$env:CARDS_DBT_REVISED = $pair.v2
+node node_modules/vitest/vitest.mjs run --config tests/cards-dbt/vitest.config.mts
+if ($LASTEXITCODE -ne 0) { throw 'dbt tests failed' }
+node node_modules/vitest/vitest.mjs run --config tests/cards-engine/vitest.config.mts --testTimeout=300000
+if ($LASTEXITCODE -ne 0) { throw 'engine tests failed' }
+```
+
+The tests compare grant claims with SQL aggregate counts in PostgreSQL
+17.12 server logs. The active-card count changes from 4 to 2 after the
+threshold change and fresh approval. Issuance remains 5. A prediction alone
+cannot establish deployment, retire a grant or approve a query.
+
+The LangGraph 1.2.22 read graph and OpenAI Agents Python 0.30.0 runner
+receive status words only. The latter uses a scripted local model, pauses
+for a synthetic decision and checks the original host binding again on
+resume. Each caller has a separate identity and one-use grant. The host
+performs recipient checks before delivery; a missing acknowledgement
+triggers status inspection, not redispatch. These checks do not verify
+hosted model behavior, customer authorization or end-user receipt.

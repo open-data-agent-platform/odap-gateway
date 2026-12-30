@@ -14,6 +14,7 @@
   "files": [
     "../integrations/postgresql/index.ts",
     "../integrations/postgresql/control.ts",
+    "../integrations/postgresql/reconciliation.ts",
     "../integrations/postgresql/gateway.ts",
     "../integrations/postgresql/agent.ts",
     "../integrations/postgresql/sqlite-control.ts",
