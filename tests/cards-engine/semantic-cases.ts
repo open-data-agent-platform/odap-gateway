@@ -7,6 +7,7 @@ import { checkSemanticPostgresRead, deliverSemanticPostgresRead, executeSemantic
 import { approveRecipient, type DisclosureChannel } from "../../integrations/postgresql/disclosure";
 import type { PostgresHostConfig } from "../../integrations/postgresql";
 import { registerSemanticReview, type SemanticRequest } from "../../integrations/postgresql/semantic-control";
+import { exportSemanticRefusalPacket, verifySemanticRefusalPacket } from "../../integrations/postgresql/semantic-review-packet";
 import { openPostgresSqliteControl, openSemanticPostgresControl } from "../../integrations/postgresql/sqlite-control";
 import { canonicalControlJson, sha256Text } from "../../lib/control-objects";
 import { revokePostgresDelegation } from "../../lib/postgresql-agent";
@@ -121,6 +122,7 @@ export async function semanticCases(admin: Client, config: PostgresHostConfig, c
     expect(results.filter(r => r?.claim === "denied")).toHaveLength(1);
     await check("race", 2);
     expect(await decision("race")).toMatchObject({ reason: "ALREADY_CLAIMED", intent_id: null });
+    await expect(exportSemanticRefusalPacket(active.owner, "race")).rejects.toThrow();
 
     for (const [id, change, reason] of [
       ["early", {}, "BINDING_MISSING"],
@@ -140,11 +142,19 @@ export async function semanticCases(admin: Client, config: PostgresHostConfig, c
       else expect(await call.run(), id).toMatchObject({ outcome: "not-submitted", claim: "denied" });
       expect(call.resolutions()).toBe(0);
       expect(await decision(id)).toEqual({ stage: "preflight", reason, intent_id: null });
+      const packet = await exportSemanticRefusalPacket(active.owner, id);
+      expect(await verifySemanticRefusalPacket(packet.json, packet.digest)).toMatchObject({
+        consistent: true, stage: "preflight", reason, claim: "absent-at-snapshot", providerVerified: false,
+      });
+      expect(JSON.parse(packet.json).binding).toBe(id === "early" ? null : terms.active.bindingDigest);
       await check(id, 2);
     }
     const attempt = await prepare(active, "changed");
     expect(await attempt.run(async () => { attempt.request.agentId = "issued-agent"; })).toMatchObject({ claim: "denied" });
     expect(await decision("changed")).toEqual({ stage: "claim", reason: "AGENT_CHANGED", intent_id: null });
+    const refused = await exportSemanticRefusalPacket(active.owner, "changed");
+    expect(await verifySemanticRefusalPacket(refused.json, refused.digest))
+      .toMatchObject({ consistent: true, stage: "claim", reason: "AGENT_CHANGED" });
     await check("changed-after-preflight", 2);
     const old = await prepare(active, "old");
     const { access, proof } = old.verified;
