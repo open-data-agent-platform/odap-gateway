@@ -2,35 +2,15 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { FAILSAFE_SCHEMA, load } from "js-yaml";
+import { name, qualified, Rejection, requireInput, selectMeasure, shape } from "./metric-view.mjs";
 import { visit } from "jsonc-parser";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const key = (...parts) => sha(JSON.stringify(parts));
 const pin = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
-const name = value => typeof value === "string" && /^[A-Za-z_][A-Za-z0-9_ ]{0,127}$/.test(value) && !value.endsWith(" ");
 const alias = value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value);
-const qualified = value => typeof value === "string" && value.split(".").length === 3 &&
-  value.split(".").every(part => /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(part));
-const text = value => typeof value === "string" && value.trim() !== "" && !/[\x00\ud800-\udfff]/u.test(value);
 const utc = value => typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value) &&
   Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
-
-function shape(value, required, optional = []) {
-  return value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype &&
-    required.every(k => Object.hasOwn(value, k)) && Object.keys(value).every(k => required.includes(k) || optional.includes(k));
-}
-
-class Rejection extends Error {
-  constructor(status, reason) {
-    super(reason);
-    this.status = status;
-  }
-}
-
-function requireInput(ok, reason, status = "unsupported") {
-  if (!ok) throw new Rejection(status, reason);
-}
 
 function read(path, expected, limit) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
@@ -81,37 +61,6 @@ function registry(raw) {
       [c.viewSha256, c.mappingSha256, c.certificationSha256].every(pin), "capture");
   }
   return r;
-}
-
-function selectMeasure(raw, measure) {
-  requireInput(!raw.startsWith("\ufeff"), "encoding");
-  // Preserve the format lexeme: 1.10 must not coerce to 1.1.
-  const view = load(raw, {
-    schema: FAILSAFE_SCHEMA, maxDepth: 8,
-    onWarning() { throw new Rejection("unsupported", "yaml"); },
-    listener(event, state) {
-      if (event === "close") {
-        requireInput(state.anchor === null && (state.tag === null || state.tag === "?"), "yaml-properties");
-      }
-    },
-  });
-  const optional = ["comment", "filter", "fields", "dimensions"];
-  requireInput(shape(view, ["version", "source", "measures"], optional) && view.version === "1.1" &&
-    qualified(view.source) && !("fields" in view && "dimensions" in view) &&
-    ["comment", "filter"].every(k => !(k in view) || text(view[k])), "view");
-  const fields = view.fields ?? view.dimensions;
-  const names = new Set();
-  for (const list of [view.measures, ...("fields" in view || "dimensions" in view ? [fields] : [])]) {
-    requireInput(Array.isArray(list) && list.length > 0 && list.length <= 256, "members");
-    for (const item of list) {
-      requireInput(shape(item, ["name", "expr"], ["comment"]) && name(item.name) && text(item.expr) &&
-        (!("comment" in item) || text(item.comment)), "member");
-      const folded = item.name.toLowerCase();
-      requireInput(!names.has(folded), "ambiguous-member", "conflict");
-      names.add(folded);
-    }
-  }
-  requireInput(view.measures.some(item => item.name === measure), "missing-measure", "conflict");
 }
 
 const render = report => JSON.stringify({ ...report, sourceAuthenticated: false, authorizationGranted: false, published: false }) + "\n";
