@@ -574,6 +574,15 @@ Parse the single text content item as JSON. Use `odap_query` once; only
 retry the query**. Use `odap_reason` with the original reference. It returns
 no value and cannot query the provider. A successful database observation
 does not establish delivery; `unconfirmed` is not permission to resend.
+
+After closing the PostgreSQL connection, the host refreshes the Dify session
+and rechecks the original recipient consent, delegation, recorded deployment
+and same-channel reservation in the control ledger before returning a value.
+A late denial withholds the value and preserves the reservation, so a retry
+cannot release it. The reservation is not a receipt. This is not an atomic
+transaction across services: changes after the final check cannot recall a
+response already in flight.
+
 For `reapproval-required`, direct the user to a new owner review and a
 separate approval outside MCP. For `unavailable`, stop without exposing
 request existence. Neither tool approves requests or accepts identity fields.

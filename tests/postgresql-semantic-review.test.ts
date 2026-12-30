@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
+import { approveRecipient, confirmDisclosure, reserveDisclosure, revokeRecipient } from "../integrations/postgresql/disclosure";
 import { exportSemanticReviewPacket, verifySemanticReviewPacket } from "../integrations/postgresql/semantic-review-packet";
 import { decideSemanticRead } from "../integrations/postgresql/semantic-control";
 import { openSemanticPostgresControl } from "../integrations/postgresql/sqlite-control";
@@ -10,6 +11,46 @@ import { observePostgresRead, preparePostgresDispatch } from "../lib/postgresql-
 import { review } from "./cards-engine/semantic-cases";
 import { cardWorkspace } from "./fixtures/monthly-cards";
 import { initializeSemanticFixture } from "./fixtures/postgresql-local-store";
+
+it("requires a matching reservation and current recipient at the last disclosure check", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "odap-disclosure-"));
+  const file = join(directory, "isolated.db");
+  initializeSemanticFixture(file);
+  const store = openSemanticPostgresControl(file);
+  try {
+    const { active } = await cardWorkspace(store.db);
+    const pin = await sha256Text("synthetic:disclosure");
+    await store.db.prepare(`INSERT INTO pg_semantic_deployments
+      (tenant_id,target,source_id,deployment_ref) VALUES('T1',?,?,?)`)
+      .bind(active.source.table, active.sourceId, pin).run();
+    const terms = await review(active, pin);
+    const grant = await active.grant("synthetic-disclosure");
+    const { access, proof, requestId } = await grant.verify();
+    await approveRecipient(active.owner, requestId, active.reader.principalId, terms.bindingDigest);
+    const { row } = await preparePostgresDispatch(access, requestId, proof);
+    const intent = crypto.randomUUID();
+    const request = { tenantId: "T1", principalId: active.reader.principalId, agentId: active.agentId,
+      releaseId: active.releaseId, action: active.action, contractId: grant.contractId, ...terms };
+    expect(await decideSemanticRead(access, row, proof, request, intent, pin)).toBe("CLAIMED");
+    // Exercise ledger decisions only. No provider executes in this test.
+    expect(await observePostgresRead(access, requestId, intent, "succeeded")).toBe(true);
+    const confirm = (channel: "direct" | "cache") =>
+      confirmDisclosure(access, proof, request, row, intent, channel, pin, true);
+    expect(await confirm("direct")).toBe(false);
+    expect(await reserveDisclosure(access, proof, request, row, intent, "direct", pin)).toBe("authorized");
+    expect(await confirm("direct")).toBe(true);
+    expect(await confirm("cache")).toBe(false);
+    await revokeRecipient(active.owner, requestId);
+    expect(await confirm("direct")).toBe(false);
+    const packet = await exportSemanticReviewPacket(active.owner, requestId);
+    expect(await verifySemanticReviewPacket(packet.json, packet.digest)).toMatchObject({
+      consistent: true, outcome: "succeeded", lastDecision: "denied", delivery: "unconfirmed",
+    });
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 it("pins historical evidence, reports missing references and rejects changed or contradictory packets", async () => {
   const directory = mkdtempSync(join(tmpdir(), "odap-review-"));

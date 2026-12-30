@@ -29,7 +29,7 @@ export async function difyCases(admin: Client, config: PostgresHostConfig,
     const terms = await review(active, deployment);
     const graph = await prepareRead(active, "graph", config, terms);
     const reads = new Map([[graph.grant.requestId, graph]]);
-    for (const id of ["bound", "withdraw", "lost", "session", "changed"]) {
+    for (const id of ["bound", "withdraw", "lost", "session", "late-withdraw", "late-session", "changed"]) {
       reads.set(id, await prepareRead(service, id, config, terms));
     }
     const actor: DifyActor = { tenantId: "T1", kind: "service",
@@ -45,6 +45,7 @@ export async function difyCases(admin: Client, config: PostgresHostConfig,
     }
     const refused = { status: "unavailable" };
     let withdraw: "withdraw" | "session" | null = null;
+    let afterReservation: "late-withdraw" | "late-session" | null = null;
     let connected = true, expireOnResolve = false;
     await withMcp({
       origin: pgAgentOrigin, db,
@@ -55,6 +56,14 @@ export async function difyCases(admin: Client, config: PostgresHostConfig,
           if (withdraw === "session") connected = false;
           else await revokeRecipient(active.owner, withdraw);
           withdraw = null;
+        }
+        // Exercise the final identity refresh, not the earlier preflight or resolver.
+        if (afterReservation && await db.prepare(`SELECT 1 FROM pg_semantic_disclosures d
+          JOIN postgresql_read_claims c ON d.tenant_id=c.tenant_id AND d.intent_id=c.intent_id
+          WHERE c.request_id=? AND d.decision='authorized'`).bind(afterReservation).first()) {
+          if (afterReservation === "late-session") connected = false;
+          else await revokeRecipient(active.owner, afterReservation);
+          afterReservation = null;
         }
         return credential === "fixture" && connected ? actor : null;
       },
@@ -113,6 +122,23 @@ export async function difyCases(admin: Client, config: PostgresHostConfig,
       expect(await reason("session")).toEqual({ status: "succeeded", delivery: "not-released", monetaryCost: "unpriced" });
       await check("expired-session", 5);
 
+      for (const id of ["late-withdraw", "late-session"] as const) {
+        afterReservation = id;
+        expect(await runDifyWorkflow(call, "query", id, refused)).toEqual(withheld);
+        expect(afterReservation).toBeNull();
+        expect(connected).toBe(id !== "late-session");
+        connected = true;
+        expect(await query(id)).toEqual(refused);
+        expect(await reason(id)).toEqual({ status: "succeeded", delivery: "unconfirmed", monetaryCost: "unpriced" });
+        const attempts = await db.prepare(`SELECT d.channel,d.decision FROM pg_semantic_disclosures d
+          JOIN postgresql_read_claims c ON d.tenant_id=c.tenant_id AND d.intent_id=c.intent_id
+          WHERE c.request_id=? ORDER BY d.id`).bind(id).all();
+        expect(attempts.results).toEqual([
+          { channel: "direct", decision: "authorized" }, { channel: "direct", decision: "denied" },
+        ]);
+        await check(id, id === "late-withdraw" ? 6 : 7);
+      }
+
       await deploy(admin, 3);
       const revised = await observeDeployment(active.owner, active.sourceId, admin);
       expect(revised.deployment).toBeTruthy();
@@ -122,7 +148,7 @@ export async function difyCases(admin: Client, config: PostgresHostConfig,
         status: "reapproval-required", next: "request-new-review",
       })).toEqual({ decision: "reapproval-required", delivery: "unknown", cost: "unknown",
         next: "request-new-review", review: "https://review.example.test/new" });
-      await check("reapproval", 5);
+      await check("reapproval", 7);
     });
     console.info(JSON.stringify({ transport: "http-mcp", workflowEngine: "graphon-0.10.0", checkpoints }));
   } finally { store.close(); }

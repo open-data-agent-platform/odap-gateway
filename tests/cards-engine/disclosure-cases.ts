@@ -112,6 +112,31 @@ export async function disclosureCases(admin: Client, config: PostgresHostConfig,
     expect(await revoked.deliver(old, "cache")).toEqual(denied);
     await check(4);
 
+    const cached = await prepare("late-cache");
+    const cachedHandle = await cached.run();
+    expect(cachedHandle.outcome).toBe("succeeded");
+    const { access: viewer, proof: authorization } = cached.verified;
+    expect(await deliverSemanticPostgresRead(viewer, authorization, cached.request, cachedHandle,
+      "cache", async () => config, async () => {
+        await revokePostgresDelegation(reader, pgAgentOrigin, cached.grant.delegationId);
+        return true;
+      })).toEqual(denied);
+    expect((await readAttempts()).slice(-2)).toEqual([
+      { channel: "cache", decision: "authorized" }, { channel: "cache", decision: "denied" },
+    ]);
+    await check(5);
+
+    const retry = await prepare("late-retry");
+    const retryHandle = await retry.run();
+    expect(retryHandle.outcome).toBe("succeeded");
+    expect(await deliverSemanticPostgresRead(retry.verified.access, retry.verified.proof, retry.request, retryHandle,
+      "retry", async () => config, () => { throw new Error("Session unavailable"); })).toEqual(denied);
+    expect((await readAttempts()).slice(-2)).toEqual([
+      { channel: "retry", decision: "authorized" }, { channel: "retry", decision: "denied" },
+    ]);
+    expect(await retry.deliver(retryHandle, "direct")).toEqual({ delivery: "unconfirmed" });
+    await check(6);
+
     const drift = await prepare("changed");
     const past = await drift.run();
     expect(past.outcome).toBe("succeeded");
@@ -119,9 +144,9 @@ export async function disclosureCases(admin: Client, config: PostgresHostConfig,
       ADD COLUMN is_active boolean GENERATED ALWAYS AS (successful_txn_count >= 3) STORED NOT NULL`);
     expect(await drift.deliver(past, "cache")).toEqual(denied);
     expect(await deploymentImpact(owner, active.releaseId)).toMatchObject({ status: "REAPPROVAL_REQUIRED" });
-    await check(5);
+    await check(7);
     const attempts = await readAttempts();
-    expect(attempts.filter(a => a.decision === "authorized")).toHaveLength(1);
+    expect(attempts.filter(a => a.decision === "authorized")).toHaveLength(3);
     console.info(JSON.stringify({ warehouse: "succeeded", afterWithdrawal: first, withheldModelInputs: modelInput.length,
       executionCount: await counts(), deliveryReservations: attempts.filter(a => a.decision === "authorized").length,
       acknowledgement: "unknown", cost: "unpriced" }));
