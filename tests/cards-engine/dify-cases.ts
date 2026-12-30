@@ -11,6 +11,8 @@ import { withMcp } from "../fixtures/dify-mcp";
 import { cardReader, cardWorkspace } from "../fixtures/monthly-cards";
 import { pgAgentOrigin } from "../fixtures/postgresql-agent";
 import { initializeSemanticFixture } from "../fixtures/postgresql-local-store";
+import { deploy } from "./deployment-cases";
+import { runDifyWorkflow } from "./dify-workflow";
 import { loseQueryReply } from "./recovery-cases";
 import { prepareRead, review } from "./semantic-cases";
 
@@ -27,7 +29,7 @@ export async function difyCases(admin: Client, config: PostgresHostConfig,
     const terms = await review(active, deployment);
     const graph = await prepareRead(active, "graph", config, terms);
     const reads = new Map([[graph.grant.requestId, graph]]);
-    for (const id of ["bound", "withdraw", "lost", "session"]) {
+    for (const id of ["bound", "withdraw", "lost", "session", "changed"]) {
       reads.set(id, await prepareRead(service, id, config, terms));
     }
     const actor: DifyActor = { tenantId: "T1", kind: "service",
@@ -70,8 +72,9 @@ export async function difyCases(admin: Client, config: PostgresHostConfig,
     }, async call => {
       const query = (id: string) => call("odap_query", id);
       const reason = (id: string) => call("odap_reason", id);
+      const withheld = { decision: "unavailable", count: "", next: "inspect-original-request" };
       expect(await reason("bound")).toEqual({ status: "not-submitted" });
-      expect(await query("graph")).toEqual(refused);
+      expect(await runDifyWorkflow(call, "query", "graph", refused)).toEqual(withheld);
       expect(await reason("graph")).toEqual(refused);
       expect(await call("odap_query", "bound", { principalId: actor.principalId })).toEqual(refused);
       await check("inspection-and-substitution", 0);
@@ -82,26 +85,45 @@ export async function difyCases(admin: Client, config: PostgresHostConfig,
       connected = true;
       await check("expired-before-connection", 0);
       expect(await graph.graph()).toMatchObject({ outcome: "succeeded", value: "4" });
-      expect(await query("bound")).toEqual({ status: "authorized", value: "4" });
+      expect(await runDifyWorkflow(call, "query", "bound", { status: "authorized", value: "4" }))
+        .toEqual({ decision: "authorized", count: "4", next: "none" });
       expect(await query("bound")).toEqual(refused);
-      expect(await reason("bound")).toEqual({ status: "succeeded", delivery: "unconfirmed", monetaryCost: "unpriced" });
+      expect(await runDifyWorkflow(call, "reason", "bound", {
+        status: "succeeded", delivery: "unconfirmed", monetaryCost: "unpriced",
+      })).toEqual({ decision: "succeeded", delivery: "unconfirmed", cost: "unpriced", next: "do-not-resend", review: "" });
       await check("separate-grants-and-retry", 2);
 
       withdraw = "withdraw";
+      expect(await runDifyWorkflow(call, "query", "withdraw", refused)).toEqual(withheld);
       expect(await query("withdraw")).toEqual(refused);
-      expect(await query("withdraw")).toEqual(refused);
-      expect(await reason("withdraw")).toEqual({ status: "succeeded", delivery: "denied", monetaryCost: "unpriced" });
+      expect(await runDifyWorkflow(call, "reason", "withdraw", {
+        status: "succeeded", delivery: "denied", monetaryCost: "unpriced",
+      })).toEqual({ decision: "succeeded", delivery: "denied", cost: "unpriced", next: "do-not-resend", review: "" });
       await check("withheld", 3);
-      expect(await loseQueryReply(() => query("lost"))).toEqual(refused);
+      expect(await loseQueryReply(() => runDifyWorkflow(call, "query", "lost", refused))).toEqual(withheld);
       expect(await query("lost")).toEqual(refused);
-      expect(await reason("lost")).toEqual({ status: "observation-required", delivery: "not-released", monetaryCost: "unpriced" });
+      expect(await runDifyWorkflow(call, "reason", "lost", {
+        status: "observation-required", delivery: "not-released", monetaryCost: "unpriced",
+      })).toEqual({ decision: "observation-required", delivery: "not-released", cost: "unpriced",
+        next: "reconcile-with-owner", review: "" });
       await check("lost-and-inspected", 4);
       withdraw = "session";
       expect(await query("session")).toEqual(refused);
       connected = true;
       expect(await reason("session")).toEqual({ status: "succeeded", delivery: "not-released", monetaryCost: "unpriced" });
       await check("expired-session", 5);
+
+      await deploy(admin, 3);
+      const revised = await observeDeployment(active.owner, active.sourceId, admin);
+      expect(revised.deployment).toBeTruthy();
+      expect(revised.deployment).not.toBe(deployment);
+      expect(await runDifyWorkflow(call, "query", "changed", refused)).toEqual(withheld);
+      expect(await runDifyWorkflow(call, "reason", "changed", {
+        status: "reapproval-required", next: "request-new-review",
+      })).toEqual({ decision: "reapproval-required", delivery: "unknown", cost: "unknown",
+        next: "request-new-review", review: "https://review.example.test/new" });
+      await check("reapproval", 5);
     });
-    console.info(JSON.stringify({ transport: "http-mcp", checkpoints }));
+    console.info(JSON.stringify({ transport: "http-mcp", workflowEngine: "graphon-0.10.0", checkpoints }));
   } finally { store.close(); }
 }
