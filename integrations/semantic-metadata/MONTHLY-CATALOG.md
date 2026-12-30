@@ -125,3 +125,37 @@ review date and notes on disagreements separately. Do not overwrite the
 original decision or infer reviewer identity from a hash. Even a consistent
 replay does not authenticate the issuer, check deployment, establish a job,
 price or delivery, or approve a read.
+
+### Preserve the reviewer's findings
+
+To compare conclusions without overwriting the report under review, run
+the same trusted executable with the same independently retained files.
+Use fresh output paths. This is a diagnostic, not a replacement for strict
+`replay`, a signature, or evidence that an independent person ran the tool.
+
+```sh
+node review-monthly-catalog.cjs --authorized findings input.json dbt.pin catalog.pin handoff.json handoff.pin > agreement.json 2> dispute-or-gaps.json
+```
+
+Read the exit code and the corresponding JSON together:
+
+| Exit | Output | Meaning |
+| --- | --- | --- |
+| 0 | stdout, `comparison: agree` | The two conclusions match, including the exact axes of any differences. This does not imply equivalent metrics. |
+| 2 | stderr, `comparison: disagree` | The registered and recomputed conclusions disagree on the same evidence. Preserve both for review; do not approve. |
+| 2 | stderr, nonempty `gaps`, no `comparison` | Evidence cannot be compared. Resolve the missing, changed or invalid references first. |
+
+Any other exit or missing output is not a completed comparison. Comparable
+reports use `monthly-catalog-findings-v1`. They retain `recorded` and
+`recomputed` decisions and their respective packet digests. For example,
+if the original lists `zone` and `endExclusive` and the rerun lists
+`endExclusive` and `filter`, both verdicts say `different`, yet the report
+shows `shared: ["endExclusive"]`, `recordedOnly: ["zone"]` and
+`recomputedOnly: ["filter"]`. No field values are reported.
+
+Only the verdict may differ. The input bytes, source pins, dependencies,
+format versions and verification limits must match exactly. The original
+packet must still match its own trusted pin. A missing dependency,
+unregistered edit, unknown field, duplicate or out-of-order axis, or a
+status contradicting the listed differences blocks comparison. Keep both
+packet digests and reports private to the authorized review.

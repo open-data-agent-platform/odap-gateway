@@ -11,7 +11,9 @@ export type MonthlyReview = {
   filter: "active" | "active-not-closed"; minimumSuccessfulTransactions: number;
 };
 type Snapshot = { review: MonthlyReview; capture: string; dependency: string };
-const axes = ["unit", "grain", "zone", "start", "endExclusive", "filter", "minimumSuccessfulTransactions"] as const;
+export const monthlyAxes = Object.freeze([
+  "unit", "grain", "zone", "start", "endExclusive", "filter", "minimumSuccessfulTransactions",
+] as const);
 const id = (value: string) => typeof value === "string" && /^[A-Za-z0-9_.-]{1,128}$/.test(value);
 const date = (value: string) => typeof value === "string" && /^\d{4}-\d\d-\d\d$/.test(value) &&
   Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
@@ -19,7 +21,7 @@ const date = (value: string) => typeof value === "string" && /^\d{4}-\d\d-\d\d$/
 async function checked(input: Snapshot, pin: string) {
   try {
     const { review, capture, dependency } = structuredClone(input);
-    if (!exactFields(review, ["profile", "tenantId", "metric", "source", "captureDigest", "dependencyDigest", ...axes]) ||
+    if (!exactFields(review, ["profile", "tenantId", "metric", "source", "captureDigest", "dependencyDigest", ...monthlyAxes]) ||
         review.profile !== "monthly-activity-v1" || ![review.tenantId, review.metric, review.source].every(id) ||
         !["card", "account"].includes(review.unit) || review.grain !== "tenant-month-" + review.unit ||
         !["Asia/Shanghai", "UTC"].includes(review.zone) || !date(review.start) || !date(review.endExclusive) ||
@@ -47,7 +49,7 @@ export async function compareMonthlyScopes(left: Snapshot, right: Snapshot, appr
   const x = a.review, y = b.review;
   if (x.tenantId !== y.tenantId || x.metric !== y.metric)
     return { status: "unknown" as const, authority, gap: "SCOPE_MISMATCH" as const };
-  const differences = axes.filter(key => x[key] !== y[key]).map(key => ({ key, left: x[key], right: y[key] }));
+  const differences = monthlyAxes.filter(key => x[key] !== y[key]).map(key => ({ key, left: x[key], right: y[key] }));
   return { status: differences.length ? "different" as const : "same-within-scope" as const, authority,
     differences, evidence: { left: leftPin, right: rightPin } };
 }

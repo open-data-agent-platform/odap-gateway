@@ -1,8 +1,8 @@
-import { exportCatalogReview, incomplete, inputLimit, packetLimit,
+import { catalogReviewFindings, exportCatalogReview, incomplete, inputLimit, packetLimit,
   replayCatalogReview } from "../integrations/semantic-metadata/monthly-catalog-review";
 import { readEvidenceText } from "./evidence-input";
 
-const usage = "Usage: review-monthly-catalog --authorized <export|replay> input.json dbt.pin catalog.pin [handoff.json handoff.pin]";
+const usage = "Usage: review-monthly-catalog --authorized <export|replay|findings> input.json dbt.pin catalog.pin [handoff.json handoff.pin]";
 
 async function pin(path: string) {
   const text = await readEvidenceText(path, 128, true).catch(() => "");
@@ -13,7 +13,7 @@ async function pin(path: string) {
 async function review(args: string[]) {
   const [authorization, mode, input, left, right, handoff, expected] = args;
   if (authorization !== "--authorized") return incomplete("AUTHORIZATION_REQUIRED");
-  if (!((mode === "export" && args.length === 5) || (mode === "replay" && args.length === 7))) {
+  if (!((mode === "export" && args.length === 5) || ((mode === "replay" || mode === "findings") && args.length === 7))) {
     return incomplete("arguments");
   }
   const dbt = await pin(left), catalog = await pin(right);
@@ -27,6 +27,7 @@ async function review(args: string[]) {
   if (!digest) return incomplete("registry.digest");
   const text = await readEvidenceText(handoff, packetLimit, true).catch(() => null);
   if (text === null) return incomplete("handoff");
+  if (mode === "findings") return catalogReviewFindings(raw, pins, text, digest);
   return replayCatalogReview(raw, pins, text, digest);
 }
 

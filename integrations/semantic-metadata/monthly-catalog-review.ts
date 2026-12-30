@@ -2,6 +2,7 @@ import { exactFields } from "../../lib/control-command-request";
 import { canonicalControlJson, sha256Text } from "../../lib/control-objects";
 import { parseMetadataJson } from "../../lib/metadata-json";
 import { compareMonthlyCatalog } from "./monthly-catalog";
+import { monthlyAxes } from "./monthly-scope";
 
 export const inputLimit = 20 * 1024 * 1024;
 export const packetLimit = 8192;
@@ -70,17 +71,56 @@ function compareEvidence(expected: unknown, received: unknown, path: string, gap
   }
 }
 
-export async function replayCatalogReview(raw: string, pins: Inputs[2], envelope: string, expectedDigest: string) {
+async function readReplay(raw: string, pins: Inputs[2], envelope: string, expectedDigest: string) {
   if (!validPin(expectedDigest)) return incomplete("registry.digest");
   const rebuilt = await exportCatalogReview(raw, pins);
   if (!("packet" in rebuilt)) return rebuilt;
   try {
     const submitted = parseMetadataJson(envelope, packetLimit, 6);
+    return { rebuilt, submitted };
+  } catch { return incomplete("handoff"); }
+}
+
+export async function replayCatalogReview(raw: string, pins: Inputs[2], envelope: string, expectedDigest: string) {
+  const input = await readReplay(raw, pins, envelope, expectedDigest);
+  if (!("rebuilt" in input)) return input;
+  const { rebuilt, submitted } = input;
+  try {
     const gaps: string[] = [];
     compareEvidence(rebuilt, submitted, "handoff", gaps);
     if (rebuilt.digest !== expectedDigest) gaps.push("registry.digest:mismatch");
     if (gaps.length) return incomplete(...gaps);
     return { consistent: true as const, digest: rebuilt.digest, decision: rebuilt.packet.decision,
       gaps: [], ...limits };
+  } catch { return incomplete("handoff"); }
+}
+
+// Compare verdicts only when the independently registered packet describes
+// the exact same evidence. Reconstruct labels rather than copying input text.
+export async function catalogReviewFindings(raw: string, pins: Inputs[2], envelope: string, expectedDigest: string) {
+  const input = await readReplay(raw, pins, envelope, expectedDigest);
+  if (!("rebuilt" in input)) return input;
+  const { rebuilt, submitted } = input;
+  try {
+    const decision = object(submitted) && object(submitted.packet) ? submitted.packet.decision : null;
+    const keys = object(decision) && Array.isArray(decision.differences) ? decision.differences : [];
+    const differences = monthlyAxes.filter(key => keys.includes(key));
+    const recorded = { status: differences.length ? "different" : "same-within-scope", differences };
+    const packet = { ...rebuilt.packet, decision: recorded };
+    const gaps: string[] = [];
+    compareEvidence({ packet, digest: expectedDigest }, submitted, "handoff", gaps);
+    if (gaps.length) return incomplete(...gaps);
+    if (await digest(packet) !== expectedDigest) return incomplete("registry.digest:mismatch");
+
+    const recomputed = rebuilt.packet.decision;
+    const shared = differences.filter(key => recomputed.differences.includes(key));
+    const recordedOnly = differences.filter(key => !recomputed.differences.includes(key));
+    const recomputedOnly = recomputed.differences.filter(key => !differences.includes(key));
+    const consistent = !recordedOnly.length && !recomputedOnly.length;
+    return {
+      profile: "monthly-catalog-findings-v1", consistent, comparison: consistent ? "agree" : "disagree",
+      recordedDigest: expectedDigest, recomputedDigest: rebuilt.digest, recorded, recomputed,
+      shared, recordedOnly, recomputedOnly, gaps: [], reviewerAuthenticated: false, ...limits,
+    };
   } catch { return incomplete("handoff"); }
 }
