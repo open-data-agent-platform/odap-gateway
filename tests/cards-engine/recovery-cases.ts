@@ -9,6 +9,8 @@ import { checkSemanticPostgresRead, postgresConnectionDigest } from "../../integ
 import { observeDeployment } from "../../integrations/postgresql/deployment";
 import { revokeRecipient } from "../../integrations/postgresql/disclosure";
 import { reconcileSemanticPostgresRead } from "../../integrations/postgresql/reconciliation";
+import { exportSemanticReviewPacket, verifySemanticReviewPacket } from "../../integrations/postgresql/semantic-review-packet";
+import { canonicalControlJson, sha256Text } from "../../lib/control-objects";
 import { decideSemanticRead } from "../../integrations/postgresql/semantic-control";
 import { openSemanticPostgresControl } from "../../integrations/postgresql/sqlite-control";
 import type { PostgresHostConfig } from "../../integrations/postgresql/transaction";
@@ -81,10 +83,18 @@ export async function recoveryCases(admin: Client, config: PostgresHostConfig,
 
     await check("start", 0, 0);
     const claim = await prepare("claim");
+    await expect(exportSemanticReviewPacket(active.owner, "claim")).rejects.toThrow();
     await expect(inspect(claim, null)).rejects.toThrow();
     const lost = await loseCommitReply(db, claim.run);
     expect(lost).toEqual({ outcome: "observation-required", claim: "unknown", requestId: "claim", monetaryCost: "unpriced" });
     const pending = await inspect(claim, null);
+    const pendingPacket = await exportSemanticReviewPacket(active.owner, "claim");
+    expect(await verifySemanticReviewPacket(pendingPacket.json, pendingPacket.digest)).toMatchObject({
+      consistent: true, claim: "confirmed", dispatch: "unknown", outcome: "observation-required",
+      delivery: "not-released", lastDecision: null, monetaryCost: "unpriced",
+    });
+    await expect(exportSemanticReviewPacket(active.reader, "claim")).rejects.toThrow();
+    await expect(exportSemanticReviewPacket({ ...active.owner, tenantId: "T2" }, "claim")).rejects.toThrow();
     expect(pending).toEqual({ requestId: "claim", intentId: expect.any(String), claim: "confirmed",
       receiptIds: ["pg-pending-" + pending.intentId], outcome: "observation-required",
       lastDecision: null, delivery: "not-released", monetaryCost: "unpriced" });
@@ -130,10 +140,43 @@ export async function recoveryCases(admin: Client, config: PostgresHostConfig,
     const id = handle.intentId;
     expect(await loseCommitReply(db, () => outbound.deliver(handle))).toEqual({ delivery: "unconfirmed" });
     expect(await inspect(outbound, id)).toMatchObject({ lastDecision: "authorized", delivery: "unconfirmed" });
+    const before = await exportSemanticReviewPacket(active.owner, "outbound");
+    expect(await verifySemanticReviewPacket(before.json, before.digest)).toMatchObject({
+      consistent: true, outcome: "succeeded", lastDecision: "authorized", delivery: "unconfirmed",
+    });
     expect(await outbound.deliver(handle, "retry")).toEqual({ delivery: "unconfirmed" });
     await revokeRecipient(active.owner, "outbound");
     expect(await outbound.deliver(handle, "cache")).toEqual({ delivery: "denied" });
     const after = await inspect(outbound, id);
+    const packet = await exportSemanticReviewPacket(active.owner, "outbound");
+    expect(await exportSemanticReviewPacket(active.owner, "outbound")).toEqual(packet);
+    expect(await verifySemanticReviewPacket(packet.json, packet.digest)).toMatchObject({
+      consistent: true, issuerAuthenticated: false, providerVerified: false, authorizationGranted: false,
+      outcome: "succeeded", dispatch: "acknowledged", lastDecision: "denied", delivery: "unconfirmed",
+    });
+    for (const privateValue of [id, "outbound", "T1", active.sourceId, "metric_value", "SELECT", "recipient"]) {
+      expect(packet.json).not.toContain(privateValue);
+    }
+    const summary = JSON.parse(packet.json);
+    expect(summary.binding).toBe(outbound.request.bindingDigest);
+    expect(summary.deployment).toBe(deployment);
+    for (const field of ["binding", "contract", "pendingReceipt", "deployment", "decisionRef", "reservationRef"]) {
+      const incomplete = { ...summary };
+      delete incomplete[field];
+      expect(await verifySemanticReviewPacket(canonicalControlJson(incomplete), packet.digest))
+        .toEqual({ consistent: false, gaps: [field] });
+    }
+    for (const pin of [before.digest, pendingPacket.digest, ""]) {
+      expect((await verifySemanticReviewPacket(packet.json, pin)).consistent).toBe(false);
+    }
+    for (const bad of [canonicalControlJson({ ...summary, result: "private" }),
+      canonicalControlJson({ ...summary, delivery: "not-released" }),
+      canonicalControlJson({ ...summary, observationReceipt: null }),
+      packet.json.replace("{", '{"claim":"denied",')]) {
+      const result = await verifySemanticReviewPacket(bad, await sha256Text(bad));
+      expect(result.consistent).toBe(false);
+      expect(JSON.stringify(result)).not.toContain("private");
+    }
     expect(after).toMatchObject({ outcome: "succeeded", lastDecision: "denied", delivery: "unconfirmed",
       monetaryCost: "unpriced" });
     expect(await db.prepare("SELECT count(*) AS n FROM pg_semantic_disclosures WHERE decision='authorized'")
@@ -172,6 +215,10 @@ async function lateFailureFixture(admin: Client, config: PostgresHostConfig, pat
     const inspect = () => reconcileSemanticPostgresRead(inspector.access, inspector.proof, requestId, id);
     expect((await inspect()).outcome).toBe("observation-required");
     expect(await recordPostgresFailure(access, requestId, id, row.statement_digest, "57014")).toBe(true);
+    const packet = await exportSemanticReviewPacket(active.owner, requestId);
+    expect(await verifySemanticReviewPacket(packet.json, packet.digest)).toMatchObject({
+      consistent: true, dispatch: "acknowledged", outcome: "failed", delivery: "not-released",
+    });
     expect(await inspect()).toMatchObject({ outcome: "failed", delivery: "not-released", monetaryCost: "unpriced",
       receiptIds: ["pg-pending-" + id, "pg-observed-" + id, "pg-failed-" + id] });
   } finally { store.close(); }
