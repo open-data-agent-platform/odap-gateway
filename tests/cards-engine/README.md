@@ -83,3 +83,62 @@ freshness or certify independent review. Record missing corroboration
 separately. Run `npx vitest run tests/postgresql-semantic-review.test.ts`
 for the synthetic ledger checks, or the isolated engine suite above for
 the provider-side test observations.
+
+### Reviewing a refusal before a claim
+
+The same built module has a separate pair of functions for an approved
+agent request whose latest semantic decision is a refusal:
+
+1. With the active source owner's authenticated access, call
+   `exportSemanticRefusalPacket(ownerAccess, requestId)`. Keep the private
+   ledger and record the build version. The host checks the request,
+   delegation, release, contract, original binding and latest decision in
+   one snapshot, then recompiles the approved statement without sending it.
+2. Transfer the canonical `json` privately and the expected `digest` through
+   a separate trusted channel. Call `verifySemanticRefusalPacket(json, expectedDigest)`
+   offline. Compare the stage, reason and digests with independent records.
+   The action and statement refer to the approved inputs, not the rejected
+   caller's proposed values. The reviewed deployment is not a new observation.
+   A missing original binding is exportable only for `BINDING_MISSING`;
+   both binding and reviewed deployment must then be null.
+3. Remove `contract` and `decisionRef` from a copy. Both should appear in
+   `gaps`. Mixing a different event into a packet breaks the decision link.
+   Neither a matching link nor a recomputed checksum authenticates the issuer.
+
+`absent-at-snapshot` is a local claim observation only. It does not mean the
+grant can be used now, that no later attempt claimed it, or that no database
+query ran. Check provider logs separately; dispatch, result and delivery
+remain unknown and cost remains unpriced. A later successful check, a
+committed claim (even with a refused retry), or a missing approval prevents
+exporting a previous refusal as the latest decision. Use the claimed-read
+packet for the winning request. Neither packet authorizes retries.
+
+Run `npx vitest run tests/postgresql-semantic-refusal.test.ts` with the
+locked dependencies for the local cases. The isolated engine suite above
+checks refusals alongside separate claim counts and PostgreSQL log counts.
+
+### Single-file review without a Gateway installation
+
+On the build machine, from a trusted checkout with the locked dependencies
+and Node 24.22.1, run `node scripts/build-semantic-verifier.mjs`. It writes
+`dist/semantic-verifier/verify-semantic-packet.cjs` and prints its SHA-256.
+Send only the tool and the selected packet, not the ledger. The receiver
+must check the tool against an independently obtained build digest before
+running it. Separately provide the expected packet digest as one
+`sha256:<64 lowercase hex digits>` line in a trusted file. Do not derive it
+from the received packet. Use regular files without symbolic or hard links;
+preserve the packet's exact UTF-8 bytes without adding a BOM or newline.
+
+With Node 24.22.1, run the command for the expected packet type:
+
+```sh
+node verify-semantic-packet.cjs refused packet.json expected.sha256
+node verify-semantic-packet.cjs claimed packet.json expected.sha256
+```
+
+Exit 0 reports consistency with the supplied pin, not a successful query.
+Exit 1 reports gaps or an input failure on stderr. Exit 2 indicates invalid
+arguments. The tool does not infer a type or retry on error. Record the
+version, both trusted digests, exit status, gaps and separate observations.
+Test the isolated handoff with
+`npx vitest run tests/postgresql-semantic-packet-cli.test.ts`.

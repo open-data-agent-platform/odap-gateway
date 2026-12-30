@@ -7,6 +7,7 @@ import { summarizeImpact } from "../../integrations/dbt/postgres-impact";
 import type { PostgresHostConfig } from "../../integrations/postgresql";
 import { postgresConnectionDigest } from "../../integrations/postgresql/control";
 import { deploymentImpact, observeDeployment } from "../../integrations/postgresql/deployment";
+import { exportSemanticRefusalPacket, verifySemanticRefusalPacket } from "../../integrations/postgresql/semantic-review-packet";
 import { openSemanticPostgresControl } from "../../integrations/postgresql/sqlite-control";
 import { canonicalControlJson, sha256Text } from "../../lib/control-objects";
 import { approvePostgresRevision, inspectPostgresRead, promotePostgresRevision,
@@ -67,6 +68,10 @@ export async function deploymentCases(admin: Client, config: PostgresHostConfig,
         WHERE tenant_id='T1' AND request_id=? ORDER BY id DESC LIMIT 1`).bind(id).first())
         .toEqual({ stage, reason, intent_id: null });
       expect(await inspectPostgresRead(owner, id)).toMatchObject({ intent_id: null, contractState: "authorized" });
+      const packet = await exportSemanticRefusalPacket(owner, id);
+      expect(await verifySemanticRefusalPacket(packet.json, packet.digest)).toMatchObject({
+        consistent: true, stage, reason, claim: "absent-at-snapshot", dispatch: "unknown", providerVerified: false,
+      });
     };
     await deploy(admin, 1);
     await expect(observeDeployment(active.reader, active.sourceId, admin)).rejects.toThrow();
