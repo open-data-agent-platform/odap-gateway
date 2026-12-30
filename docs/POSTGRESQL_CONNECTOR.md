@@ -540,6 +540,51 @@ match an older binary. If compatibility is unknown, leave execution disabled.
 More restrictive code may refuse newer semantic types; use a reviewed compatible
 release rather than silently coercing approved inputs.
 
+### Optional Dify-facing semantic read handler
+
+This is a separate **Node host** integration, not a built-in route of the
+loopback server, CLI or Worker. Build with `npm run postgresql:build`. Use
+`createDifyMcpGateway` from `dist/postgresql/integrations/postgresql/dify-mcp.js`
+in a trusted service with a dedicated semantic control ledger. The returned
+Fetch handler serves only `POST /dify/mcp` at the configured HTTPS origin.
+Use a trusted TLS boundary with a fixed public origin, duplicate-header
+rejection, rate and concurrency limits, deadlines and request cancellation.
+Do not log credentials, MCP bodies or tool outputs. Do not cache responses.
+
+Supply the following host bindings (see `DifyMcpOptions`):
+
+- `origin` must match the signed Agent audience. `db` is the semantic
+  control store, not an arbitrary application database. `resolve` maps a
+  registered tenant and connection reference to its trusted PostgreSQL role.
+- `authenticate` verifies the bearer credential on each request and again
+  during the operation. Return null on failure. Bind tenant, principal and
+  Agent from a verified identity, never a client header or workflow field.
+  A shared integration must use a dedicated **service** principal and grants;
+  it cannot attest to an end user. Use **person** only with a verified
+  individual credential. Do not fall back to service on failed verification.
+- `lookup` must restrict access by actor kind, tenant, principal, Agent,
+  original request ID and operation. Return the stored semantic request,
+  kind, delegation ID and the matching signed execute or inspect challenge,
+  or null. Never issue a new grant on lookup, replay or recovery. Keep proofs
+  and the independent recipient approval in the trusted host.
+
+The workflow passes only `{"requestId":"<original-reference>"}` to either tool.
+Parse the single text content item as JSON. Use `odap_query` once; only
+`authorized` contains a value. On a tool error or lost response, **do not
+retry the query**. Use `odap_reason` with the original reference. It returns
+no value and cannot query the provider. A successful database observation
+does not establish delivery; `unconfirmed` is not permission to resend.
+For `reapproval-required`, direct the user to a new owner review and a
+separate approval outside MCP. For `unavailable`, stop without exposing
+request existence. Neither tool approves requests or accepts identity fields.
+
+**Test boundary:** official MCP client/server 2.4.0, stateless HTTP revisions
+2025-11-25 and 2026-07-28 via in-process Fetch. Run
+`node node_modules/vitest/vitest.mjs run tests/postgresql-dify-mcp.test.ts`
+and the [disposable PostgreSQL checks](../tests/cards-engine/README.md).
+These verify the adapter, not a Dify release, real identity provider, TLS
+proxy or downstream retention. Validate those separately before use.
+
 ## Configured service entry point
 
 The Node 24.22.1 CLI assembles the existing SQLite control binding, fixed connection

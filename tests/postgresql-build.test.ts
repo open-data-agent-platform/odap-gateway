@@ -30,6 +30,7 @@ it("builds the Node host with declarations and loads it outside the TypeScript t
       assert.equal(typeof entry('sqlite-control').openPostgresSqliteControl, 'function');
       assert.equal(typeof entry('server').startPostgresHttpHost, 'function');
       assert.equal(typeof entry('mcp').createPostgresMcpGateway, 'function');
+      assert.equal(typeof entry('dify-mcp').createDifyMcpGateway, 'function');
       assert.equal(typeof entry('host').startConfiguredPostgresHost, 'function');
       assert.equal(typeof entry('host-config').parsePostgresHostConfig, 'function');
       const handler = entry('gateway').createPostgresGateway({origin:'https://gateway.test',env:{},

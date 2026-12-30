@@ -38,10 +38,7 @@ export function createPostgresMcpGateway(options: Parameters<typeof createPostgr
         if (!auth.ok) return json(auth.code, auth.status);
       } catch { return json("session_unavailable", 403); }
     }
-    const body = await readBoundedRequestJson(request, 65536);
-    if (!body.ok) return json("invalid_body", body.reason === "too_large" ? 413 : 400);
-    const running = new Set<Promise<CallToolResult>>();
-    const handler = createMcpHandler(() => {
+    return servePostgresMcp(request, track => {
       const server = new Server({ name: "odap-postgresql", version: "0.1.0" },
         { capabilities: { tools: {} }, supportedProtocolVersions: ["2026-07-28", "2025-11-25"] });
       server.onerror = () => {};
@@ -59,30 +56,40 @@ export function createPostgresMcpGateway(options: Parameters<typeof createPostgr
             return response.ok && result.result ? result.result : unavailable();
           } catch { return unavailable(); }
         };
-        const pending = run(); running.add(pending);
-        try { return await pending; } finally { running.delete(pending); }
+        return track(run());
       });
       return server;
-    }, { legacy: "stateless", maxRequestBodySize: 65536, maxSubscriptions: 0, onerror: () => {} });
-    try {
-      const response = await handler.fetch(request, { parsedBody: body.value });
-      const reader = response.body?.getReader(), chunks: Uint8Array[] = []; let size = 0;
-      try {
-        if (reader) for (;;) {
-          const item = await reader.read(); if (item.done) break;
-          size += item.value.byteLength;
-          if (size > 1048576) { await reader.cancel(); return json("response_unavailable", 502); }
-          chunks.push(item.value);
-        }
-      } finally { reader?.releaseLock(); }
-      const headers = new Headers(response.headers);
-      headers.set("Cache-Control", "no-store"); headers.set("X-Content-Type-Options", "nosniff");
-      return new Response(response.status === 204 || response.status === 304 ? null : Buffer.concat(chunks, size),
-        { status: response.status, headers });
-    } catch { return json("mcp_unavailable", 400); }
-    finally {
-      // Transport abort is not proof that trusted provider/storage work has ended.
-      await Promise.allSettled([...running]); await handler.close();
-    }
+    });
   };
+}
+
+type Track = (pending: Promise<CallToolResult>) => Promise<CallToolResult>;
+export async function servePostgresMcp(request: Request, create: (track: Track) => Server) {
+  const body = await readBoundedRequestJson(request, 65536);
+  if (!body.ok) return json("invalid_body", body.reason === "too_large" ? 413 : 400);
+  const running = new Set<Promise<CallToolResult>>();
+  const handler = createMcpHandler(() => create(async pending => {
+    running.add(pending);
+    try { return await pending; } finally { running.delete(pending); }
+  }), { legacy: "stateless", maxRequestBodySize: 65536, maxSubscriptions: 0, onerror: () => {} });
+  try {
+    const response = await handler.fetch(request, { parsedBody: body.value });
+    const reader = response.body?.getReader(), chunks: Uint8Array[] = []; let size = 0;
+    try {
+      if (reader) for (;;) {
+        const item = await reader.read(); if (item.done) break;
+        size += item.value.byteLength;
+        if (size > 1048576) { await reader.cancel(); return json("response_unavailable", 502); }
+        chunks.push(item.value);
+      }
+    } finally { reader?.releaseLock(); }
+    const headers = new Headers(response.headers);
+    headers.set("Cache-Control", "no-store"); headers.set("X-Content-Type-Options", "nosniff");
+    return new Response(response.status === 204 || response.status === 304 ? null : Buffer.concat(chunks, size),
+      { status: response.status, headers });
+  } catch { return json("mcp_unavailable", 400); }
+  finally {
+    // Transport abort is not proof that trusted provider/storage work has ended.
+    await Promise.allSettled([...running]); await handler.close();
+  }
 }

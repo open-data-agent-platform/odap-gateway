@@ -14,6 +14,14 @@ import { deploymentCases } from "./deployment-cases";
 import { disclosureCases } from "./disclosure-cases";
 import { recoveryCases } from "./recovery-cases";
 import { sdkCases } from "./sdk-cases";
+import { difyCases } from "./dify-cases";
+
+it("binds HTTP MCP to a distinct service, withholds revoked results and inspects lost replies", async () => {
+  await withCardCluster(async (admin, config, counts, directory) => {
+    await seed(admin);
+    await difyCases(admin, config, counts, directory);
+  });
+});
 
 it("checks OpenAI Agents SDK approvals against fresh decisions and independent LangGraph grants", async () => {
   await withCardCluster(async (admin, config, counts, directory) => {
