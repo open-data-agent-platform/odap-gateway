@@ -589,6 +589,40 @@ and the [disposable PostgreSQL checks](../tests/cards-engine/README.md).
 These verify the adapter, not a Dify release, real identity provider, TLS
 proxy or downstream retention. Validate those separately before use.
 
+### Offline Unity Gateway policy preview
+
+`previewUnityToolCall` in `dist/postgresql/integrations/postgresql/unity-policy.js`
+compares a synthetic Databricks MCP call with **one** service grant in the
+local semantic control store. It is not registered on the HTTP server.
+Use a disposable store: the semantic check appends preflight decisions.
+
+The input follows a narrow subset of the
+[Databricks external guardrail API](https://docs.databricks.com/aws/en/data-governance/unity-catalog/service-policies/external-policy-api).
+Pass the raw JSON string (up to 64 KiB) with `config.profile` set to
+`odap-service-preview-v1`. Only `tool_call` for `odap_query` with a sole
+`requestId` argument and an exact, three-part unquoted target is supported.
+Provide `event.context.request_tags` even if empty. No result or model
+events, transformations, or legacy configurations are supported.
+
+Separately supply a host-selected `UnityPreviewBinding` for a dedicated
+service, its reviewed request and the original in-process execute proof
+from `verifyPostgresAgent`. Never derive the binding from the body, trace,
+tags or a lookup by request ID alone. Use `null` if no trusted mapping exists.
+The event does not authenticate an end user. The host must keep this
+service separate from personal grants and other targets.
+
+The nested `wouldReturn.result` is a prediction, not a live response or
+permission. Even an ALLOW neither reserves the grant nor queries the source.
+Execution must independently recheck the deployment and claim the grant;
+delivery requires its own check. The preview does not implement OAuth,
+Entra delegation or a network endpoint, and does not establish Databricks
+Log or Enforce behavior. Leave it disconnected from live traffic.
+
+Run `node node_modules/vitest/vitest.mjs run tests/postgresql-unity-policy.test.ts`
+for local rejection tests. The [disposable engine suite](../tests/cards-engine/README.md)
+also checks concurrent previews, separate execution, replay and policy drift
+against both PostgreSQL logs and the grant ledger.
+
 ## Configured service entry point
 
 The Node 24.22.1 CLI assembles the existing SQLite control binding, fixed connection

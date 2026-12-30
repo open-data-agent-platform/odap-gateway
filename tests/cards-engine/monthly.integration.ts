@@ -15,6 +15,14 @@ import { disclosureCases } from "./disclosure-cases";
 import { recoveryCases } from "./recovery-cases";
 import { sdkCases } from "./sdk-cases";
 import { difyCases } from "./dify-cases";
+import { unityCases } from "./unity-cases";
+
+it("previews Unity tool calls offline without claiming grants or authorizing later execution", async () => {
+  await withCardCluster(async (admin, config, counts, directory) => {
+    await seed(admin);
+    await unityCases(admin, config, counts, directory);
+  });
+});
 
 it("binds HTTP MCP to a distinct service, withholds revoked results and inspects lost replies", async () => {
   await withCardCluster(async (admin, config, counts, directory) => {
