@@ -5,7 +5,7 @@ import type { DisclosureDecision } from "./disclosure";
 import { reviewProfile as profile, verifySemanticReviewPacket } from "./semantic-packet-verifier";
 
 export { exportSemanticRefusalPacket } from "./semantic-refusal-packet";
-export { verifySemanticRefusalPacket, verifySemanticReviewPacket } from "./semantic-packet-verifier";
+export { compareSemanticReviewPackets, verifySemanticRefusalPacket, verifySemanticReviewPacket } from "./semantic-packet-verifier";
 
 type Snapshot = {
   payload: string; binding: string; deployment: string; lastDecision: DisclosureDecision | null;

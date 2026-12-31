@@ -4,7 +4,8 @@ import { parseMetadataJson } from "../../lib/metadata-json";
 export const reviewProfile = "odap.gateway.local.postgresql-semantic-review.v1";
 const required = ["request", "release", "contract", "intent", "definition", "action", "binding",
   "deployment", "evidence", "pendingReceipt"];
-const optional = ["observationReceipt", "failureReceipt", "cancellationReceipt", "decisionRef", "reservationRef"];
+const receipts = ["observationReceipt", "failureReceipt", "cancellationReceipt"];
+const optional = [...receipts, "decisionRef", "reservationRef"];
 const reviewFields = [...required, ...optional, "profile", "claim", "dispatch", "outcome", "lastDecision", "delivery", "monetaryCost"];
 const digest = (v: unknown) => typeof v === "string" && /^sha256:[a-f0-9]{64}$/.test(v);
 const reject = (...gaps: string[]) => ({ consistent: false as const, gaps });
@@ -22,7 +23,7 @@ function envelope(json: string, expectedDigest: string, profile: string, fields:
   return { consistent: true as const, packet: p };
 }
 
-export async function verifySemanticReviewPacket(json: string, expectedDigest: string) {
+async function checkedReview(json: string, expectedDigest: string) {
   const parsed = envelope(json, expectedDigest, reviewProfile, reviewFields);
   if (!parsed.consistent) return parsed;
   const p = parsed.packet;
@@ -38,14 +39,66 @@ export async function verifySemanticReviewPacket(json: string, expectedDigest: s
   if ((outcome === "failed") !== !!p.failureReceipt) return reject("failureReceipt");
   if ((lastDecision !== null) !== !!p.decisionRef) return reject("decisionRef");
   if ((delivery === "unconfirmed") !== !!p.reservationRef) return reject("reservationRef");
-  if ((delivery === "unconfirmed" && (outcome !== "succeeded" || lastDecision === null)) ||
+  if ((delivery === "unconfirmed" && (outcome !== "succeeded" || lastDecision === null || p.cancellationReceipt !== null)) ||
       (delivery === "not-released" && lastDecision !== null && lastDecision !== "denied") ||
       (delivery === "unconfirmed" && (lastDecision === "authorized") !== (p.decisionRef === p.reservationRef)))
     return reject("delivery");
   if (canonicalControlJson(p) !== json) return reject("format");
   if (await sha256Text(json) !== expectedDigest) return reject("digest");
-  return { consistent: true as const, issuerAuthenticated: false as const, providerVerified: false as const,
-    authorizationGranted: false as const, claim, dispatch, outcome, lastDecision, delivery, monetaryCost };
+  const summary = { consistent: true, issuerAuthenticated: false, providerVerified: false,
+    authorizationGranted: false, claim, dispatch, outcome, lastDecision, delivery, monetaryCost } as const;
+  return { consistent: true as const, packet: p, summary };
+}
+
+export async function verifySemanticReviewPacket(json: string, expectedDigest: string) {
+  const review = await checkedReview(json, expectedDigest);
+  return review.consistent ? review.summary : review;
+}
+
+// Caller supplies the order. Two pinned summaries can contradict it, but cannot
+// prove chronology, disclose intermediate decisions or authenticate a signer.
+export async function compareSemanticReviewPackets(beforeJson: string, beforePin: string,
+  afterJson: string, afterPin: string) {
+  const before = await checkedReview(beforeJson, beforePin);
+  const after = await checkedReview(afterJson, afterPin);
+  if (!before.consistent || !after.consistent) {
+    return reject(...(before.consistent ? [] : before.gaps.map(k => "before." + k)),
+      ...(after.consistent ? [] : after.gaps.map(k => "after." + k)));
+  }
+  const a = before.packet, b = after.packet;
+  const gaps = new Set<string>();
+  for (const key of required) {
+    if (key !== "evidence" && a[key] !== b[key]) gaps.add(key);
+  }
+  // Only appended observation, failure or cancellation receipts change the evidence export.
+  // An observation, even an inconclusive one, is immutable. A separate terminal
+  // failure can follow it; a second observation cannot replace it.
+  const terminal = a.outcome !== "observation-required";
+  const receiptChanges = receipts.filter(key => a[key] !== b[key]);
+  for (const key of receiptChanges) {
+    if (terminal || a[key] !== null) gaps.add(key);
+  }
+  if ((terminal && a.outcome !== b.outcome) ||
+      (a.observationReceipt !== null && a.outcome !== "succeeded" && b.outcome === "succeeded")) gaps.add("outcome");
+  if ((receiptChanges.length > 0) !== (a.evidence !== b.evidence)) gaps.add("evidence");
+
+  if (a.reservationRef !== null && a.reservationRef !== b.reservationRef) gaps.add("reservationRef");
+  if (a.decisionRef !== null && a.lastDecision !== "authorized" && a.decisionRef === b.reservationRef) {
+    gaps.add("reservationRef");
+  }
+  if (a.decisionRef !== null && b.decisionRef === null) gaps.add("decisionRef");
+  if (a.decisionRef === b.decisionRef && (a.lastDecision !== b.lastDecision || a.reservationRef !== b.reservationRef)) {
+    gaps.add("decisionRef");
+  }
+  // The original reservation cannot become the latest event again after a denial or retry.
+  if (a.reservationRef !== null && b.lastDecision === "authorized" && a.lastDecision !== "authorized") {
+    gaps.add("lastDecision");
+  }
+  if (gaps.size) return reject(...Array.from(gaps, key => "history." + key));
+  return { consistent: true as const, comparison: beforeJson === afterJson ? "unchanged" : "compatible",
+    appendedReceipts: receiptChanges, reservationAdded: a.reservationRef === null && b.reservationRef !== null,
+    decisionChanged: a.decisionRef !== b.decisionRef,
+    chronologyVerified: false as const, before: before.summary, after: after.summary };
 }
 
 export const refusalProfile = "odap.gateway.local.postgresql-semantic-refusal.v1";

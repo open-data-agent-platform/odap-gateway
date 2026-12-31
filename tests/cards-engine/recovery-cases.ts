@@ -9,7 +9,7 @@ import { checkSemanticPostgresRead, postgresConnectionDigest } from "../../integ
 import { observeDeployment } from "../../integrations/postgresql/deployment";
 import { revokeRecipient } from "../../integrations/postgresql/disclosure";
 import { reconcileSemanticPostgresRead } from "../../integrations/postgresql/reconciliation";
-import { exportSemanticReviewPacket, verifySemanticReviewPacket } from "../../integrations/postgresql/semantic-review-packet";
+import { compareSemanticReviewPackets, exportSemanticReviewPacket, verifySemanticReviewPacket } from "../../integrations/postgresql/semantic-review-packet";
 import { canonicalControlJson, sha256Text } from "../../lib/control-objects";
 import { decideSemanticRead } from "../../integrations/postgresql/semantic-control";
 import { openSemanticPostgresControl } from "../../integrations/postgresql/sqlite-control";
@@ -138,12 +138,17 @@ export async function recoveryCases(admin: Client, config: PostgresHostConfig,
     const handle = await outbound.run();
     if (handle.outcome !== "succeeded") throw new Error("Missing execution");
     const id = handle.intentId;
+    const observed = await exportSemanticReviewPacket(active.owner, "outbound");
     expect(await loseCommitReply(db, () => outbound.deliver(handle))).toEqual({ delivery: "unconfirmed" });
     expect(await inspect(outbound, id)).toMatchObject({ lastDecision: "authorized", delivery: "unconfirmed" });
     const before = await exportSemanticReviewPacket(active.owner, "outbound");
     expect(await verifySemanticReviewPacket(before.json, before.digest)).toMatchObject({
       consistent: true, outcome: "succeeded", lastDecision: "authorized", delivery: "unconfirmed",
     });
+    expect(await compareSemanticReviewPackets(observed.json, observed.digest, before.json, before.digest))
+      .toMatchObject({ comparison: "compatible", before: { delivery: "not-released" }, after: { delivery: "unconfirmed" } });
+    expect(await compareSemanticReviewPackets(before.json, before.digest, observed.json, observed.digest))
+      .toEqual({ consistent: false, gaps: ["history.reservationRef", "history.decisionRef"] });
     expect(await outbound.deliver(handle, "retry")).toEqual({ delivery: "unconfirmed" });
     await revokeRecipient(active.owner, "outbound");
     expect(await outbound.deliver(handle, "cache")).toEqual({ delivery: "denied" });
@@ -154,6 +159,14 @@ export async function recoveryCases(admin: Client, config: PostgresHostConfig,
       consistent: true, issuerAuthenticated: false, providerVerified: false, authorizationGranted: false,
       outcome: "succeeded", dispatch: "acknowledged", lastDecision: "denied", delivery: "unconfirmed",
     });
+    expect(await compareSemanticReviewPackets(before.json, before.digest, packet.json, packet.digest)).toMatchObject({
+      comparison: "compatible", chronologyVerified: false, before: { lastDecision: "authorized" },
+      after: { lastDecision: "denied", delivery: "unconfirmed" },
+    });
+    expect(await compareSemanticReviewPackets(packet.json, packet.digest, before.json, before.digest))
+      .toEqual({ consistent: false, gaps: ["history.lastDecision"] });
+    expect(await compareSemanticReviewPackets(pendingPacket.json, pendingPacket.digest, packet.json, packet.digest))
+      .toMatchObject({ consistent: false, gaps: expect.arrayContaining(["history.intent", "history.request"]) });
     for (const privateValue of [id, "outbound", "T1", active.sourceId, "metric_value", "SELECT", "recipient"]) {
       expect(packet.json).not.toContain(privateValue);
     }
@@ -170,6 +183,7 @@ export async function recoveryCases(admin: Client, config: PostgresHostConfig,
       expect((await verifySemanticReviewPacket(packet.json, pin)).consistent).toBe(false);
     }
     for (const bad of [canonicalControlJson({ ...summary, result: "private" }),
+      canonicalControlJson({ ...summary, cancellationReceipt: await sha256Text("synthetic:cancel") }),
       canonicalControlJson({ ...summary, delivery: "not-released" }),
       canonicalControlJson({ ...summary, observationReceipt: null }),
       packet.json.replace("{", '{"claim":"denied",')]) {
