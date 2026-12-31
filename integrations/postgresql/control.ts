@@ -2,7 +2,7 @@ import { canonicalControlJson, sha256Text } from "../../lib/control-objects";
 import type { ControlAccess } from "../../lib/control-storage";
 import { claimPostgresRead, observePostgresRead, preparePostgresDispatch, PostgresControlDenied, postgresCancellationRequested } from "../../lib/postgresql-control";
 import { checkDeliverySnapshot, runPostgresTransaction, type PostgresHostConfig } from "./transaction";
-import { reserveDisclosure, type DisclosureChannel } from "./disclosure";
+import { confirmDisclosure, reserveDisclosure, type DisclosureChannel } from "./disclosure";
 import { deploymentAdvice } from "./deployment";
 import { verifyPostgresAgent, inspectPostgresAgent, postgresAgentBinding, type PostgresAgentProof, type PostgresAgentOperation } from "../../lib/postgresql-agent";
 import type { D1Database } from "../../lib/d1";
@@ -73,7 +73,8 @@ export async function executeSemanticPostgresRead(access: ControlAccess, request
 
 // Only a successful same-intent decision can release the value. No automatic retry.
 export async function deliverSemanticPostgresRead(access: ControlAccess, proof: PostgresAgentProof,
-  request: SemanticRequest, handle: object, channel: DisclosureChannel, resolve: PostgresConnectionResolver) {
+  request: SemanticRequest, handle: object, channel: DisclosureChannel, resolve: PostgresConnectionResolver,
+  sessionCurrent?: () => Promise<boolean>) {
   const held = pendingResults.get(handle);
   const denied = { delivery: "denied" } as const;
   if (!held || !["direct", "cache", "retry"].includes(channel)) return denied;
@@ -84,9 +85,17 @@ export async function deliverSemanticPostgresRead(access: ControlAccess, proof: 
   } catch { return denied; }
   try {
     const config = await resolveConfig(actor, row, resolve);
-    const delivery = await checkDeliverySnapshot(config, read, deployment =>
-      bounded(reserveDisclosure(actor, proof, request, row, intentId, channel, deployment)));
+    const { delivery, deployment } = await checkDeliverySnapshot(config, read, async deployment => ({
+      deployment, delivery: await bounded(reserveDisclosure(actor, proof, request, row, intentId, channel, deployment)),
+    }));
     if (delivery !== "authorized") return { delivery };
+    let current = sessionCurrent === undefined;
+    if (sessionCurrent !== undefined) {
+      try { current = await bounded(sessionCurrent()) === true; } catch { current = false; }
+    }
+    if (!await bounded(confirmDisclosure(actor, proof, request, row, intentId, channel, deployment, current))) {
+      return denied;
+    }
     return { delivery, value: held.value };
   } catch {
     return { delivery: "unconfirmed" as const };

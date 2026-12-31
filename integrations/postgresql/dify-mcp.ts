@@ -116,8 +116,9 @@ export function createDifyMcpGateway(options: DifyMcpOptions) {
         };
         const handle = await executeSemanticPostgresRead(access, requestId, proof, terms, resolve, signal);
         if (handle.outcome !== "succeeded" || signal.aborted || !await current()) return unavailable();
-        const result = await deliverSemanticPostgresRead(access, proof, terms, handle, "direct", resolve);
-        if (result.delivery !== "authorized" || signal.aborted || !await current()) return unavailable();
+        const result = await deliverSemanticPostgresRead(access, proof, terms, handle, "direct", resolve,
+          async () => await current() && !signal.aborted);
+        if (result.delivery !== "authorized" || signal.aborted) return unavailable();
         return reply({ status: "authorized", value: result.value });
       };
       return await servePostgresMcp(request, track => {

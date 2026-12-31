@@ -28,33 +28,60 @@ export async function revokeRecipient(access: ControlAccess, requestId: string) 
   if (!row) throw new PostgresControlDenied();
 }
 
+const eligible = `SELECT 1 FROM pg_semantic_disclosable q
+  WHERE q.tenant_id=? AND q.id=? AND q.intent_id=? AND q.requester_id=?
+    AND q.contract_id=? AND q.release_id=? AND q.statement_digest=? AND q.connection_digest=?
+    AND q.delegation_id=? AND q.public_hex=? AND q.binding_digest=?
+    AND json_extract(q.binding_json,'$.purpose')=? AND json_extract(q.binding_json,'$.recipient')=?
+    AND json_extract(q.binding_json,'$.deploymentRef')=?`;
+
+function disclosureScope(access: ControlAccess, proof: PostgresAgentProof, request: SemanticRequest,
+  row: PostgresControlRead, intentId: string, deployment: string | null) {
+  const agent = postgresAgentBinding(access, row, proof);
+  const valid = !mismatch(row, request);
+  if (!agent.delegationId) throw new PostgresControlDenied();
+  return { valid, values: [access.tenantId, row.id, intentId, access.principalId,
+    row.contract_id, row.release_id, row.statement_digest, row.connection_digest, agent.delegationId, agent.publicHex,
+    valid ? request.bindingDigest : null, valid ? request.purpose : null, valid ? request.recipient : null, deployment] };
+}
+
 // Commit the attempt and the once-only reservation in one write. Unknown
 // delivery never becomes permission to emit the same result a second time.
 export async function reserveDisclosure(access: ControlAccess, proof: PostgresAgentProof, request: SemanticRequest,
   row: PostgresControlRead, intentId: string, channel: DisclosureChannel,
   deployment: string | null): Promise<DisclosureDecision> {
-  const agent = postgresAgentBinding(access, row, proof);
-  const valid = !mismatch(row, request);
-  if (!access.db.batch || !agent.delegationId) throw new PostgresControlDenied();
+  const { valid, values } = disclosureScope(access, proof, request, row, intentId, deployment);
+  if (!access.db.batch) throw new PostgresControlDenied();
   const decision = access.db.prepare(`INSERT INTO pg_semantic_disclosures(tenant_id,intent_id,channel,decision)
     SELECT ?,?,?,CASE
-      WHEN NOT EXISTS(SELECT 1 FROM pg_semantic_disclosable q
-        WHERE q.tenant_id=? AND q.id=? AND q.intent_id=? AND q.requester_id=?
-          AND q.contract_id=? AND q.release_id=? AND q.statement_digest=? AND q.connection_digest=?
-          AND q.delegation_id=? AND q.public_hex=? AND q.binding_digest=?
-          AND json_extract(q.binding_json,'$.purpose')=? AND json_extract(q.binding_json,'$.recipient')=?
-          AND json_extract(q.binding_json,'$.deploymentRef')=?) THEN 'denied'
+      WHEN NOT EXISTS(${eligible}) THEN 'denied'
       WHEN EXISTS(SELECT 1 FROM pg_semantic_disclosures WHERE tenant_id=? AND intent_id=?
         AND decision='authorized') THEN 'unconfirmed'
       ELSE 'authorized' END RETURNING decision`)
-    .bind(access.tenantId, intentId, channel, access.tenantId, row.id, intentId, access.principalId,
-      row.contract_id, row.release_id, row.statement_digest, row.connection_digest, agent.delegationId, agent.publicHex,
-      valid ? request.bindingDigest : null, valid ? request.purpose : null, valid ? request.recipient : null,
-      deployment, access.tenantId, intentId);
+    .bind(access.tenantId, intentId, channel, ...values, access.tenantId, intentId);
   const batch = valid ? [deploymentDrift(access, row, request.bindingDigest, deployment), decision] : [decision];
   const results = await access.db.batch(batch);
   const status = results.at(-1)?.results?.[0]?.decision;
   if (results.length !== batch.length || results.some(r => !r.success) ||
       (status !== "authorized" && status !== "denied" && status !== "unconfirmed")) throw new PostgresControlDenied();
   return status;
+}
+
+// Only the winner of reserveDisclosure reaches this check. Closing the database
+// connection and refreshing a caller session may both have yielded to revocation.
+export async function confirmDisclosure(access: ControlAccess, proof: PostgresAgentProof, request: SemanticRequest,
+  row: PostgresControlRead, intentId: string, channel: DisclosureChannel, deployment: string | null,
+  sessionCurrent: boolean) {
+  const { values } = disclosureScope(access, proof, request, row, intentId, deployment);
+  const allowed = sessionCurrent !== true ? 0 : await access.db.prepare(`SELECT EXISTS(${eligible}
+    AND EXISTS(SELECT 1 FROM pg_semantic_disclosures d WHERE d.tenant_id=q.tenant_id
+      AND d.intent_id=q.intent_id AND d.channel=? AND d.decision='authorized')) AS allowed`)
+    .bind(...values, channel).first<number>("allowed");
+  if (allowed === 1) return true;
+  if (allowed !== 0) throw new PostgresControlDenied();
+  // Keep the original reservation. A denial is not permission to resend.
+  const result = await access.db.prepare(`INSERT INTO pg_semantic_disclosures(tenant_id,intent_id,channel,decision)
+    VALUES(?,?,?,'denied') RETURNING decision`).bind(access.tenantId, intentId, channel).first<string>("decision");
+  if (result !== "denied") throw new PostgresControlDenied();
+  return false;
 }
