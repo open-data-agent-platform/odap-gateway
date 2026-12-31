@@ -18,6 +18,8 @@
     "../integrations/postgresql/dify-mcp.ts",
     "../integrations/postgresql/unity-policy.ts",
     "../integrations/postgresql/semantic-review-packet.ts",
+    "../integrations/dbt/postgres-candidate.ts",
+    "../integrations/dbt/postgres-impact.ts",
     "../integrations/nvidia/postgres-candidate.ts",
     "../integrations/postgresql/gateway.ts",
     "../integrations/postgresql/agent.ts",

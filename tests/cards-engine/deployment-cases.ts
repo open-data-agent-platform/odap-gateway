@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Client } from "pg";
 import { expect } from "vitest";
-import { proposeDbtPostgresCandidate } from "../../integrations/dbt/postgres-candidate";
+import { proposeDbtPostgresCandidate, reconcileDbtPostgresDeployment } from "../../integrations/dbt/postgres-candidate";
 import { summarizeImpact } from "../../integrations/dbt/postgres-impact";
 import type { PostgresHostConfig } from "../../integrations/postgresql";
 import { postgresConnectionDigest } from "../../integrations/postgresql/control";
@@ -166,14 +166,43 @@ export async function deploymentCases(admin: Client, config: PostgresHostConfig,
     await head(next.sourceId);
     const nextRef = await snapshot(next, 3);
     const revisionId = "active-v2", approvalId = "reapproved-v2";
+    const mapping = await revisedMapping();
     const mapped = await proposeDbtPostgresCandidate(pgAccess(db, "reviewer", "T1"), revisionId,
-      before, proposed, activity, await revisedMapping());
+      before, proposed, activity, mapping);
     expect(mapped.evidence.to.ruleRevision).toBe("minimum-3");
     const input = { revisionId, reviewedDigest: mapped.definitionDigest, evidenceRef: mapped.provenanceRef };
     await validatePostgresRevision(owner, input);
     await approvePostgresRevision(owner, { ...input, approvalId });
     await promotePostgresRevision(owner, { revisionId, approvalId, releaseId: next.releaseId });
     const terms = await review(next, nextRef, next.releaseId, mapped.mappingDigest);
+    const approved = { releaseId: next.releaseId, bindingDigest: terms.bindingDigest, deploymentRef: nextRef };
+    const reconcile = () => reconcileDbtPostgresDeployment(owner, approved, before, proposed, activity, mapping);
+    const pending = await reconcile();
+    expect(pending).toEqual({ phase: "reconciliation", status: "DEPLOYMENT_UNVERIFIED", authorizationGranted: false });
+    const sample = await observeDeployment(owner, next.sourceId, admin);
+    const matched = await reconcile();
+    expect(matched).toEqual({ ...pending, status: "MATCHED", observedAt: sample.observedAt });
+    for (const viewer of [active.reader, issued.owner, { ...owner, tenantId: "T2" }]) {
+      await expect(reconcileDbtPostgresDeployment(viewer, approved, before, proposed, activity, mapping)).rejects.toThrow();
+    }
+    expect(await reconcileDbtPostgresDeployment(owner, approved, before, before, activity, mapping))
+      .toEqual({ ...pending, status: "MAPPING_UNVERIFIED" });
+    for (const different of [{ bindingDigest: oldTerms.bindingDigest }, { deploymentRef: await reviewedDeployment(1) }]) {
+      expect(await reconcileDbtPostgresDeployment(owner, { ...approved, ...different },
+        before, proposed, activity, mapping)).toEqual({ ...pending, status: "REVIEW_MISMATCH" });
+    }
+    // Even the same executable definition with a different reviewed evidence path is not this promotion.
+    const alternate = structuredClone(activity);
+    alternate.revisions[1].evidenceRef = "other/model.sql";
+    expect(await reconcileDbtPostgresDeployment(owner, approved, before, proposed, alternate,
+      { ...mapping, reviewDigest: await sha256Text(canonicalControlJson(alternate)) }))
+      .toEqual({ ...pending, status: "REVIEW_MISMATCH" });
+    await pgRun(db, `INSERT INTO pg_semantic_deployments(tenant_id,target,source_id,deployment_ref,observed_at)
+      SELECT tenant_id,target,source_id,deployment_ref,strftime('%Y-%m-%dT%H:%M:%fZ','now','-6 minutes')
+      FROM pg_semantic_latest WHERE tenant_id='T1' AND source_id=?`, [next.sourceId]);
+    expect(await reconcile()).toEqual(pending);
+    await snapshot(next, 3);
+    await check("post-review-observation", 2);
     expect(await held.run()).toMatchObject({ claim: "denied" });
     await denied("held", "preflight", "REAPPROVAL_REQUIRED");
     await check("B3-old", 2);
@@ -194,6 +223,8 @@ export async function deploymentCases(admin: Client, config: PostgresHostConfig,
     await denied("rollback", "claim", changed.decision);
     await deploy(admin, 3);
     await snapshot(next, 3);
+    const restored = await reconcile();
+    expect(restored).toEqual({ ...pending, status: "REAPPROVAL_REQUIRED" });
     expect(await rollback.run()).toMatchObject({ claim: "denied", ...changed });
     await check("concurrent-pause", 3);
     await deploy(admin, 1);
@@ -206,7 +237,8 @@ export async function deploymentCases(admin: Client, config: PostgresHostConfig,
     await check("catalog-rollback", 3);
     expect((await history()).results).toEqual(prior.results);
     expect(await deploymentImpact(owner, next.releaseId)).toMatchObject({ status: changed.decision, unspentPins: 1 });
+    expect(await reconcile()).toEqual(restored);
     console.info(JSON.stringify({ prediction: [forecast, control].map(summarizeImpact), baseline, after, checkpoints,
-      historyUnchanged: true, intentOnDenial: false }));
+      reconciliation: [pending.status, matched.status, restored.status], historyUnchanged: true, intentOnDenial: false }));
   } finally { store.close(); }
 }
