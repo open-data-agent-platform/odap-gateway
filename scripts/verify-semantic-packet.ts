@@ -1,20 +1,29 @@
-import { verifySemanticRefusalPacket, verifySemanticReviewPacket } from "../integrations/postgresql/semantic-packet-verifier";
+import { compareSemanticReviewPackets, verifySemanticRefusalPacket, verifySemanticReviewPacket } from "../integrations/postgresql/semantic-packet-verifier";
 import { readEvidenceText } from "./evidence-input";
 
-const usage = "Usage: verify-semantic-packet <claimed|refused> <packet.json> <expected.sha256>";
+const usage = "Usage: verify-semantic-packet <claimed|refused> <packet.json> <expected.sha256>\n" +
+  "       verify-semantic-packet claimed-pair <before.json> <before.sha256> <after.json> <after.sha256>";
+
+async function read(packet: string, pin: string) {
+  const expected = (await readEvidenceText(pin, 128, true)).replace(/\r?\n$/, "");
+  if (!/^sha256:[a-f0-9]{64}$/.test(expected)) throw new Error("Invalid pin");
+  return [await readEvidenceText(packet, 8192, true), expected] as const;
+}
 
 async function main(args: string[]) {
   if (args.length === 1 && args[0] === "--help") { console.log(usage); return; }
-  const [kind, packet, pin] = args;
-  if (args.length !== 3 || (kind !== "claimed" && kind !== "refused") || !packet.trim() || !pin.trim()) {
+  const [kind, packet, pin, later, laterPin] = args;
+  const count = kind === "claimed-pair" ? 5 : kind === "claimed" || kind === "refused" ? 3 : -1;
+  if (args.length !== count || args.some(arg => !arg.trim())) {
     console.error(usage);
     process.exitCode = 2;
     return;
   }
-  const expected = (await readEvidenceText(pin, 128, true)).replace(/\r?\n$/, "");
-  if (!/^sha256:[a-f0-9]{64}$/.test(expected)) throw new Error("Invalid pin");
+  const first = await read(packet, pin);
   const verify = kind === "claimed" ? verifySemanticReviewPacket : verifySemanticRefusalPacket;
-  const result = await verify(await readEvidenceText(packet, 8192, true), expected);
+  const result = kind === "claimed-pair"
+    ? await compareSemanticReviewPackets(...first, ...await read(later, laterPin))
+    : await verify(...first);
   if (!result.consistent) {
     console.error(JSON.stringify(result));
     process.exitCode = 1;

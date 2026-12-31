@@ -147,6 +147,30 @@ node verify-semantic-packet.cjs refused packet.json expected.sha256
 node verify-semantic-packet.cjs claimed packet.json expected.sha256
 ```
 
+For a follow-up on the same claim, supply two snapshots in the order you
+observed them and a separately trusted pin for each:
+
+```sh
+node verify-semantic-packet.cjs claimed-pair before.json before.sha256 after.json after.sha256
+```
+
+The tool checks both packets independently before comparing their immutable
+request, intent, scope and receipt references. It lists new receipt types in
+`appendedReceipts` (not event order), reports whether a reservation appeared
+and flags a different latest decision event, without printing references.
+An unresolved observation can gain a separate failure receipt.
+A cancellation request alone does not prove
+cancellation. A later denial cannot erase an earlier reservation or make the
+result safe to resend. A cancellation receipt and a reservation cannot coexist.
+
+`unchanged` means identical packets. `compatible` means the summaries do not
+contradict the supplied order. Neither establishes chronology, freshness or
+delivery: a summary only carries the most recent disclosure decision, not
+every intervening event. Record both observations separately. Gaps prefixed
+with `before.` or `after.` identify the individual packet; `history.` marks a
+conflict between two individually consistent snapshots. Do not compare a
+refusal with a claim using this mode.
+
 Exit 0 reports consistency with the supplied pin, not a successful query.
 Exit 1 reports gaps or an input failure on stderr. Exit 2 indicates invalid
 arguments. The tool does not infer a type or retry on error. Record the
