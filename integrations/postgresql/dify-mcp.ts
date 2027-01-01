@@ -6,7 +6,7 @@ import { postgresAgentAudience, postgresInspectionBinding, verifyPostgresAgent,
 import { deliverSemanticPostgresRead, executeSemanticPostgresRead, type PostgresConnectionResolver } from "./control";
 import { servePostgresMcp } from "./mcp";
 import { reconcileSemanticPostgresRead } from "./reconciliation";
-import type { SemanticRequest } from "./semantic-control";
+import { mismatch, type SemanticRequest } from "./semantic-control";
 
 export type DifyActor = Readonly<{
   kind: "person" | "service"; tenantId: string; principalId: string; agentId: string;
@@ -41,9 +41,23 @@ type Verified = Awaited<ReturnType<typeof verifyPostgresAgent>>;
 
 // Unspent requests have no intent to reconcile. Check live inspection rights and the
 // original semantic pin in the same read. Neither path returns IDs, SQL or values.
-async function reason({ access, proof, requestId }: Verified, request: SemanticRequest) {
+async function reason({ access, proof, requestId }: Verified, request: SemanticRequest, current: () => Promise<boolean>) {
   const scope = postgresInspectionBinding(access, proof);
+  // Match the server lookup to the original action, including its parameters.
+  // A matching request ID alone does not establish which month was approved.
+  const original = await access.db.prepare(`SELECT tenant_id,requester_id,agent_id,contract_id,
+      release_id,action_json,delegation_id,public_hex FROM postgresql_agent_scopes
+    WHERE tenant_id=? AND id=? AND delegation_id=? AND audience=? AND public_hex=? AND contract_id=?`)
+    .bind(access.tenantId, requestId, scope.delegation_id, scope.audience, scope.public_hex, scope.contract_id)
+    .first<Parameters<typeof mismatch>[0]>();
+  if (!original || mismatch(original, request) || !await current()) return unavailable();
+
+  // Refreshing the session can yield to a revocation, stop, new review or
+  // claim. Read status only afterwards, under the live inspection grant.
   const row = await access.db.prepare(`SELECT c.intent_id AS intent, s.status AS deployment,
+      EXISTS(SELECT 1 FROM postgresql_read_stops x WHERE x.tenant_id=q.tenant_id AND x.request_id=q.id) AS stopped,
+      EXISTS(SELECT 1 FROM pg_semantic_bindings n WHERE n.tenant_id=b.tenant_id
+        AND n.target=b.target AND n.generation>b.generation) AS superseded,
       (SELECT d.reason FROM pg_semantic_decisions d WHERE d.tenant_id=q.tenant_id
         AND d.request_id=q.id ORDER BY d.id DESC LIMIT 1) AS lastReason
     FROM postgresql_agent_scopes q
@@ -52,19 +66,20 @@ async function reason({ access, proof, requestId }: Verified, request: SemanticR
     JOIN pg_semantic_deployment_status s ON s.generation=p.generation
     LEFT JOIN postgresql_read_claims c ON c.tenant_id=q.tenant_id AND c.request_id=q.id
     WHERE q.tenant_id=? AND q.id=? AND q.requester_id=? AND q.agent_id=? AND q.release_id=?
-      AND q.contract_id=? AND q.delegation_id=? AND q.audience=? AND q.public_hex=?
+      AND q.contract_id=? AND q.delegation_id=? AND q.audience=? AND q.public_hex=? AND q.action_json=?
       AND b.binding_digest=? AND json_extract(b.payload,'$.purpose')=? AND json_extract(b.payload,'$.recipient')=?`)
     .bind(access.tenantId, requestId, access.principalId, request.agentId, request.releaseId,
-      scope.contract_id, scope.delegation_id, scope.audience, scope.public_hex,
+      scope.contract_id, scope.delegation_id, scope.audience, scope.public_hex, original.action_json,
       request.bindingDigest, request.purpose, request.recipient)
-    .first<{ intent: string | null; deployment: string; lastReason: string | null }>();
-  if (!row || scope.contract_id !== request.contractId) return unavailable();
+    .first<{ intent: string | null; deployment: string; stopped: number; superseded: number; lastReason: string | null }>();
+  if (!row) return unavailable();
   if (row.intent !== null) {
     const status = await reconcileSemanticPostgresRead(access, proof, requestId, row.intent);
     return reply({ status: status.outcome, monetaryCost: status.monetaryCost,
       delivery: status.lastDecision === "denied" && status.delivery === "not-released" ? "denied" : status.delivery });
   }
-  if (row.deployment === "REAPPROVAL_REQUIRED" || row.lastReason === "BINDING_SUPERSEDED") {
+  if (row.stopped) return reply({ status: "denied" });
+  if (row.deployment === "REAPPROVAL_REQUIRED" || row.superseded) {
     return reply({ status: "reapproval-required", next: "request-new-review" });
   }
   if (row.deployment !== "CURRENT") return reply({ status: "deployment-unverified" });
@@ -106,8 +121,8 @@ export function createDifyMcpGateway(options: DifyMcpOptions) {
         if (requestId !== args.requestId || access.principalId !== actor.principalId ||
             signal.aborted || !await current()) return unavailable();
         if (operation === "inspect") {
-          const status = await reason(verified, terms);
-          return !signal.aborted && await current() ? status : unavailable();
+          const status = await reason(verified, terms, current);
+          return signal.aborted ? unavailable() : status;
         }
         const resolve: PostgresConnectionResolver = async (tenant, ref) => {
           const config = await options.resolve(tenant, ref);

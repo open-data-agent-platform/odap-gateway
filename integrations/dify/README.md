@@ -62,6 +62,11 @@ Dify importer, network, credentials, code sandbox, UI, retries or trace store.
   execution. Do not resend on `unconfirmed`, `denied` or `not-released`.
   Reconcile `observation-required` with the owner. Unknown or unpriced costs
   are not zero. Stop on unavailable or unverified status.
+- Inspection matches the original action and parameters. A mismatched lookup
+  or revoked inspection grant returns `unavailable`. For an unclaimed request,
+  a stop reports `denied` and a newer review of the same target requires
+  reapproval even before a query attempt. A stop does not erase an earlier
+  claim: an authorized inspector still sees its execution and delivery status.
 
 To disable, unpublish the apps and disable the workspace binding and
 corresponding host access. Do not restore consumed approvals. Run the

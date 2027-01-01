@@ -6,7 +6,8 @@ import { createDifyMcpGateway, type DifyActor, type DifyMcpOptions } from "../in
 import { openSemanticPostgresControl } from "../integrations/postgresql/sqlite-control";
 import { sha256Text } from "../lib/control-objects";
 import { revokePostgresDelegation } from "../lib/postgresql-agent";
-import { review } from "./cards-engine/semantic-cases";
+import { stopPostgresRead } from "../lib/postgresql-control";
+import { replaceReview, review } from "./cards-engine/semantic-cases";
 import { endpoint, withMcp } from "./fixtures/dify-mcp";
 import { cardWorkspace } from "./fixtures/monthly-cards";
 import { pgAgentOrigin } from "./fixtures/postgresql-agent";
@@ -52,6 +53,44 @@ it("refuses unauthenticated, cross-origin, session, malformed and oversized requ
   await post(valid, 413, "a".repeat(65537));
   expect(lookup).not.toHaveBeenCalled();
   expect(resolve).not.toHaveBeenCalled();
+});
+
+it.each(["revoke", "stop", "review", "month"])("inspects the original terms and live state without executing: %s", async change => {
+  const { db } = store, { active } = await cardWorkspace(db);
+  const ref = await sha256Text("v1"), id = "inspect";
+  await pgRun(db, `INSERT INTO pg_semantic_deployments
+    (tenant_id,target,source_id,deployment_ref) VALUES('T1',?,?,?)`, [active.source.table, active.sourceId, ref]);
+  const terms = await review(active, ref), grant = await active.grant(id);
+  const actor = { kind: "service" as const, tenantId: "T1", principalId: active.reader.principalId, agentId: active.agentId };
+  const request = { ...terms, tenantId: actor.tenantId, agentId: actor.agentId, principalId: actor.principalId,
+    contractId: grant.contractId, releaseId: active.releaseId, action: structuredClone(active.action) };
+  let armed = false, refreshes = 0, changed = false;
+  await withMcp({ db, origin: pgAgentOrigin, resolve,
+    lookup: async () => {
+      if (armed) refreshes = 2;
+      return { kind: actor.kind, request, delegationId: grant.delegationId, signature: grant.signed("inspect") };
+    },
+    authenticate: async () => {
+      if (refreshes && --refreshes === 0) {
+        if (change === "revoke") await revokePostgresDelegation(active.reader, pgAgentOrigin, grant.delegationId);
+        if (change === "stop") await stopPostgresRead(active.reader, id);
+        if (change === "review") await replaceReview(active, ref);
+        changed = true;
+      }
+      return actor;
+    },
+  }, async call => {
+    expect(await call("odap_reason", id)).toEqual({ status: "not-submitted" });
+    if (change === "month") request.action.parameters.month = "2026-10-01";
+    else armed = true;
+    const result = await call("odap_reason", id);
+    if (armed) expect(changed).toBe(true);
+    expect(result).toEqual(change === "review" ? { status: "reapproval-required", next: "request-new-review" } :
+      { status: change === "stop" ? "denied" : "unavailable" });
+  });
+  expect(resolve).not.toHaveBeenCalled();
+  expect(await db.prepare("SELECT count(*) AS n FROM pg_semantic_decisions").first("n")).toBe(0);
+  expect(await db.prepare("SELECT count(*) AS n FROM postgresql_read_claims").first("n")).toBe(0);
 });
 
 it.each([false, true])("requires the signed operation, holder and original reference (modern=%s)", async modern => {
