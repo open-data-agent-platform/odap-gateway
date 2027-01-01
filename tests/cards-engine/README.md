@@ -88,6 +88,13 @@ pseudonymous, not anonymous; two packets may refer to the same binding.
    delivery unconfirmed even after a later denial. Never redispatch from
    this summary. Unpriced does not mean free.
 
+Host status inspection (`reconcileSemanticPostgresRead`) lists receipts
+by kind, not time: pending, observation, failure, cancellation, as available.
+The cancellation request, receipt and audit event must agree. Inspection
+does not grant cancellation rights. A request alone leaves dispatch unknown;
+even a later recorded SQLSTATE 57014 does not confirm that this request
+caused the failure. `cancellationConfirmed: false` means unverified.
+
 The packet checks consistency against a pin. It does not authenticate an
 issuer, prove that a source executed the query, grant access, establish
 freshness or certify independent review. Record missing corroboration

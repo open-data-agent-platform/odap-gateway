@@ -3,7 +3,7 @@ import { Client } from "pg";
 import { expect } from "vitest";
 import type { D1Database } from "../../lib/d1";
 import { revokePostgresDelegation } from "../../lib/postgresql-agent";
-import { observePostgresRead, preparePostgresDispatch } from "../../lib/postgresql-control";
+import { cancelPostgresRead, observePostgresRead, preparePostgresDispatch } from "../../lib/postgresql-control";
 import { recordPostgresFailure } from "../../lib/postgresql-terminal";
 import { checkSemanticPostgresRead, postgresConnectionDigest } from "../../integrations/postgresql/control";
 import { observeDeployment } from "../../integrations/postgresql/deployment";
@@ -96,11 +96,18 @@ export async function recoveryCases(admin: Client, config: PostgresHostConfig,
     await expect(exportSemanticReviewPacket(active.reader, "claim")).rejects.toThrow();
     await expect(exportSemanticReviewPacket({ ...active.owner, tenantId: "T2" }, "claim")).rejects.toThrow();
     expect(pending).toEqual({ requestId: "claim", intentId: expect.any(String), claim: "confirmed",
+      dispatch: "unknown", cancellationRequestedAt: null, cancellationConfirmed: false,
       receiptIds: ["pg-pending-" + pending.intentId], outcome: "observation-required",
       lastDecision: null, delivery: "not-released", monetaryCost: "unpriced" });
     expect(await claim.run()).toMatchObject({ claim: "denied" });
     expect(await inspect(claim, pending.intentId)).toEqual(pending);
     await check("claim-retry", 1, 0);
+    const cancellation = await cancelPostgresRead(active.owner, "claim");
+    const requested = await inspect(claim, null);
+    expect(requested).toEqual({ ...pending, cancellationRequestedAt: expect.any(String),
+      receiptIds: [...pending.receiptIds, cancellation.receiptId] });
+    expect(await inspect(claim, pending.intentId)).toEqual(requested);
+    await check("cancel-pending", 1, 0);
 
     const graphCases: { phase: string; outcome: string; delivery: string; cost: string }[] = [];
     for (const phase of ["driver", "host"] as const) {
@@ -121,6 +128,7 @@ export async function recoveryCases(admin: Client, config: PostgresHostConfig,
       }, async () => {
         const status = await inspect(call, intent);
         expect(status).toEqual({ requestId: phase, intentId: intent, claim: "confirmed", outcome,
+          dispatch: phase === "driver" ? "unknown" : "acknowledged", cancellationRequestedAt: null, cancellationConfirmed: false,
           receiptIds: ["pg-pending-" + intent, "pg-observed-" + intent], lastDecision: null,
           delivery: "not-released", monetaryCost: "unpriced" });
         expect(await call.deliver(status, "retry")).toEqual({ delivery: "denied" });
@@ -228,12 +236,18 @@ async function lateFailureFixture(admin: Client, config: PostgresHostConfig, pat
     const inspector = await call.grant.inspect();
     const inspect = () => reconcileSemanticPostgresRead(inspector.access, inspector.proof, requestId, id);
     expect((await inspect()).outcome).toBe("observation-required");
+    const cancellation = await cancelPostgresRead(active.owner, requestId);
+    const requested = await inspect();
+    expect(requested).toMatchObject({ outcome: "observation-required", dispatch: "unknown",
+      cancellationRequestedAt: expect.any(String), cancellationConfirmed: false,
+      receiptIds: ["pg-pending-" + id, "pg-observed-" + id, cancellation.receiptId] });
     expect(await recordPostgresFailure(access, requestId, id, row.statement_digest, "57014")).toBe(true);
     const packet = await exportSemanticReviewPacket(active.owner, requestId);
     expect(await verifySemanticReviewPacket(packet.json, packet.digest)).toMatchObject({
       consistent: true, dispatch: "acknowledged", outcome: "failed", delivery: "not-released",
     });
     expect(await inspect()).toMatchObject({ outcome: "failed", delivery: "not-released", monetaryCost: "unpriced",
-      receiptIds: ["pg-pending-" + id, "pg-observed-" + id, "pg-failed-" + id] });
+      dispatch: "acknowledged", cancellationRequestedAt: requested.cancellationRequestedAt, cancellationConfirmed: false,
+      receiptIds: ["pg-pending-" + id, "pg-observed-" + id, "pg-failed-" + id, cancellation.receiptId] });
   } finally { store.close(); }
 }
