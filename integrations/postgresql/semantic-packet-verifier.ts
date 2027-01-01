@@ -11,10 +11,10 @@ const digest = (v: unknown) => typeof v === "string" && /^sha256:[a-f0-9]{64}$/.
 const reject = (...gaps: string[]) => ({ consistent: false as const, gaps });
 
 // The pin must come from a separate trusted channel. Never echo unknown input.
-function envelope(json: string, expectedDigest: string, profile: string, fields: string[]) {
+function envelope(json: string, expectedDigest: string, profile: string, fields: string[], depth = 2) {
   if (!digest(expectedDigest)) return reject("expectedDigest");
   let packet: unknown;
-  try { packet = parseMetadataJson(json, 8192, 2); } catch { return reject("format"); }
+  try { packet = parseMetadataJson(json, 8192, depth); } catch { return reject("format"); }
   if (!packet || typeof packet !== "object" || Array.isArray(packet)) return reject("format");
   const p = packet as Record<string, unknown>;
   const missing = fields.filter(k => !Object.hasOwn(p, k));
@@ -53,6 +53,47 @@ async function checkedReview(json: string, expectedDigest: string) {
 export async function verifySemanticReviewPacket(json: string, expectedDigest: string) {
   const review = await checkedReview(json, expectedDigest);
   return review.consistent ? review.summary : review;
+}
+
+export const disclosureProfile = "odap.gateway.local.postgresql-disclosures.v1";
+export const maxDisclosureEvents = 48;
+
+// The two pins are independent inputs. References bind the latest decision and
+// the unique reservation to the claimed packet, not to a delivery receipt.
+export async function verifySemanticDisclosures(reviewJson: string, reviewPin: string, json: string, pin: string) {
+  const review = await checkedReview(reviewJson, reviewPin);
+  if (!review.consistent) return reject(...review.gaps.map(key => "review." + key));
+  const parsed = envelope(json, pin, disclosureProfile, ["profile", "reviewDigest", "eventCount", "events"], 3);
+  if (!parsed.consistent) return parsed;
+  const { reviewDigest, eventCount, events } = parsed.packet;
+  if (reviewDigest !== reviewPin) return reject("reviewDigest");
+  if (!Array.isArray(events) || eventCount !== events.length || events.length > maxDisclosureEvents)
+    return reject("events");
+  const counts = () => ({ authorized: 0, denied: 0, unconfirmed: 0 });
+  const channels = { direct: counts(), cache: counts(), retry: counts() };
+  const seen = new Set<string>();
+  let reservation: string | null = null, last: string | null = null, decision: string | null = null;
+  for (const event of events) {
+    if (!Array.isArray(event) || event.length !== 3) return reject("event");
+    const [channel, status, ref] = event as unknown[];
+    if ((channel !== "direct" && channel !== "cache" && channel !== "retry") ||
+        (status !== "authorized" && status !== "denied" && status !== "unconfirmed") ||
+        typeof ref !== "string" || !digest(ref) || seen.has(ref)) return reject("event");
+    if (status === "authorized") {
+      if (reservation !== null) return reject("reservationRef");
+      reservation = ref;
+    }
+    if (status === "unconfirmed" && !reservation) return reject("reservationRef");
+    channels[channel][status]++;
+    seen.add(ref);
+    last = ref;
+    decision = status;
+  }
+  if (reservation !== review.packet.reservationRef) return reject("reservationRef");
+  if (last !== review.packet.decisionRef || decision !== review.packet.lastDecision) return reject("decisionRef");
+  if (canonicalControlJson(parsed.packet) !== json) return reject("format");
+  if (await sha256Text(json) !== pin) return reject("digest");
+  return { ...review.summary, eventCount: events.length, channels, chronologyVerified: false as const };
 }
 
 // Caller supplies the order. Two pinned summaries can contradict it, but cannot

@@ -6,8 +6,8 @@ import { promisify } from "node:util";
 import { expect, it } from "vitest";
 import { approveRecipient, reserveDisclosure, revokeRecipient } from "../integrations/postgresql/disclosure";
 import { decideSemanticRead } from "../integrations/postgresql/semantic-control";
-import { compareSemanticReviewPackets, exportSemanticRefusalPacket, exportSemanticReviewPacket,
-  verifySemanticReviewPacket } from "../integrations/postgresql/semantic-review-packet";
+import { compareSemanticReviewPackets, exportSemanticDisclosures, exportSemanticRefusalPacket, exportSemanticReviewPacket,
+  verifySemanticDisclosures, verifySemanticReviewPacket } from "../integrations/postgresql/semantic-review-packet";
 import { openSemanticPostgresControl } from "../integrations/postgresql/sqlite-control";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
 import { cancelPostgresRead, observePostgresRead, preparePostgresDispatch } from "../lib/postgresql-control";
@@ -51,15 +51,63 @@ async function packets(file: string) {
   const { access, owner, requestId, intent, row, refused, snapshot, close } = await claim(file);
   try {
     // Ledger observations only; the receiver has neither ledger nor provider access.
-    const claimed = await snapshot();
+    const { review: claimed, disclosures } = await exportSemanticDisclosures(owner, requestId);
     expect(await observePostgresRead(access, requestId, intent, "observation-required")).toBe(true);
     const pending = await snapshot();
     expect(await cancelPostgresRead(owner, requestId)).toMatchObject({ cancellationConfirmed: false });
     const requested = await snapshot();
     expect(await recordPostgresFailure(access, requestId, intent, row.statement_digest, "57014")).toBe(true);
-    return { refused, claimed, pending, requested, failed: await snapshot() };
+    return { refused, claimed, disclosures, pending, requested, failed: await snapshot() };
   } finally { close(); }
 }
+
+it("binds redacted channel decisions to the original owner snapshot and refuses partial history", async () => {
+  const sender = await mkdtemp(join(tmpdir(), "odap-channels-"));
+  try {
+    const { access, owner, requestId, intent, snapshot, reserve, close } = await claim(join(sender, "private.db"));
+    try {
+      const read = () => exportSemanticDisclosures(owner, requestId);
+      await expect(exportSemanticDisclosures(access, requestId)).rejects.toThrow();
+      await expect(exportSemanticDisclosures({ ...owner, tenantId: "T2" }, requestId)).rejects.toThrow();
+      expect(await observePostgresRead(access, requestId, intent, "succeeded")).toBe(true);
+      const prior = await snapshot();
+      expect(await reserve()).toBe("authorized");
+      expect(await reserve()).toBe("unconfirmed");
+      await revokeRecipient(owner, requestId);
+      expect(await reserve()).toBe("denied");
+      const { review: packet, disclosures } = await read();
+      expect(packet).toEqual(await snapshot());
+      const verify = (body: string, pin: string) => verifySemanticDisclosures(packet.json, packet.digest, body, pin);
+      const checked = await verify(disclosures.json, disclosures.digest);
+      expect(checked).toMatchObject({ consistent: true, authorizationGranted: false, delivery: "unconfirmed",
+        eventCount: 3, channels: { direct: { authorized: 1, unconfirmed: 1, denied: 1 } } });
+      expect(JSON.stringify(checked)).not.toMatch(/sha256|detached-review|google:|T1|value/);
+      expect(disclosures.json).not.toContain(intent);
+      expect(await verifySemanticDisclosures(prior.json, prior.digest, disclosures.json, disclosures.digest))
+        .toEqual({ consistent: false, gaps: ["reviewDigest"] });
+      expect(await verify(disclosures.json, prior.digest)).toEqual({ consistent: false, gaps: ["digest"] });
+      const original = JSON.parse(disclosures.json), [first, second, last] = original.events;
+      for (const events of [
+        [first, last], [first, second, second], [second, first, last], [first, last, second],
+        [first, ["cache", "authorized", second[2]], last], [first, ["private", "denied", second[2]], last],
+        [first, ["cache", "denied", prior.digest, "private"], last], [first, {}, last],
+        [["direct", "authorized", prior.digest], second, last], [first, second, ["retry", "denied", prior.digest]],
+      ]) {
+        const body = canonicalControlJson({ ...original, events });
+        const result = await verify(body, await sha256Text(body));
+        expect(result.consistent).toBe(false);
+        expect(JSON.stringify(result)).not.toMatch(/private|sha256/);
+      }
+      const altered = disclosures.json.replace("direct", "cache");
+      expect(await verify(altered, disclosures.digest)).toEqual({ consistent: false, gaps: ["digest"] });
+      for (let i = 3; i < 48; i++) expect(await reserve()).toBe("denied");
+      expect(JSON.parse((await read()).disclosures.json).eventCount).toBe(48);
+      expect(await reserve()).toBe("denied");
+      await expect(read()).rejects.toThrow("Semantic evidence unavailable");
+      expect(JSON.parse((await snapshot()).json).lastDecision).toBe("denied");
+    } finally { close(); }
+  } finally { await rm(sender, { recursive: true, force: true }); }
+}, 30000);
 
 it("retains an unconfirmed reservation when a later delivery attempt is denied", async () => {
   const sender = await mkdtemp(join(tmpdir(), "odap-reservation-"));
@@ -156,6 +204,22 @@ it("runs the single-file reviewer without a ledger, installed packages or inferr
     await expect(run("refused", json)).rejects.toMatchObject({ code: 2, stdout: "" });
     await expect(run("claimed-pair", json, pin)).rejects.toMatchObject({ code: 2, stdout: "" });
     const later = join(receiver, "second.json"), laterPin = join(receiver, "second.sha256");
+    await writeFile(json, pair.claimed.json);
+    await writeFile(pin, pair.claimed.digest);
+    await writeFile(later, pair.disclosures.json);
+    await writeFile(laterPin, pair.disclosures.digest);
+    const audit = await run("disclosures", json, pin, later, laterPin);
+    expect(JSON.parse(audit.stdout)).toMatchObject({ consistent: true, eventCount: 0, lastDecision: null,
+      channels: { direct: { denied: 0, authorized: 0, unconfirmed: 0 } }, authorizationGranted: false });
+    expect(audit.stdout).not.toMatch(/sha256|detached-review|google:|T1|value/);
+    await expect(run("disclosures", json, pin)).rejects.toMatchObject({ code: 2, stdout: "" });
+    await writeFile(json, pair.pending.json);
+    await writeFile(pin, pair.pending.digest);
+    await expect(run("disclosures", json, pin, later, laterPin)).rejects.toMatchObject({
+      code: 1, stdout: "", stderr: expect.stringContaining("reviewDigest"),
+    });
+    await writeFile(json, pair.refused.json);
+    await writeFile(pin, pair.refused.digest);
     await writeFile(later, pair.failed.json);
     await writeFile(laterPin, pair.failed.digest);
     await expect(run("claimed-pair", json, pin, later, laterPin)).rejects.toMatchObject({
