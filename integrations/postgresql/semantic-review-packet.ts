@@ -2,19 +2,31 @@ import { canonicalControlJson, sha256Text } from "../../lib/control-objects";
 import type { ControlAccess } from "../../lib/control-storage";
 import { exportPostgresEvidence } from "../../lib/postgresql-evidence-export";
 import type { DisclosureDecision } from "./disclosure";
-import { reviewProfile as profile, verifySemanticReviewPacket } from "./semantic-packet-verifier";
+import { disclosureProfile, maxDisclosureEvents, reviewProfile as profile, verifySemanticDisclosures,
+  verifySemanticReviewPacket } from "./semantic-packet-verifier";
 
 export { exportSemanticRefusalPacket } from "./semantic-refusal-packet";
-export { compareSemanticReviewPackets, verifySemanticRefusalPacket, verifySemanticReviewPacket } from "./semantic-packet-verifier";
+export { compareSemanticReviewPackets, verifySemanticDisclosures, verifySemanticRefusalPacket,
+  verifySemanticReviewPacket } from "./semantic-packet-verifier";
 
 type Snapshot = {
   payload: string; binding: string; deployment: string; lastDecision: DisclosureDecision | null;
-  decisionEvent: string | null; reservationEvent: string | null;
+  decisionEvent: string | null; reservationEvent: string | null; events: string | null;
 };
+
+export async function exportSemanticReviewPacket(access: ControlAccess, requestId: string) {
+  return (await snapshot(access, requestId, false)).review;
+}
+
+export async function exportSemanticDisclosures(access: ControlAccess, requestId: string) {
+  const { review, disclosures } = await snapshot(access, requestId, true);
+  if (!disclosures) throw new Error("Semantic evidence unavailable");
+  return { review, disclosures };
+}
 
 // Historical snapshot of a committed claim only. Never consult a provider, fetch
 // a result or substitute today's binding for the generation pinned at approval.
-export async function exportSemanticReviewPacket(access: ControlAccess, requestId: string) {
+async function snapshot(access: ControlAccess, requestId: string, includeEvents: boolean) {
   const scope = { ...access };
   const evidence = await exportPostgresEvidence(scope, requestId);
   const raw = JSON.parse(evidence.json);
@@ -23,7 +35,11 @@ export async function exportSemanticReviewPacket(access: ControlAccess, requestI
   const row = await scope.db.prepare(`SELECT b.payload,b.binding_digest AS binding,d.deployment_ref AS deployment,
       l.decision AS lastDecision,
       CASE WHEN l.id IS NOT NULL THEN json_array(l.id,l.channel,l.decision,l.at) END AS decisionEvent,
-      CASE WHEN r.id IS NOT NULL THEN json_array(r.id,r.channel,r.decision,r.at) END AS reservationEvent
+      CASE WHEN r.id IS NOT NULL THEN json_array(r.id,r.channel,r.decision,r.at) END AS reservationEvent,
+      CASE WHEN ? THEN (SELECT json_group_array(CAST(event AS TEXT)) FROM (
+        SELECT json_array(id,channel,decision,at) AS event FROM pg_semantic_disclosures
+        WHERE tenant_id=a.tenant_id AND intent_id=a.intent_id ORDER BY id LIMIT ?
+      )) END AS events
     FROM pg_semantic_decisions a
     JOIN pg_semantic_pins p ON p.tenant_id=a.tenant_id AND p.request_id=a.request_id
     JOIN pg_semantic_bindings b ON b.tenant_id=p.tenant_id AND b.generation=p.generation
@@ -41,7 +57,8 @@ export async function exportSemanticReviewPacket(access: ControlAccess, requestI
       AND json_extract(b.payload,'$.tenantId')=b.tenant_id AND json_extract(b.payload,'$.reviewer')=b.owner_id
       AND (SELECT count(*) FROM evidence_receipts e WHERE e.tenant_id=a.tenant_id AND e.id IN
         ('pg-pending-'||a.intent_id,'pg-observed-'||a.intent_id,'pg-failed-'||a.intent_id,'pg-cancel-'||a.intent_id))=?`)
-    .bind(scope.tenantId, requestId, raw.intentId, scope.principalId, raw.contract.id, raw.release.id,
+    .bind(includeEvents ? 1 : 0, maxDisclosureEvents + 1,
+      scope.tenantId, requestId, raw.intentId, scope.principalId, raw.contract.id, raw.release.id,
       raw.source.id, raw.source.target, raw.release.definitionDigest, raw.contract.actionDigest, raw.receipts.length)
     .first<Snapshot>();
   if (!row || await sha256Text(row.payload) !== row.binding) throw new Error("Semantic evidence unavailable");
@@ -65,5 +82,17 @@ export async function exportSemanticReviewPacket(access: ControlAccess, requestI
   });
   const pin = await sha256Text(json);
   if (!(await verifySemanticReviewPacket(json, pin)).consistent) throw new Error("Semantic evidence unavailable");
-  return { json, digest: pin };
+  const review = { json, digest: pin };
+  if (!includeEvents) return { review, disclosures: null };
+  // Read one extra row so that a truncated channel history never leaves the host.
+  const source: string[] = JSON.parse(row.events ?? "null");
+  if (!Array.isArray(source) || source.length > maxDisclosureEvents) throw new Error("Semantic evidence unavailable");
+  const events = await Promise.all(source.map(async event => {
+    const [, channel, decision] = JSON.parse(event);
+    return [channel, decision, await ref("disclosure", event)];
+  }));
+  const body = canonicalControlJson({ profile: disclosureProfile, reviewDigest: pin, eventCount: events.length, events });
+  const digest = await sha256Text(body);
+  if (!(await verifySemanticDisclosures(json, pin, body, digest)).consistent) throw new Error("Semantic evidence unavailable");
+  return { review, disclosures: { json: body, digest } };
 }

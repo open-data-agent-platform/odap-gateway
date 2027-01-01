@@ -186,6 +186,34 @@ with `before.` or `after.` identify the individual packet; `history.` marks a
 conflict between two individually consistent snapshots. Do not compare a
 refusal with a claim using this mode.
 
+### Reviewing direct, cache and retry decisions
+
+For channel evidence the owner can call
+`exportSemanticDisclosures(ownerAccess, requestId)` from the same built
+module. It returns `{ review, disclosures }`, each with `json` and
+`digest`. The review is the unchanged claimed packet. The companion lists
+channel, decision and opaque event reference from the same ledger snapshot.
+It omits identifiers, times and result values. Protect both files and
+retain both pins independently of the files received for review.
+
+```sh
+node verify-semantic-packet.cjs disclosures review.json review.sha256 events.json events.sha256
+```
+
+The verifier checks the review digest, event count, distinct references,
+the last decision and the single possible reservation. An unconfirmed
+retry must follow a reservation. It prints decision counts by channel,
+not event references. A late denial may follow an authorized reservation;
+neither establishes actual delivery. An empty list means no decisions
+recorded, not that all channels denied access. Compare with application
+traces separately. These are ledger events, not counts of distinct calls.
+
+The companion supports up to 48 events per claim. Larger histories fail
+export rather than presenting a partial list; the original claimed packet
+remains available. Neither file proves the issuer, event chronology,
+completeness of external logs or what a recipient actually saw. Do not
+derive trusted pins from the files under review.
+
 Exit 0 reports consistency with the supplied pin, not a successful query.
 Exit 1 reports gaps or an input failure on stderr. Exit 2 indicates invalid
 arguments. The tool does not infer a type or retry on error. Record the

@@ -11,7 +11,8 @@ import { cardWorkspace } from "../fixtures/monthly-cards";
 import { pgAgentOrigin } from "../fixtures/postgresql-agent";
 import { initializeSemanticFixture } from "../fixtures/postgresql-local-store";
 import { prepareRead, review } from "./semantic-cases";
-import { exportSemanticReviewPacket, verifySemanticReviewPacket } from "../../integrations/postgresql/semantic-review-packet";
+import { exportSemanticDisclosures, exportSemanticReviewPacket, verifySemanticDisclosures,
+  verifySemanticReviewPacket } from "../../integrations/postgresql/semantic-review-packet";
 import { runReadGraph } from "./graph";
 
 export async function disclosureCases(admin: Client, config: PostgresHostConfig,
@@ -73,6 +74,13 @@ export async function disclosureCases(admin: Client, config: PostgresHostConfig,
     expect(await verifySemanticReviewPacket(packet.json, packet.digest)).toMatchObject({
       consistent: true, outcome: "succeeded", lastDecision: "denied", delivery: "not-released",
     });
+    const { review: claimed, disclosures } = await exportSemanticDisclosures(owner, "withdrawn");
+    expect(claimed).toEqual(packet);
+    const summary = await verifySemanticDisclosures(packet.json, packet.digest, disclosures.json, disclosures.digest);
+    const withheld = { denied: 1, authorized: 0, unconfirmed: 0 };
+    expect(summary).toMatchObject({ consistent: true, providerVerified: false, outcome: "succeeded",
+      eventCount: 3, delivery: "not-released", channels: { direct: withheld, cache: withheld, retry: withheld } });
+    expect(disclosures.json).not.toMatch(/withdrawn|google:|T1|card_|"value"|amount|principal/);
     await check(1);
 
     const noConsent = await prepare("absent", false);
