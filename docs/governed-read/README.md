@@ -1,6 +1,6 @@
 # Governed Read Profile 0.1 | Public draft 1
 
-[简体中文](profile.zh-CN.md) · [Exchange schema](control-exchange-review-1.schema.json) · [Synthetic cases](cases.json) · [Replay the reference preview](../../examples/governed-read/paid-orders/README.md)
+[Simplified Chinese](profile.zh-CN.md) · [Exchange schema](control-exchange-review-1.schema.json) · [Synthetic cases](cases.json) · [Replay the reference preview](../../examples/governed-read/paid-orders/README.md)
 
 This draft covers **one bounded, read-only aggregate using a reviewed definition**.
 It is not a ratified specification, a certification, a score or a change to the

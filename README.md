@@ -1,13 +1,12 @@
 # ODAP Gateway
 
-> **ODAP — The Open Governance Protocol for Enterprise AI Agents.**
+[Simplified Chinese](README.zh-CN.md)
+
+> **ODAP — The Open Semantic Governance Protocol for Enterprise AI Agents.**
 >
 > **Any Agent. Any Data Platform. Verifiable Governance.**
->
-> 任何智能体，任何数据平台，治理皆可验证。
 
 **Reference preview for governed, read-only enterprise data access.**
-当前参考预览聚焦企业 AI 智能体的受控只读数据访问。
 
 [ODAP Gateway](https://googlesql.com/gateway) is the reference implementation
 for governed data access. When an agent asks for a metric, a reviewer should
@@ -15,7 +14,7 @@ be able to check which definition it used, who approved the request and what
 the data platform reported. The Gateway connects those questions through a
 **Semantic Release**, an **Approval Contract** and an **Evidence Receipt**.
 
-[Governed Read Profile 0.1 (public draft)](docs/governed-read/README.md) · [中文草案](docs/governed-read/profile.zh-CN.md)
+[Governed Read Profile 0.1 (public draft)](docs/governed-read/README.md)
 
 [About ODAP](https://googlesql.com/odap) · [Replay a governed read](examples/governed-read/paid-orders/README.md) · [Verify evidence offline](docs/EVIDENCE_VERIFIER.md) · [Explore integrations](integrations/README.md)
 
