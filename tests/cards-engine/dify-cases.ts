@@ -3,7 +3,7 @@ import type { Client } from "pg";
 import { expect } from "vitest";
 import type { PostgresHostConfig } from "../../integrations/postgresql";
 import { postgresConnectionDigest } from "../../integrations/postgresql/control";
-import { observeDeployment } from "../../integrations/postgresql/deployment";
+import { deploymentImpact, observeDeployment } from "../../integrations/postgresql/deployment";
 import type { DifyActor } from "../../integrations/postgresql/dify-mcp";
 import { revokeRecipient } from "../../integrations/postgresql/disclosure";
 import { openSemanticPostgresControl } from "../../integrations/postgresql/sqlite-control";
@@ -22,14 +22,14 @@ export async function difyCases(admin: Client, config: PostgresHostConfig,
   initializeSemanticFixture(path);
   const store = openSemanticPostgresControl(path), db = store.db;
   try {
-    const { active } = await cardWorkspace(db, 8, await postgresConnectionDigest("T1", config));
+    const { active } = await cardWorkspace(db, 9, await postgresConnectionDigest("T1", config));
     const service = { ...active, ...await cardReader(active.owner, "active", "dify") };
     const { deployment } = await observeDeployment(active.owner, active.sourceId, admin);
     if (!deployment) throw new Error("Missing deployment");
     const terms = await review(active, deployment);
     const graph = await prepareRead(active, "graph", config, terms);
     const reads = new Map([[graph.grant.requestId, graph]]);
-    for (const id of ["bound", "withdraw", "lost", "session", "late-withdraw", "late-session", "changed"]) {
+    for (const id of ["bound", "withdraw", "lost", "session", "late-withdraw", "late-session", "late-deploy", "changed"]) {
       reads.set(id, await prepareRead(service, id, config, terms));
     }
     const actor: DifyActor = { tenantId: "T1", kind: "service",
@@ -45,7 +45,7 @@ export async function difyCases(admin: Client, config: PostgresHostConfig,
     }
     const refused = { status: "unavailable" };
     let withdraw: "withdraw" | "session" | null = null;
-    let afterReservation: "late-withdraw" | "late-session" | null = null;
+    let afterReservation: "late-withdraw" | "late-session" | "late-deploy" | null = null;
     let connected = true, expireOnResolve = false;
     await withMcp({
       origin: pgAgentOrigin, db,
@@ -62,6 +62,7 @@ export async function difyCases(admin: Client, config: PostgresHostConfig,
           JOIN postgresql_read_claims c ON d.tenant_id=c.tenant_id AND d.intent_id=c.intent_id
           WHERE c.request_id=? AND d.decision='authorized'`).bind(afterReservation).first()) {
           if (afterReservation === "late-session") connected = false;
+          else if (afterReservation === "late-deploy") await deploy(admin, 3);
           else await revokeRecipient(active.owner, afterReservation);
           afterReservation = null;
         }
@@ -122,7 +123,7 @@ export async function difyCases(admin: Client, config: PostgresHostConfig,
       expect(await reason("session")).toEqual({ status: "succeeded", delivery: "not-released", monetaryCost: "unpriced" });
       await check("expired-session", 5);
 
-      for (const id of ["late-withdraw", "late-session"] as const) {
+      for (const [id, expected] of [["late-withdraw", 6], ["late-session", 7], ["late-deploy", 8]] as const) {
         afterReservation = id;
         expect(await runDifyWorkflow(call, "query", id, refused)).toEqual(withheld);
         expect(afterReservation).toBeNull();
@@ -136,19 +137,24 @@ export async function difyCases(admin: Client, config: PostgresHostConfig,
         expect(attempts.results).toEqual([
           { channel: "direct", decision: "authorized" }, { channel: "direct", decision: "denied" },
         ]);
-        await check(id, id === "late-withdraw" ? 6 : 7);
+        await check(id, expected);
       }
 
-      await deploy(admin, 3);
-      const revised = await observeDeployment(active.owner, active.sourceId, admin);
-      expect(revised.deployment).toBeTruthy();
-      expect(revised.deployment).not.toBe(deployment);
+      // No owner observation has been made since the change during authentication.
+      expect(await deploymentImpact(active.owner, active.releaseId)).toMatchObject({ status: "REAPPROVAL_REQUIRED" });
       expect(await runDifyWorkflow(call, "query", "changed", refused)).toEqual(withheld);
+      // The ninth attempt is still available. The refusal must come from the semantic gate.
+      expect(await db.prepare(`SELECT stage, reason, intent_id FROM pg_semantic_decisions
+        WHERE tenant_id='T1' AND request_id='changed' ORDER BY id DESC LIMIT 1`).first())
+        .toEqual({ stage: "preflight", reason: "REAPPROVAL_REQUIRED", intent_id: null });
       expect(await runDifyWorkflow(call, "reason", "changed", {
         status: "reapproval-required", next: "request-new-review",
       })).toEqual({ decision: "reapproval-required", delivery: "unknown", cost: "unknown",
         next: "request-new-review", review: "https://review.example.test/new" });
-      await check("reapproval", 7);
+      await check("reapproval", 8);
+      const revised = await observeDeployment(active.owner, active.sourceId, admin);
+      expect(revised.deployment).toBeTruthy();
+      expect(revised.deployment).not.toBe(deployment);
     });
     console.info(JSON.stringify({ transport: "http-mcp", workflowEngine: "graphon-0.10.0", checkpoints }));
   } finally { store.close(); }

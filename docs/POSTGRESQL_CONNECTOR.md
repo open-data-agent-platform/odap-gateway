@@ -575,9 +575,13 @@ retry the query**. Use `odap_reason` with the original reference. It returns
 no value and cannot query the provider. A successful database observation
 does not establish delivery; `unconfirmed` is not permission to resend.
 
-After closing the PostgreSQL connection, the host refreshes the Dify session
-and rechecks the original recipient consent, delegation, recorded deployment
-and same-channel reservation in the control ledger before returning a value.
+After reserving delivery, the host closes the PostgreSQL connection before
+refreshing the Dify session. A successful refresh requires one more read-only
+catalog check on the same configured source, not another aggregation. A
+changed deployment requires a new review; missing or unreadable metadata
+pauses the binding until a fresh observation. Neither releases the old value.
+The host rechecks the original recipient consent, delegation, recorded
+deployment and same-channel reservation before returning a value.
 A late denial withholds the value and preserves the reservation, so a retry
 cannot release it. The reservation is not a receipt. This is not an atomic
 transaction across services: changes after the final check cannot recall a

@@ -137,6 +137,33 @@ export async function disclosureCases(admin: Client, config: PostgresHostConfig,
     expect(await retry.deliver(retryHandle, "direct")).toEqual({ delivery: "unconfirmed" });
     await check(6);
 
+    // Cover both a catalog read with insufficient evidence and a failed relation lock.
+    for (const [id, channel, change, restore, expected] of [
+      ["late-missing-key", "cache", "ALTER TABLE metrics.card_month DROP CONSTRAINT card_month_pkey",
+        "ALTER TABLE metrics.card_month ADD PRIMARY KEY (tenant_id, report_month, card_id)", 7],
+      ["late-missing-table", "retry", "ALTER TABLE metrics.card_month RENAME TO unavailable_month",
+        "ALTER TABLE metrics.unavailable_month RENAME TO card_month", 8],
+    ] as const) {
+      const uncertain = await prepare(id);
+      const prior = await uncertain.run();
+      expect(prior.outcome).toBe("succeeded");
+      await check(expected);
+      expect(await deliverSemanticPostgresRead(uncertain.verified.access, uncertain.verified.proof, uncertain.request,
+        prior, channel, async () => config, async () => {
+          await admin.query(change);
+          return true;
+        })).toEqual(denied);
+      expect((await readAttempts()).slice(-2)).toEqual([
+        { channel, decision: "authorized" }, { channel, decision: "denied" },
+      ]);
+      expect(await deploymentImpact(owner, active.releaseId)).toMatchObject({ status: "DEPLOYMENT_UNVERIFIED" });
+      await admin.query(restore);
+      expect((await observeDeployment(owner, active.sourceId, admin)).deployment).toBe(observed.deployment);
+      expect(await uncertain.deliver(prior, "retry")).toEqual({ delivery: "unconfirmed" });
+      await check(expected);
+      console.info(JSON.stringify({ id, channel, status: "DEPLOYMENT_UNVERIFIED", claims: expected, aggregates: await counts() }));
+    }
+
     const drift = await prepare("changed");
     const past = await drift.run();
     expect(past.outcome).toBe("succeeded");
@@ -144,9 +171,9 @@ export async function disclosureCases(admin: Client, config: PostgresHostConfig,
       ADD COLUMN is_active boolean GENERATED ALWAYS AS (successful_txn_count >= 3) STORED NOT NULL`);
     expect(await drift.deliver(past, "cache")).toEqual(denied);
     expect(await deploymentImpact(owner, active.releaseId)).toMatchObject({ status: "REAPPROVAL_REQUIRED" });
-    await check(7);
+    await check(9);
     const attempts = await readAttempts();
-    expect(attempts.filter(a => a.decision === "authorized")).toHaveLength(3);
+    expect(attempts.filter(a => a.decision === "authorized")).toHaveLength(5);
     console.info(JSON.stringify({ warehouse: "succeeded", afterWithdrawal: first, withheldModelInputs: modelInput.length,
       executionCount: await counts(), deliveryReservations: attempts.filter(a => a.decision === "authorized").length,
       acknowledgement: "unknown", cost: "unpriced" }));
