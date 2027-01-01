@@ -6,8 +6,8 @@ import { promisify } from "node:util";
 import { expect, it } from "vitest";
 import { approveRecipient, reserveDisclosure, revokeRecipient } from "../integrations/postgresql/disclosure";
 import { decideSemanticRead } from "../integrations/postgresql/semantic-control";
-import { compareSemanticReviewPackets, exportSemanticDisclosures, exportSemanticRefusalPacket, exportSemanticReviewPacket,
-  verifySemanticDisclosures, verifySemanticReviewPacket } from "../integrations/postgresql/semantic-review-packet";
+import { compareSemanticDisclosures, compareSemanticReviewPackets, exportSemanticDisclosures, exportSemanticRefusalPacket,
+  exportSemanticReviewPacket, verifySemanticDisclosures, verifySemanticReviewPacket } from "../integrations/postgresql/semantic-review-packet";
 import { openSemanticPostgresControl } from "../integrations/postgresql/sqlite-control";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
 import { cancelPostgresRead, observePostgresRead, preparePostgresDispatch } from "../lib/postgresql-control";
@@ -57,7 +57,8 @@ async function packets(file: string) {
     expect(await cancelPostgresRead(owner, requestId)).toMatchObject({ cancellationConfirmed: false });
     const requested = await snapshot();
     expect(await recordPostgresFailure(access, requestId, intent, row.statement_digest, "57014")).toBe(true);
-    return { refused, claimed, disclosures, pending, requested, failed: await snapshot() };
+    const final = await exportSemanticDisclosures(owner, requestId);
+    return { refused, claimed, disclosures, pending, requested, failed: final.review, final };
   } finally { close(); }
 }
 
@@ -108,6 +109,50 @@ it("binds redacted channel decisions to the original owner snapshot and refuses 
     } finally { close(); }
   } finally { await rm(sender, { recursive: true, force: true }); }
 }, 30000);
+
+it("detects rewrites of prior channel events even when both latest decisions and review pins match", async () => {
+  const sender = await mkdtemp(join(tmpdir(), "odap-history-"));
+  try {
+    const { access, owner, requestId, intent, reserve, close } = await claim(join(sender, "private.db"));
+    try {
+      const read = () => exportSemanticDisclosures(owner, requestId);
+      expect(await observePostgresRead(access, requestId, intent, "succeeded")).toBe(true);
+      const empty = await read();
+      expect(await reserve()).toBe("authorized");
+      expect(await reserve()).toBe("unconfirmed");
+      await revokeRecipient(owner, requestId);
+      expect(await reserve()).toBe("denied");
+      const earlier = await read();
+      expect(await reserve()).toBe("denied");
+      const later = await read();
+      const { review, disclosures } = later;
+      const body = JSON.parse(disclosures.json), [first, retry, denied, last] = body.events;
+      for (const [index, events] of [
+        [2, [first, retry, last]],
+        [1, [first, denied, retry, last]],
+        [2, [first, retry, ["cache", "denied", denied[2]], last]],
+        [1, [first, ["direct", "denied", retry[2]], denied, last]],
+        [2, [first, retry, ["direct", "denied", empty.review.digest], last]],
+      ] as const) {
+        // Model two independently pinned but contradictory exports, not a bad file digest.
+        const json = canonicalControlJson({ ...body, events, eventCount: events.length }), digest = await sha256Text(json);
+        expect(await verifySemanticDisclosures(review.json, review.digest, json, digest)).toMatchObject({ consistent: true });
+        expect(await compareSemanticDisclosures(later, { review, disclosures: { json, digest } }))
+          .toEqual({ consistent: false, gaps: ["history.events[" + index + "]"] });
+      }
+      expect(await compareSemanticDisclosures(empty, later)).toMatchObject({ appendedEvents: 4, reservationAdded: true });
+      expect(await compareSemanticDisclosures(earlier, earlier)).toMatchObject({ comparison: "unchanged", appendedEvents: 0 });
+      const result = await compareSemanticDisclosures(earlier, later);
+      expect(result).toMatchObject({ comparison: "compatible", appendedEvents: 1, chronologyVerified: false,
+        before: { eventCount: 3 }, after: { eventCount: 4, delivery: "unconfirmed", authorizationGranted: false } });
+      expect(JSON.stringify(result)).not.toMatch(/sha256|detached-review|google:|T1|value/);
+      expect(await compareSemanticDisclosures(later, earlier))
+        .toEqual({ consistent: false, gaps: ["history.events[3]"] });
+      expect(await compareSemanticDisclosures({ review, disclosures: earlier.disclosures }, { ...later, review: empty.review }))
+        .toEqual({ consistent: false, gaps: ["before.reviewDigest", "after.reviewDigest"] });
+    } finally { close(); }
+  } finally { await rm(sender, { recursive: true, force: true }); }
+});
 
 it("retains an unconfirmed reservation when a later delivery attempt is denied", async () => {
   const sender = await mkdtemp(join(tmpdir(), "odap-reservation-"));
@@ -213,6 +258,27 @@ it("runs the single-file reviewer without a ledger, installed packages or inferr
       channels: { direct: { denied: 0, authorized: 0, unconfirmed: 0 } }, authorizationGranted: false });
     expect(audit.stdout).not.toMatch(/sha256|detached-review|google:|T1|value/);
     await expect(run("disclosures", json, pin)).rejects.toMatchObject({ code: 2, stdout: "" });
+    const finalFiles = ["claim.json", "claim.sha256", "events.json", "events.sha256"].map(name => join(receiver, name));
+    const { review, disclosures } = pair.final;
+    await Promise.all([review.json, review.digest, disclosures.json, disclosures.digest]
+      .map((body, index) => writeFile(finalFiles[index], body)));
+    const initialFiles = [json, pin, later, laterPin];
+    const compared = await run("disclosures-pair", ...initialFiles, ...finalFiles);
+    expect(compared.stderr).toBe("");
+    expect(JSON.parse(compared.stdout)).toMatchObject({ consistent: true, appendedEvents: 0,
+      comparison: "compatible", chronologyVerified: false,
+      before: { eventCount: 0, outcome: "observation-required" },
+      after: { eventCount: 0, outcome: "failed", authorizationGranted: false, providerVerified: false } });
+    expect(compared.stdout).not.toMatch(/sha256|private|detached-review|google:|T1|value/);
+    await expect(run("disclosures-pair", ...finalFiles, ...initialFiles)).rejects.toMatchObject({
+      code: 1, stdout: "", stderr: expect.stringContaining("history.failureReceipt"),
+    });
+    await expect(run("disclosures-pair", ...initialFiles, ...finalFiles.slice(0, 3)))
+      .rejects.toMatchObject({ code: 2, stdout: "" });
+    await writeFile(finalFiles[3], pair.disclosures.digest);
+    await expect(run("disclosures-pair", ...initialFiles, ...finalFiles)).rejects.toMatchObject({
+      code: 1, stdout: "", stderr: expect.stringContaining("after.digest"),
+    });
     await writeFile(json, pair.pending.json);
     await writeFile(pin, pair.pending.digest);
     await expect(run("disclosures", json, pin, later, laterPin)).rejects.toMatchObject({

@@ -47,7 +47,7 @@ async function checkedReview(json: string, expectedDigest: string) {
   if (await sha256Text(json) !== expectedDigest) return reject("digest");
   const summary = { consistent: true, issuerAuthenticated: false, providerVerified: false,
     authorizationGranted: false, claim, dispatch, outcome, lastDecision, delivery, monetaryCost } as const;
-  return { consistent: true as const, packet: p, summary };
+  return { consistent: true as const, packet: p, json, summary };
 }
 
 export async function verifySemanticReviewPacket(json: string, expectedDigest: string) {
@@ -61,6 +61,11 @@ export const maxDisclosureEvents = 48;
 // The two pins are independent inputs. References bind the latest decision and
 // the unique reservation to the claimed packet, not to a delivery receipt.
 export async function verifySemanticDisclosures(reviewJson: string, reviewPin: string, json: string, pin: string) {
+  const checked = await checkedDisclosures(reviewJson, reviewPin, json, pin);
+  return checked.consistent ? checked.summary : checked;
+}
+
+async function checkedDisclosures(reviewJson: string, reviewPin: string, json: string, pin: string) {
   const review = await checkedReview(reviewJson, reviewPin);
   if (!review.consistent) return reject(...review.gaps.map(key => "review." + key));
   const parsed = envelope(json, pin, disclosureProfile, ["profile", "reviewDigest", "eventCount", "events"], 3);
@@ -93,7 +98,8 @@ export async function verifySemanticDisclosures(reviewJson: string, reviewPin: s
   if (last !== review.packet.decisionRef || decision !== review.packet.lastDecision) return reject("decisionRef");
   if (canonicalControlJson(parsed.packet) !== json) return reject("format");
   if (await sha256Text(json) !== pin) return reject("digest");
-  return { ...review.summary, eventCount: events.length, channels, chronologyVerified: false as const };
+  const summary = { ...review.summary, eventCount: events.length, channels, chronologyVerified: false as const };
+  return { consistent: true as const, review, events, summary };
 }
 
 // Caller supplies the order. Two pinned summaries can contradict it, but cannot
@@ -106,6 +112,12 @@ export async function compareSemanticReviewPackets(beforeJson: string, beforePin
     return reject(...(before.consistent ? [] : before.gaps.map(k => "before." + k)),
       ...(after.consistent ? [] : after.gaps.map(k => "after." + k)));
   }
+  return compareReviews(before, after);
+}
+
+type CheckedReview = Extract<Awaited<ReturnType<typeof checkedReview>>, { consistent: true }>;
+
+function compareReviews(before: CheckedReview, after: CheckedReview) {
   const a = before.packet, b = after.packet;
   const gaps = new Set<string>();
   for (const key of required) {
@@ -136,10 +148,31 @@ export async function compareSemanticReviewPackets(beforeJson: string, beforePin
     gaps.add("lastDecision");
   }
   if (gaps.size) return reject(...Array.from(gaps, key => "history." + key));
-  return { consistent: true as const, comparison: beforeJson === afterJson ? "unchanged" : "compatible",
+  return { consistent: true as const, comparison: before.json === after.json ? "unchanged" : "compatible",
     appendedReceipts: receiptChanges, reservationAdded: a.reservationRef === null && b.reservationRef !== null,
     decisionChanged: a.decisionRef !== b.decisionRef,
     chronologyVerified: false as const, before: before.summary, after: after.summary };
+}
+
+type PinnedPacket = { json: string; digest: string };
+type DisclosureSnapshot = { review: PinnedPacket; disclosures: PinnedPacket };
+
+// The latest decision alone cannot reveal a missing intermediate denial. Check
+// both supplied histories, retaining the event references only inside this verifier.
+export async function compareSemanticDisclosures(before: DisclosureSnapshot, after: DisclosureSnapshot) {
+  const check = ({ review, disclosures }: DisclosureSnapshot) =>
+    checkedDisclosures(review.json, review.digest, disclosures.json, disclosures.digest);
+  const [a, b] = await Promise.all([check(before), check(after)]);
+  if (!a.consistent || !b.consistent) {
+    return reject(...(a.consistent ? [] : a.gaps.map(k => "before." + k)),
+      ...(b.consistent ? [] : b.gaps.map(k => "after." + k)));
+  }
+  const history = compareReviews(a.review, b.review);
+  if (!history.consistent) return history;
+  const conflict = a.events.findIndex((event, index) =>
+    index >= b.events.length || canonicalControlJson(event) !== canonicalControlJson(b.events[index]));
+  if (conflict !== -1) return reject("history.events[" + conflict + "]");
+  return { ...history, appendedEvents: b.events.length - a.events.length, before: a.summary, after: b.summary };
 }
 
 export const refusalProfile = "odap.gateway.local.postgresql-semantic-refusal.v1";

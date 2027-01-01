@@ -6,7 +6,7 @@ import { disclosureProfile, maxDisclosureEvents, reviewProfile as profile, verif
   verifySemanticReviewPacket } from "./semantic-packet-verifier";
 
 export { exportSemanticRefusalPacket } from "./semantic-refusal-packet";
-export { compareSemanticReviewPackets, verifySemanticDisclosures, verifySemanticRefusalPacket,
+export { compareSemanticDisclosures, compareSemanticReviewPackets, verifySemanticDisclosures, verifySemanticRefusalPacket,
   verifySemanticReviewPacket } from "./semantic-packet-verifier";
 
 type Snapshot = {
