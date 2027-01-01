@@ -131,7 +131,7 @@ def _extend(export, supplements):
     return merged, None
 
 
-def reconcile(expected, export, *, supplements=()):
+def reconcile(expected, export, *, supplements=(), stages=None):
     if expected is None or export is None:
         return report("conflict", reason="pin")
     unpack(expected, {"requests": REQUEST})
@@ -222,8 +222,9 @@ def reconcile(expected, export, *, supplements=()):
 
     incomplete = orphans or any(r["status"] == "insufficient" for r in results)
     status = "conflict" if conflict else "insufficient" if incomplete else "matched"
-    return report(status, results=results, duplicates={"views": dv, "spans": ds, "queries": dq},
+    base = report(status, results=results, duplicates={"views": dv, "spans": ds, "queries": dq},
                   unexpectedRequests=extra, unexpectedViews=unexpected_views, unlinkedQueries=orphans)
+    return base if stages is None else _check_stages(expected, export, stages, base)
 
 
 def stage_report(status, **details):
@@ -231,25 +232,38 @@ def stage_report(status, **details):
 
 
 def reconcile_stages(args):
-    if (not args.stages or not args.stages_sha256 or args.supplement
-            or args.series_sha256 is not None or args.retain_series):
+    follow = args.follow_stages is not None
+    path = args.follow_stages if follow else args.stages
+    if not path or not args.stages_sha256:
         return stage_report("unsupported", reason="stage_options")
-    expected = load(args.requests, args.requests_sha256)
-    export = load(args.observations, args.observations_sha256)
-    stages = load(args.stages, args.stages_sha256)
-    if stages is None or expected is None or export is None:
+    if follow:
+        if (args.stages is not None or not args.supplement or not args.series_sha256
+                or not args.retain_series):
+            return stage_report("unsupported", reason="stage_options")
+    elif args.supplement or args.series_sha256 is not None or args.retain_series:
+        return stage_report("unsupported", reason="stage_options")
+
+    stages = load(path, args.stages_sha256)
+    if stages is None:
         return stage_report("conflict", reason="pin")
-    base = reconcile(expected, export)
+    require(stages.keys() == {"profile", *SCOPE, "cutoffAt", "requestsSha256",
+                              "observationsSha256", *STAGE_TABLES} and stages["profile"] == STAGES)
+    if (stages["requestsSha256"] != args.requests_sha256
+            or stages["observationsSha256"] != args.observations_sha256):
+        return stage_report("conflict", reason="stage_binding")
+    result = reconcile_files(args, retain_series=args.retain_series, stages=stages)
+    return dict(result, deliveryVerified=False, stageProfile=STAGES)
+
+
+def _check_stages(expected, export, stages, base):
     if base["status"] == "conflict":
         return stage_report("conflict", reason=base.get("reason", "correlation"))
 
-    require(stages.keys() == {"profile", *SCOPE, "cutoffAt", "requestsSha256",
-                              "observationsSha256", *STAGE_TABLES} and stages["profile"] == STAGES)
+    # Only the export horizon advances. Never admit new client events into
+    # the previously pinned sidecar when late history becomes available.
     horizon = (*SCOPE, "cutoffAt")
     validate({key: stages[key] for key in horizon}, horizon)
-    if (select(stages, horizon) != select(expected, horizon)
-            or stages["requestsSha256"] != args.requests_sha256
-            or stages["observationsSha256"] != args.observations_sha256):
+    if select(stages, horizon) != select(expected, horizon):
         return stage_report("conflict", reason="stage_binding")
 
     receivers = {row["requestId"]: row for row in expected["requests"]}
@@ -258,6 +272,8 @@ def reconcile_stages(args):
         require(isinstance(stages[name], list))
         for event in stages[name]:
             validate(event, fields)
+            if any(event[k] > stages["cutoffAt"] for k in fields if k.endswith("At")):
+                return stage_report("conflict", reason="stage_time")
             key = event["requestId"]
             if key not in receivers or name in events[key]:
                 return stage_report("conflict", reason="stage_identity")
@@ -292,9 +308,10 @@ def reconcile_stages(args):
             if query and select(query, IDENTITY) != select(request, IDENTITY):
                 return stage_report("conflict", reason="query_identity")
         times = [request["issuedAt"], generated.get("generatedAt"), admitted.get("acceptedAt"),
-                 query.get("endedAt"), returned.get("returnedAt"), stages["cutoffAt"]]
+                 query.get("endedAt"), returned.get("returnedAt"), export["cutoffAt"]]
         known = [time for time in times if time is not None]
-        if known != sorted(known) or (generated and span and generated["generatedAt"] > span["observedAt"]):
+        if (known != sorted(known) or (query and query["endedAt"] > query["observedAt"])
+                or (generated and span and generated["generatedAt"] > span["observedAt"])):
             return stage_report("conflict", reason="stage_time")
         if returned and query and query["outcome"] != "success":
             return stage_report("conflict", reason="failed_return")
@@ -316,7 +333,7 @@ def reconcile_stages(args):
                         unlinkedQueries=base["unlinkedQueries"])
 
 
-def reconcile_files(args, *, retain_series=None):
+def reconcile_files(args, *, retain_series=None, stages=None):
     require(len(args.supplement) < MAX_BATCHES)
     if (args.supplement or retain_series) and args.series_sha256 is None:
         return report("unsupported", reason="series_pin_required")
@@ -325,7 +342,7 @@ def reconcile_files(args, *, retain_series=None):
     if expected is None or hashlib.sha256(first).hexdigest() != args.observations_sha256:
         return report("conflict", reason="pin")
     if args.series_sha256 is None:
-        return reconcile(expected, _decode(first))
+        return reconcile(expected, _decode(first), stages=stages)
 
     remaining = LIMIT - len(first)
     extras = []
@@ -351,14 +368,16 @@ def reconcile_files(args, *, retain_series=None):
         retained = int(count)
         if retained > len(pins) or series_pin(pins[:retained]) != previous_pin:
             return report("conflict", reason="retained_series")
+        if stages is not None and retained == len(pins):
+            return report("unsupported", reason="stage_options")
 
     initial = _decode(first)
     supplements = [_decode(data) for data in extras]
-    result = reconcile(expected, initial, supplements=supplements)
+    result = reconcile(expected, initial, supplements=supplements, stages=stages)
     result["observationBatches"] = len(pins)
     if retained and result["status"] != "conflict":
         # Re-evaluate at the old cutoff, without reopening any export.
-        prior = reconcile(expected, initial, supplements=supplements[:retained - 1])
+        prior = reconcile(expected, initial, supplements=supplements[:retained - 1], stages=stages)
         if prior["status"] == "conflict":
             return report("conflict", reason="retained_series")
         groups: dict[str, list[int]] = {
@@ -395,6 +414,8 @@ def main():
     parser.add_argument("--observations-sha256", action=Once, required=True)
     parser.add_argument("--stages", action=Once, metavar="FILE",
                         help="correlate generation, admission and client return for a single pair")
+    parser.add_argument("--follow-stages", action=Once, metavar="FILE",
+                        help="check the original stages against a retained series and later exports")
     parser.add_argument("--stages-sha256", action=Once, metavar="SHA256")
     parser.add_argument("--supplement", action="append", default=[], metavar="FILE",
                         help="append a later metadata export in cutoff order (repeatable)")
@@ -404,7 +425,7 @@ def main():
     staged = False
     try:
         args = parser.parse_args()
-        staged = args.stages is not None or args.stages_sha256 is not None
+        staged = args.stages is not None or args.follow_stages is not None or args.stages_sha256 is not None
         result = reconcile_stages(args) if staged else reconcile_files(args, retain_series=args.retain_series)
     except (OSError, ValueError, RecursionError):
         result = (stage_report if staged else report)("unsupported", reason="input")
