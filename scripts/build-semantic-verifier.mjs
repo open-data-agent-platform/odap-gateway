@@ -20,6 +20,7 @@ const result = await build({
   logOverride: { "unsupported-require-call": "error", "unsupported-dynamic-import": "error" },
 });
 const allowed = new Set(["scripts/verify-semantic-packet.ts", "scripts/evidence-input.ts",
+  "lib/postgresql-evidence.ts", "lib/postgresql-metric-compiler.ts", "lib/postgresql-parameter.ts",
   "integrations/postgresql/semantic-packet-verifier.ts", "lib/control-objects.ts", "lib/metadata-json.ts"]);
 if (result.outputFiles.length !== 1 || Object.keys(result.metafile.inputs).some(
   path => !allowed.has(path) && !path.startsWith("node_modules/jsonc-parser/lib/esm/")) ||

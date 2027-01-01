@@ -7,10 +7,12 @@ import { expect, it } from "vitest";
 import { approveRecipient, reserveDisclosure, revokeRecipient } from "../integrations/postgresql/disclosure";
 import { decideSemanticRead } from "../integrations/postgresql/semantic-control";
 import { compareSemanticDisclosures, compareSemanticReviewPackets, exportSemanticDisclosures, exportSemanticRefusalPacket,
-  exportSemanticReviewPacket, verifySemanticDisclosures, verifySemanticReviewPacket } from "../integrations/postgresql/semantic-review-packet";
+  exportSemanticReviewPacket, verifySemanticClaimSource, verifySemanticDisclosures,
+  verifySemanticReviewPacket } from "../integrations/postgresql/semantic-review-packet";
 import { openSemanticPostgresControl } from "../integrations/postgresql/sqlite-control";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
 import { cancelPostgresRead, observePostgresRead, preparePostgresDispatch } from "../lib/postgresql-control";
+import { exportPostgresEvidence } from "../lib/postgresql-evidence-export";
 import { recordPostgresFailure } from "../lib/postgresql-terminal";
 import { review } from "./cards-engine/semantic-cases";
 import { cardWorkspace } from "./fixtures/monthly-cards";
@@ -52,15 +54,60 @@ async function packets(file: string) {
   try {
     // Ledger observations only; the receiver has neither ledger nor provider access.
     const { review: claimed, disclosures } = await exportSemanticDisclosures(owner, requestId);
+    const initialSource = await exportPostgresEvidence(owner, requestId);
     expect(await observePostgresRead(access, requestId, intent, "observation-required")).toBe(true);
     const pending = await snapshot();
     expect(await cancelPostgresRead(owner, requestId)).toMatchObject({ cancellationConfirmed: false });
     const requested = await snapshot();
     expect(await recordPostgresFailure(access, requestId, intent, row.statement_digest, "57014")).toBe(true);
     const final = await exportSemanticDisclosures(owner, requestId);
-    return { refused, claimed, disclosures, pending, requested, failed: final.review, final };
+    const finalSource = await exportPostgresEvidence(owner, requestId);
+    return { refused, claimed, disclosures, pending, requested, failed: final.review, final, initialSource, finalSource };
   } finally { close(); }
 }
+
+const sourceCheck = (review: Snapshot, source: Snapshot) =>
+  verifySemanticClaimSource(review.json, review.digest, source.json, source.digest);
+
+it("checks all claim and receipt references against a separately pinned original export", async () => {
+  const sender = await mkdtemp(join(tmpdir(), "odap-claim-source-"));
+  try {
+    const { claimed, failed, initialSource, finalSource } = await packets(join(sender, "private.db"));
+    expect(await sourceCheck(claimed, initialSource)).toMatchObject({
+      consistent: true, outcome: "observation-required", dispatch: "unknown", monetaryCost: "unpriced" });
+    expect(await sourceCheck(failed, finalSource)).toMatchObject({
+      consistent: true, outcome: "failed", dispatch: "acknowledged", authorizationGranted: false });
+    expect(await sourceCheck(claimed, finalSource)).toMatchObject({
+      consistent: false, gaps: expect.arrayContaining(["source.evidence", "source.outcome", "source.failureReceipt"]) });
+    const original = JSON.parse(failed.json);
+    const other = await packets(join(sender, "different.db"));
+    const mixed = canonicalControlJson({ ...original, evidence: other.finalSource.digest });
+    expect(await sourceCheck({ json: mixed, digest: await sha256Text(mixed) }, other.finalSource))
+      .toMatchObject({ consistent: false, gaps: expect.arrayContaining(["source.intent", "source.pendingReceipt"]) });
+    for (const key of ["request", "release", "contract", "intent", "definition", "action", "evidence",
+      "pendingReceipt", "observationReceipt", "failureReceipt", "cancellationReceipt"]) {
+      const json = canonicalControlJson({ ...original, [key]: await sha256Text("replacement") });
+      const digest = await sha256Text(json);
+      expect(await verifySemanticReviewPacket(json, digest)).toMatchObject({ consistent: true });
+      expect(await sourceCheck({ json, digest }, finalSource)).toEqual({ consistent: false, gaps: ["source." + key] });
+    }
+    const invented = canonicalControlJson({ ...JSON.parse(claimed.json), outcome: "succeeded",
+      dispatch: "acknowledged", observationReceipt: await sha256Text("unobserved") });
+    expect(await sourceCheck({ json: invented, digest: await sha256Text(invented) }, initialSource))
+      .toMatchObject({ consistent: false, gaps: expect.arrayContaining(["source.observationReceipt", "source.outcome"]) });
+    expect(await sourceCheck({ ...failed, digest: claimed.digest }, finalSource))
+      .toEqual({ consistent: false, gaps: ["review.digest"] });
+    for (const digest of ["", initialSource.digest]) {
+      expect(await sourceCheck(failed, { ...finalSource, digest })).toEqual({ consistent: false, gaps: ["source.pin"] });
+    }
+    const data = JSON.parse(finalSource.json);
+    data.receipts.pop();
+    const json = canonicalControlJson(data), digest = await sha256Text(json);
+    const altered = canonicalControlJson({ ...original, evidence: digest });
+    expect(await sourceCheck({ json: altered, digest: await sha256Text(altered) }, { json, digest }))
+      .toEqual({ consistent: false, gaps: ["source.invalid"] });
+  } finally { await rm(sender, { recursive: true, force: true }); }
+});
 
 it("binds redacted channel decisions to the original owner snapshot and refuses partial history", async () => {
   const sender = await mkdtemp(join(tmpdir(), "odap-channels-"));
@@ -77,6 +124,10 @@ it("binds redacted channel decisions to the original owner snapshot and refuses 
       await revokeRecipient(owner, requestId);
       expect(await reserve()).toBe("denied");
       const { review: packet, disclosures } = await read();
+      const corroborated = await sourceCheck(packet, await exportPostgresEvidence(owner, requestId));
+      expect(corroborated).toMatchObject({ consistent: true, outcome: "succeeded", providerVerified: false,
+        deploymentVerified: false, bindingVerified: false, deliveryVerified: false, issuerAuthenticated: false });
+      expect(JSON.stringify(corroborated)).not.toMatch(/sha256|detached-review|google:|T1|value|lastDecision/);
       expect(packet).toEqual(await snapshot());
       const verify = (body: string, pin: string) => verifySemanticDisclosures(packet.json, packet.digest, body, pin);
       const checked = await verify(disclosures.json, disclosures.digest);
@@ -237,6 +288,22 @@ it("runs the single-file reviewer without a ledger, installed packages or inferr
     const run = (...args: string[]) => exec(process.execPath, [outfile, ...args], { cwd: receiver, windowsHide: true,
       env: { NODE_ENV: "test", SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP } });
     const json = join(receiver, "private-packet.json"), pin = join(receiver, "private-pin.sha256");
+    // Run the source comparison on the sender side. The receiver only gets redacted packets.
+    const privateFiles = ["review", "review.pin", "bundle", "bundle.pin"].map(name => join(sender, name));
+    await Promise.all([pair.failed.json, pair.failed.digest, pair.finalSource.json, pair.finalSource.digest]
+      .map((text, i) => writeFile(privateFiles[i], text)));
+    const local = await run("claimed-source", ...privateFiles);
+    expect(local.stderr).toBe("");
+    expect(JSON.parse(local.stdout)).toMatchObject({ consistent: true, outcome: "failed",
+      issuerAuthenticated: false, deliveryVerified: false, authorizationGranted: false });
+    expect(local.stdout).not.toMatch(/sha256|private|detached-review|google:|T1|value/);
+    await expect(run("claimed-source", ...privateFiles.slice(0, -1))).rejects.toMatchObject({ code: 2, stdout: "" });
+    await writeFile(privateFiles[3], pair.initialSource.digest);
+    await expect(run("claimed-source", ...privateFiles)).rejects.toMatchObject({
+      code: 1, stdout: "", stderr: expect.stringMatching(/^\{"consistent":false,"gaps":\["source.pin"\]\}\r?\n$/) });
+    await writeFile(privateFiles[2], Buffer.alloc(262145));
+    await expect(run("claimed-source", ...privateFiles)).rejects.toMatchObject({
+      code: 1, stdout: "", stderr: expect.stringMatching(/^Unreadable or invalid evidence input\r?\n$/) });
     for (const kind of ["claimed", "refused"] as const) {
       await writeFile(json, pair[kind].json);
       await writeFile(pin, pair[kind].digest + "\r\n");
