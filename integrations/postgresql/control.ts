@@ -7,7 +7,7 @@ import { deploymentAdvice } from "./deployment";
 import { verifyPostgresAgent, inspectPostgresAgent, postgresAgentBinding, type PostgresAgentProof, type PostgresAgentOperation } from "../../lib/postgresql-agent";
 import type { D1Database } from "../../lib/d1";
 import { recordPostgresFailure } from "../../lib/postgresql-terminal";
-import { decideSemanticRead, recordUnavailable, type SemanticRequest } from "./semantic-control";
+import { decideSemanticRead, deploymentDrift, recordUnavailable, type SemanticRequest } from "./semantic-control";
 
 export type PostgresConnectionResolver = (tenantId: string, connectionRef: string) => Promise<PostgresHostConfig>;
 
@@ -85,13 +85,23 @@ export async function deliverSemanticPostgresRead(access: ControlAccess, proof: 
   } catch { return denied; }
   try {
     const config = await resolveConfig(actor, row, resolve);
-    const { delivery, deployment } = await checkDeliverySnapshot(config, read, async deployment => ({
-      deployment, delivery: await bounded(reserveDisclosure(actor, proof, request, row, intentId, channel, deployment)),
+    const { delivery, deployment, bindingDigest } = await checkDeliverySnapshot(config, read, async deployment => ({
+      deployment, bindingDigest: request.bindingDigest,
+      delivery: await bounded(reserveDisclosure(actor, proof, request, row, intentId, channel, deployment)),
     }));
     if (delivery !== "authorized") return { delivery };
     let current = sessionCurrent === undefined;
     if (sessionCurrent !== undefined) {
       try { current = await bounded(sessionCurrent()) === true; } catch { current = false; }
+      // Authentication runs outside the relation lock. Do not reuse its old
+      // snapshot after that round trip, even if no observer has reported drift.
+      if (current) {
+        const latest = await checkDeliverySnapshot(config, read, async ref => ref).catch(() => null);
+        if (latest === null || latest !== deployment) {
+          current = false;
+          await bounded(deploymentDrift(actor, row, bindingDigest, latest).run());
+        }
+      }
     }
     if (!await bounded(confirmDisclosure(actor, proof, request, row, intentId, channel, deployment, current))) {
       return denied;
