@@ -108,7 +108,7 @@ const refusalFields = [...refs, "profile", "binding", "reviewedDeployment", "sta
   "dispatch", "outcome", "delivery", "monetaryCost"];
 const reasons = new Set(["INVALID_REQUEST", "TENANT_CHANGED", "PRINCIPAL_CHANGED", "AGENT_CHANGED",
   "GRANT_CHANGED", "PARAMETERS_CHANGED", "BINDING_MISSING", "REAPPROVAL_REQUIRED", "DEPLOYMENT_UNVERIFIED",
-  "BINDING_SUPERSEDED", "BINDING_OR_AUTHORITY_CHANGED"]);
+  "BINDING_SUPERSEDED", "BINDING_OR_AUTHORITY_CHANGED", "ATTEMPT_BUDGET_EXHAUSTED"]);
 
 // A link check for accidentally mixed records, not a substitute for the external pin.
 export function decisionRef(p: Record<string, unknown>) {

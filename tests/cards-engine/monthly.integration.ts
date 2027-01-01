@@ -9,7 +9,7 @@ import { activityRows, cardWorkspace, issuedCards, reportMonth, reportZone } fro
 import { pgAgentOrigin } from "../fixtures/postgresql-agent";
 import { initializePostgresLocalFixture } from "../fixtures/postgresql-local-store";
 import { withCardCluster } from "./disposable";
-import { semanticCases } from "./semantic-cases";
+import { budgetCases, semanticCases } from "./semantic-cases";
 import { deploymentCases } from "./deployment-cases";
 import { disclosureCases } from "./disclosure-cases";
 import { recoveryCases } from "./recovery-cases";
@@ -56,6 +56,13 @@ it("stops old grants at a live deployment, reapproves only activity and never re
   await withCardCluster(async (admin, config, counts, directory) => {
     await seed(admin);
     await deploymentCases(admin, config, counts, directory);
+  });
+});
+
+it("counts only the last available attempt when independent grants compete for it", async () => {
+  await withCardCluster(async (admin, config, counts, directory) => {
+    await seed(admin);
+    await budgetCases(admin, config, counts, directory);
   });
 });
 
