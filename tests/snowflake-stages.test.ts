@@ -3,7 +3,7 @@ import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { at, pair, sha } from "./fixtures/observations";
+import { at, delivery, pair, sha, snowflakePin } from "./fixtures/observations";
 
 const dir = mkdtempSync(join(tmpdir(), "snowflake-stages-"));
 copyFileSync("integrations/snowflake/reconcile.py", join(dir, "reconcile.py"));
@@ -65,6 +65,97 @@ function pinExport(input: Sample) {
   input.stages.observationsSha256 = sha(JSON.stringify(input.observed));
   return input;
 }
+
+function delayedHistory() {
+  const input = sample();
+  const [query] = input.observed.queries.splice(0, 1);
+  const late = delivery(50, { queries: [{ ...query, observedAt: at(49) }] });
+  return { input: pinExport(input), late };
+}
+
+function follow(input: Sample, batches: Sample["observed"][], retained = 1) {
+  const raw = batches.map(batch => JSON.stringify(batch));
+  const files = raw.flatMap((text, index) => {
+    const path = "late-" + index;
+    writeFileSync(join(dir, path), text);
+    return ["--supplement", path];
+  });
+  return ["--follow-stages", "events", "--stages-sha256", sha(JSON.stringify(input.stages)), ...files,
+    "--series-sha256", snowflakePin(input, raw),
+    "--retain-series", String(retained), snowflakePin(input, raw.slice(0, retained - 1))];
+}
+
+describe("late history with the original stage evidence", () => {
+  it("correlates a new match without modifying the initial pair or client receipt", () => {
+    const { input, late } = delayedHistory();
+    expect(run(input, 2).results[0]).toMatchObject({
+      missing: ["query"], clientReturnRecorded: true, resultReturnCorrelated: false,
+    });
+    const result = run(input, 0, follow(input, [late]));
+    expect(result.results[0]).toMatchObject({ recordedOutcome: "success", resultReturnCorrelated: true });
+    expect(result.observationBatches).toBe(2);
+    expect(result.seriesContinuity).toEqual({
+      retainedBatches: 1, appendedBatches: 1, previousStatus: "insufficient",
+      retainedMatches: [1], newMatches: [0], unresolved: [], denied: [],
+    });
+  });
+
+  it("does not count a successful query without a client return as a stage match in either window", () => {
+    const { input, late } = delayedHistory();
+    input.stages.returns.shift();
+    const result = run(input, 2, follow(input, [late, delivery(55)], 2));
+    expect(result.results[0]).toMatchObject({
+      missing: ["client_return"], recordedOutcome: "success", resultReturnCorrelated: false,
+    });
+    expect(result.seriesContinuity).toMatchObject({
+      previousStatus: "insufficient", retainedMatches: [1], newMatches: [], unresolved: [0],
+    });
+  });
+
+  it("distinguishes late failure from delivery and rejects a contradictory receipt", () => {
+    const { input, late } = delayedHistory();
+    late.queries[0].outcome = "fail";
+    expect(run(input, 1, follow(input, [late])).reason).toBe("failed_return");
+    input.stages.returns.shift();
+    late.queries[0].endedAt = at(45);
+    expect(run(input, 0, follow(input, [late])).results[0]).toMatchObject({
+      recordedOutcome: "fail", clientReturnRecorded: false, resultReturnCorrelated: false,
+    });
+  });
+
+  it("never extends the sidecar horizon or accepts return before completion", () => {
+    const { input, late } = delayedHistory();
+    late.queries[0].endedAt = at(43);
+    expect(run(input, 1, follow(input, [late])).reason).toBe("stage_time");
+    input.stages.returns[0].returnedAt = at(45);
+    expect(run(input, 1, follow(input, [late])).reason).toBe("stage_time");
+  });
+
+  it("checks the original stage pin, both series pins and the first observation window", () => {
+    const { input, late } = delayedHistory();
+    const args = follow(input, [late]);
+    for (const [flag, reason] of [["--stages-sha256", "pin"], ["--series-sha256", "series_pin"],
+      ["--retain-series", "retained_series"]]) {
+      const changed = [...args];
+      changed[changed.indexOf(flag) + (flag === "--retain-series" ? 2 : 1)] = sha("replacement");
+      expect(run(input, 1, changed).reason).toBe(reason);
+    }
+    late.queries[0].observedAt = at(40);
+    expect(run(input, 1, follow(input, [late])).reason).toBe("backdated_observation");
+  });
+
+  it("requires an explicit follow-up, new observations and a retained prefix", () => {
+    const { input, late } = delayedHistory();
+    const args = follow(input, [late]);
+    run(input, 3, [...args, "--stages", "events"]);
+    run(input, 3, [...args, "--follow-stages", "events"]);
+    run(input, 3, args.slice(0, -3));
+    run(input, 3, args.filter((_, i) => i !== 2 && i !== 3));
+    run(input, 3, args.filter((_, i) => i !== 6 && i !== 7));
+    run(input, 3, follow(input, []));
+    run(input, 3, follow(input, [late], 2));
+  });
+});
 
 describe("offline Snowflake stage correlation", () => {
   it("links out-of-order records by receiver, including a return captured before the history export", () => {
@@ -158,6 +249,11 @@ describe("offline Snowflake stage correlation", () => {
     future: ({ stages }) => { stages.returns[0].returnedAt = at(41); },
     history: input => {
       input.observed.queries[0].principalId = "other";
+      pinExport(input);
+    },
+    timeWithoutSpan: input => {
+      input.observed.spans.shift();
+      input.observed.queries[0].observedAt = at(9);
       pinExport(input);
     },
     reuseWithoutSpans: input => {

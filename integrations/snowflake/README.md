@@ -111,7 +111,8 @@ in that order, up to the cutoff. Generation must not postdate the SQL
 span observation. History **capture** can occur after client return.
 This mode supports at most one event per stage per request. Duplicates,
 cross-request job reuse and contradictory records are conflicts even when
-other stages are missing. Do not combine with series or supplement options.
+other stages are missing. Do not combine `--stages` with series or supplement
+options. For late history, use [the follow-up check](#follow-up-with-the-original-stages).
 
 ```sh
 python3 -I -B -S integrations/snowflake/reconcile.py requests.json observations.json \
@@ -215,6 +216,33 @@ Run the shared cases with `npx vitest run --dir tests tests/snowflake-reconcilia
 
 For independently registered Snowflake and Trino requests, use
 [paired observation coverage](../observations/README.md) to check both series together.
+
+### Follow up with the original stages
+
+When the client recorded a return but query history was missing at the first
+cutoff, keep the original three files and their trusted pins. To check a new
+delivery against that same receipt, use `--follow-stages` **instead of** `--stages`:
+
+```sh
+python3 -I -B -S integrations/snowflake/reconcile.py requests.json observations.json \
+  --requests-sha256 "$REQUESTS_SHA256" --observations-sha256 "$OBSERVATIONS_SHA256" \
+  --follow-stages stages.json --stages-sha256 "$STAGES_SHA256" \
+  --supplement late-1.json --series-sha256 "$SERIES_SHA256" \
+  --retain-series 1 "$PRIOR_SERIES_SHA256"
+```
+
+Here the prior series contains only the first export; the current series
+contains both. Use the frame above for each. The series pins do **not**
+cover the stages file: supply its separately retained original pin, not
+a fresh digest of a replacement file. At least one export must follow
+the retained prefix. Only the export cutoff advances; generation, admission
+and client return must still fall within the original window.
+
+Both sides of `seriesContinuity` now require the stage checks. A late
+success can corroborate an earlier return only if the job and identity
+agree and the query ended by the return time. A success with no receipt
+stays unresolved. A failed query can match without a return but contradicts
+a positive receipt. No match verifies downstream delivery or cost.
 
 To reproduce the synthetic checks from a checkout with test dependencies
 installed, run `npx vitest run tests/snowflake-reconciliation.test.ts tests/snowflake-stages.test.ts`.
