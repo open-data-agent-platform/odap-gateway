@@ -3,14 +3,79 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { approveRecipient, confirmDisclosure, reserveDisclosure, revokeRecipient } from "../integrations/postgresql/disclosure";
+import { reconcileSemanticPostgresRead } from "../integrations/postgresql/reconciliation";
 import { exportSemanticReviewPacket, verifySemanticReviewPacket } from "../integrations/postgresql/semantic-review-packet";
 import { decideSemanticRead } from "../integrations/postgresql/semantic-control";
 import { openSemanticPostgresControl } from "../integrations/postgresql/sqlite-control";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
-import { observePostgresRead, preparePostgresDispatch } from "../lib/postgresql-control";
+import { cancelPostgresRead, observePostgresRead, PostgresControlDenied, preparePostgresDispatch } from "../lib/postgresql-control";
 import { review } from "./cards-engine/semantic-cases";
 import { cardWorkspace } from "./fixtures/monthly-cards";
 import { initializeSemanticFixture } from "./fixtures/postgresql-local-store";
+
+it("requires a matching cancellation request, pending receipt and audit event for status inspection", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "odap-cancel-"));
+  const file = join(directory, "isolated.db");
+  initializeSemanticFixture(file);
+  const store = openSemanticPostgresControl(file);
+  try {
+    const { active } = await cardWorkspace(store.db);
+    const pin = await sha256Text("synthetic:cancel");
+    await store.db.prepare(`INSERT INTO pg_semantic_deployments
+      (tenant_id,target,source_id,deployment_ref) VALUES('T1',?,?,?)`)
+      .bind(active.source.table, active.sourceId, pin).run();
+    const terms = await review(active, pin);
+    const grant = await active.grant("synthetic-cancel");
+    const { access, proof, requestId } = await grant.verify();
+    await approveRecipient(active.owner, requestId, active.reader.principalId, terms.bindingDigest);
+    const { row } = await preparePostgresDispatch(access, requestId, proof);
+    const intent = crypto.randomUUID();
+    const request = {
+      tenantId: "T1", principalId: active.reader.principalId, agentId: active.agentId, ...terms,
+      releaseId: active.releaseId, action: active.action, contractId: grant.contractId,
+    };
+    expect(await decideSemanticRead(access, row, proof, request, intent, pin)).toBe("CLAIMED");
+    const inspector = await grant.inspect();
+    const inspect = () => reconcileSemanticPostgresRead(inspector.access, inspector.proof, requestId, intent);
+    const cancellation = await cancelPostgresRead(active.reader, requestId);
+    const pending = await inspect();
+    expect(pending).toEqual({ requestId, intentId: intent, claim: "confirmed", dispatch: "unknown",
+      outcome: "observation-required", cancellationRequestedAt: expect.any(String), cancellationConfirmed: false,
+      receiptIds: ["pg-pending-" + intent, cancellation.receiptId], lastDecision: null,
+      delivery: "not-released", monetaryCost: "unpriced" });
+    expect(await cancelPostgresRead(active.owner, requestId)).toEqual(cancellation);
+    expect(await inspect()).toEqual(pending);
+
+    // Simulate incomplete snapshots on this connection only; keep the immutable ledger intact.
+    for (const [name, select] of [
+      ["evidence_receipts", "SELECT * FROM main.evidence_receipts WHERE id NOT LIKE 'pg-cancel-%'"],
+      ["evidence_receipts", `SELECT tenant_id,id,release_id,contract_id,created_by,created_at,
+        CASE WHEN id LIKE 'pg-cancel-%' THEN json_set(payload,'$.outcome','cancelled') ELSE payload END AS payload
+        FROM main.evidence_receipts`],
+      ["postgresql_cancellation_requests", "SELECT * FROM main.postgresql_cancellation_requests WHERE 0"],
+      ["postgresql_cancellation_requests", `SELECT tenant_id,request_id,intent_id,'other' AS requested_by,requested_at
+        FROM main.postgresql_cancellation_requests`],
+      ["control_object_events", "SELECT * FROM main.control_object_events WHERE object_id NOT LIKE 'pg-cancel-%'"],
+      ["control_object_events", `SELECT * FROM main.control_object_events UNION ALL
+        SELECT * FROM main.control_object_events WHERE object_id LIKE 'pg-cancel-%'`],
+    ]) {
+      await store.db.prepare(`CREATE TEMP VIEW ${name} AS ${select}`).run();
+      await expect(inspect()).rejects.toThrow(PostgresControlDenied);
+      await store.db.prepare(`DROP VIEW temp.${name}`).run();
+    }
+    expect(await inspect()).toEqual(pending);
+    // A late success is a separate fact, not permission to release a result after cancellation.
+    expect(await observePostgresRead(access, requestId, intent, "succeeded")).toBe(true);
+    for (const channel of ["direct", "cache", "retry"] as const) {
+      expect(await reserveDisclosure(access, proof, request, row, intent, channel, pin)).toBe("denied");
+    }
+    expect(await inspect()).toEqual({ ...pending, outcome: "succeeded", dispatch: "acknowledged", lastDecision: "denied",
+      receiptIds: ["pg-pending-" + intent, "pg-observed-" + intent, cancellation.receiptId] });
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 it("requires a matching reservation and current recipient at the last disclosure check", async () => {
   const directory = mkdtempSync(join(tmpdir(), "odap-disclosure-"));
