@@ -186,6 +186,33 @@ with `before.` or `after.` identify the individual packet; `history.` marks a
 conflict between two individually consistent snapshots. Do not compare a
 refusal with a claim using this mode.
 
+### Private check against the original PostgreSQL export
+
+Before sharing a claimed packet, an authorized reviewer can check its
+references against the original `exportPostgresEvidence` bundle. Keep
+that bundle inside the trusted environment: it contains internal metadata.
+Use the exact export from the same snapshot, not a later observation of
+the same request. Retain the two digests independently. Do not take the
+expected bundle digest from the packet under review.
+
+```sh
+node verify-semantic-packet.cjs claimed-source review.json review.sha256 private-bundle.json bundle.sha256
+```
+
+The command verifies both pins and checks the original bundle (up to
+256 KiB) with the local PostgreSQL verifier. It recomputes the scoped
+references for the request, release, contract, intent and receipts, and
+compares the definition, action, outcome and bundle digest. A changed
+field such as `source.observationReceipt` is reported by name, not value.
+`review.` gaps refer to the packet itself. A missing or wrong source pin
+is not permission to fall back to packet-only review.
+
+A match means the supplied records agree, not that the original source
+is authentic or complete. The bundle does not independently establish
+the intended scope, semantic binding, live deployment, authorization,
+delivery or price. Check those separately. Never send the private bundle
+or its contents with the redacted handoff.
+
 ### Reviewing direct, cache and retry decisions
 
 For channel evidence the owner can call

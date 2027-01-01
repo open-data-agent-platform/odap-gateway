@@ -23,6 +23,7 @@ it("builds the Node host with declarations and loads it outside the TypeScript t
       assert.equal(typeof entry('reconciliation').reconcileSemanticPostgresRead, 'function');
       assert.equal(typeof entry('semantic-review-packet').exportSemanticReviewPacket, 'function');
       assert.equal(typeof entry('semantic-review-packet').verifySemanticReviewPacket, 'function');
+      assert.equal(typeof entry('semantic-review-packet').verifySemanticClaimSource, 'function');
       assert.equal(typeof entry('semantic-review-packet').exportSemanticDisclosures, 'function');
       assert.equal(typeof entry('semantic-review-packet').verifySemanticDisclosures, 'function');
       assert.equal(typeof entry('semantic-review-packet').compareSemanticDisclosures, 'function');

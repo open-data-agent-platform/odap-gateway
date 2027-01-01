@@ -1,5 +1,6 @@
 import { canonicalControlJson, sha256Text } from "../../lib/control-objects";
 import { parseMetadataJson } from "../../lib/metadata-json";
+import { postgresEvidenceMaxBytes, verifyPostgresEvidence } from "../../lib/postgresql-evidence";
 
 export const reviewProfile = "odap.gateway.local.postgresql-semantic-review.v1";
 const required = ["request", "release", "contract", "intent", "definition", "action", "binding",
@@ -53,6 +54,46 @@ async function checkedReview(json: string, expectedDigest: string) {
 export async function verifySemanticReviewPacket(json: string, expectedDigest: string) {
   const review = await checkedReview(json, expectedDigest);
   return review.consistent ? review.summary : review;
+}
+
+// Only use with the original bundle after verifyPostgresEvidence has checked it.
+export function claimReferences(source: { tenantId: string; intentId: string; receipts: { id: string }[] }) {
+  const ref = (kind: string, value: unknown) =>
+    sha256Text(canonicalControlJson([reviewProfile, source.tenantId, source.intentId, kind, value]));
+  const receipt = (kind: "pending" | "observed" | "failed" | "cancel") => {
+    const row = source.receipts.find(r => r.id === "pg-" + kind + "-" + source.intentId);
+    return row ? ref("receipt", row) : null;
+  };
+  return { ref, receipt };
+}
+
+// Private reconciliation only. The original export has no semantic deployment
+// or disclosure journal, so those claims cannot be corroborated here.
+export async function verifySemanticClaimSource(reviewJson: string, reviewPin: string, json: string, pin: string) {
+  const review = await checkedReview(reviewJson, reviewPin);
+  if (!review.consistent) return reject(...review.gaps.map(key => "review." + key));
+  if (typeof json !== "string" || json.length > postgresEvidenceMaxBytes ||
+      new TextEncoder().encode(json).length > postgresEvidenceMaxBytes) return reject("source.invalid");
+  if (!digest(pin) || await sha256Text(json) !== pin) return reject("source.pin");
+  try {
+    const raw = JSON.parse(json);
+    const { tenantId, requestId, intentId } = raw;
+    const verified = await verifyPostgresEvidence(json, { tenantId, requestId, intentId }, pin);
+    const { ref, receipt } = claimReferences(raw);
+    const expected = {
+      evidence: verified.digest, request: await ref("request", requestId), intent: await ref("intent", intentId),
+      contract: await ref("contract", raw.contract.id), release: await ref("release", raw.release.id),
+      definition: raw.release.definitionDigest, action: raw.contract.actionDigest, outcome: verified.state,
+      pendingReceipt: await receipt("pending"), observationReceipt: await receipt("observed"),
+      failureReceipt: await receipt("failed"), cancellationReceipt: await receipt("cancel"),
+    };
+    const gaps = Object.entries(expected).filter(([key, value]) => review.packet[key] !== value);
+    if (gaps.length) return reject(...gaps.map(([key]) => "source." + key));
+    const { claim, dispatch, outcome, monetaryCost } = review.summary;
+    return { consistent: true as const, claim, dispatch, outcome, monetaryCost,
+      issuerAuthenticated: false, agentSignatureVerified: false, providerVerified: false, authorizationGranted: false,
+      deploymentVerified: false, bindingVerified: false, deliveryVerified: false };
+  } catch { return reject("source.invalid"); }
 }
 
 export const disclosureProfile = "odap.gateway.local.postgresql-disclosures.v1";

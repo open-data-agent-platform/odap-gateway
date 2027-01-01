@@ -2,11 +2,12 @@ import { canonicalControlJson, sha256Text } from "../../lib/control-objects";
 import type { ControlAccess } from "../../lib/control-storage";
 import { exportPostgresEvidence } from "../../lib/postgresql-evidence-export";
 import type { DisclosureDecision } from "./disclosure";
-import { disclosureProfile, maxDisclosureEvents, reviewProfile as profile, verifySemanticDisclosures,
+import { claimReferences, disclosureProfile, maxDisclosureEvents, reviewProfile as profile, verifySemanticDisclosures,
   verifySemanticReviewPacket } from "./semantic-packet-verifier";
 
 export { exportSemanticRefusalPacket } from "./semantic-refusal-packet";
-export { compareSemanticDisclosures, compareSemanticReviewPackets, verifySemanticDisclosures, verifySemanticRefusalPacket,
+export { compareSemanticDisclosures, compareSemanticReviewPackets, verifySemanticClaimSource,
+  verifySemanticDisclosures, verifySemanticRefusalPacket,
   verifySemanticReviewPacket } from "./semantic-packet-verifier";
 
 type Snapshot = {
@@ -62,11 +63,7 @@ async function snapshot(access: ControlAccess, requestId: string, includeEvents:
       raw.source.id, raw.source.target, raw.release.definitionDigest, raw.contract.actionDigest, raw.receipts.length)
     .first<Snapshot>();
   if (!row || await sha256Text(row.payload) !== row.binding) throw new Error("Semantic evidence unavailable");
-  const ref = (kind: string, value: unknown) => sha256Text(canonicalControlJson([profile, scope.tenantId, raw.intentId, kind, value]));
-  const receipt = (kind: string) => {
-    const record = raw.receipts.find((v: { id: string }) => v.id === "pg-" + kind + "-" + raw.intentId);
-    return record ? ref("receipt", record) : null;
-  };
+  const { ref, receipt } = claimReferences(raw);
   const outcome = raw.failure ? "failed" : raw.observation?.outcome ?? "observation-required";
   const json = canonicalControlJson({
     profile, request: await ref("request", requestId), release: await ref("release", raw.release.id),
