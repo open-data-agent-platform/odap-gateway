@@ -29,6 +29,7 @@ it("builds the Node host with declarations and loads it outside the TypeScript t
       assert.equal(typeof entry('semantic-review-packet').compareSemanticDisclosures, 'function');
       const dbt = name => require(path.join(process.argv[1], 'integrations/dbt', name + '.js'));
       assert.equal(typeof dbt('postgres-impact').forecastPostgresImpact, 'function');
+      assert.equal(typeof dbt('postgres-follow-up').trackPostgresImpact, 'function');
       assert.equal(typeof dbt('postgres-candidate').proposeDbtPostgresCandidate, 'function');
       assert.equal(typeof dbt('postgres-candidate').reconcileDbtPostgresDeployment, 'function');
       assert.equal(typeof entry('sqlite-control').openNvidiaPostgresControl, 'function');

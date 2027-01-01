@@ -272,12 +272,32 @@ export async function listPostgresApprovalQueue(access: ControlAccess, origin: s
 
 export async function listUnclaimedPostgresGrants(access: ControlAccess, origin: string, input: unknown, releaseId?: string) {
   const after = queueCursor(input, "afterRequestId");
+  return readUnclaimedGrants(access, origin, after, releaseId);
+}
+
+type GrantRelease = { releaseId: string; sourceRevision: string; definitionDigest: string };
+export const postgresImpactGrantLimit = 1000;
+
+// Host-only: cut the cohort at one statement, including the viewer and the
+// reviewed release. Never hand a truncated list to a forecast or follow-up.
+export async function snapshotPostgresGrants(access: ControlAccess, origin: string, release: GrantRelease) {
+  postgresControlId(release.releaseId);
+  const page = await readUnclaimedGrants(access, origin, "", release.releaseId, release);
+  return page.nextAfterRequestId ? null : page.grants;
+}
+
+async function readUnclaimedGrants(access: ControlAccess, origin: string, after: string,
+  releaseId?: string, pin?: GrantRelease) {
   if (releaseId !== undefined) postgresControlId(releaseId);
+  const limit = pin ? postgresImpactGrantLimit : queuePageSize;
   // An owner can stop an outstanding grant even when the requester or source
-  // is temporarily inactive. Do not use the dispatch view or reserve capacity.
+  // is temporarily inactive. Only forecasts require a currently available release.
   const result = await access.db.prepare(`WITH viewer AS (
-    SELECT tenant_id,principal_id FROM control_memberships
+    SELECT tenant_id,principal_id FROM control_memberships m
     WHERE tenant_id=? AND principal_id=? AND active=1 AND role='owner'
+      AND (?=0 OR EXISTS(SELECT 1 FROM postgresql_available_releases r
+        WHERE r.tenant_id=m.tenant_id AND r.owner_id=m.principal_id AND r.release_id=?
+          AND r.id=? AND r.definition_digest=?))
   ), outstanding AS (
     SELECT a.request_id AS requestId,a.contract_id AS contractId,
       CASE WHEN a.delegation_id IS NULL THEN 'session' ELSE 'agent' END AS mode,
@@ -299,16 +319,17 @@ export async function listUnclaimedPostgresGrants(access: ControlAccess, origin:
     ORDER BY a.request_id LIMIT ?
   )
   SELECT outstanding.* FROM viewer LEFT JOIN outstanding ON 1 ORDER BY outstanding.requestId`)
-    .bind(access.tenantId, access.principalId, after, releaseId ?? null, releaseId ?? null, origin, queuePageSize + 1)
+    .bind(access.tenantId, access.principalId, pin ? 1 : 0, releaseId ?? null,
+      pin?.sourceRevision ?? null, pin?.definitionDigest ?? null, after, releaseId ?? null, releaseId ?? null, origin, limit + 1)
     .all<{ requestId: string | null; contractId: string; mode: "session" | "agent"; expiresAt: string }>();
   const rows = queueRows(result, "requestId");
-  const grants = rows.slice(0, queuePageSize).map(({ requestId, contractId, mode, expiresAt }) => {
+  const grants = rows.slice(0, limit).map(({ requestId, contractId, mode, expiresAt }) => {
     postgresControlId(requestId);
     postgresControlId(contractId);
     if (!isControlTimestamp(expiresAt)) throw new PostgresControlDenied();
     return { requestId, contractId, mode, expiresAt };
   });
-  return { grants, nextAfterRequestId: rows.length > queuePageSize ? grants[queuePageSize - 1].requestId : null };
+  return { grants, nextAfterRequestId: rows.length > limit ? grants[limit - 1].requestId : null };
 }
 
 async function listPostgresDenials(access: ControlAccess, input: unknown) {

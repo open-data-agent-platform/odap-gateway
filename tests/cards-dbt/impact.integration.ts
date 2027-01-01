@@ -1,10 +1,13 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { beforeAll, expect, it } from "vitest";
+import { beforeAll, expect, it, vi } from "vitest";
+import * as control from "../../lib/postgresql-control";
 import { compareDbtField } from "../../integrations/dbt/field-impact";
 import { forecastPostgresImpact, summarizeImpact } from "../../integrations/dbt/postgres-impact";
 import { proposeDbtPostgresCandidate } from "../../integrations/dbt/postgres-candidate";
+import { recordUnavailable } from "../../integrations/postgresql/semantic-control";
 import { canonicalControlJson, sha256Text } from "../../lib/control-objects";
+import { retireSemanticRelease } from "../../lib/semantic-candidate-storage";
 import { approvePostgresRevision, claimPostgresRead, inspectPostgresRead, inspectPostgresRevision,
   listUnclaimedPostgresGrants, PostgresControlDenied, preparePostgresDispatch, previewPostgresRead,
   promotePostgresRevision, reviewPostgresRevision, stopPostgresRead, validatePostgresRevision } from "../../lib/postgresql-control";
@@ -60,14 +63,206 @@ it("traces only outstanding approvals, with distinct tasks and caches, without c
     console.info(JSON.stringify({ prior, after: await counts(), summary }));
   }));
 
+it("freezes scoped prelabels and counts only later decisions for the original grants", () =>
+  withStore(async ({ active, issued }) => {
+    const a = await context(active, activity), b = await context(issued, issuance);
+    expect((await a.track()).followUp).toBeNull();
+    const grant = await active.grant("tracked"), control = await issued.grant("control");
+    const unknown = await impactContext(active, activity, before, "{}");
+    expect((await unknown.track()).followUp).toBeNull();
+    const label = { tenantId: "T1", releaseId: active.releaseId, requestId: grant.requestId,
+      contractId: grant.contractId, expected: "unchanged" as const };
+    for (const invalid of [{ tenantId: "T2" }, { releaseId: issued.releaseId }, { requestId: control.requestId },
+      { contractId: control.contractId }]) {
+      await expect(a.track([{ ...label, ...invalid }])).rejects.toThrow(PostgresControlDenied);
+    }
+    await expect(a.track([label, label])).rejects.toThrow(PostgresControlDenied);
+    const missed = await b.track([{ ...label, releaseId: issued.releaseId, requestId: control.requestId,
+      contractId: control.contractId, expected: "affected" }]);
+    expect(await missed.followUp?.(issued.owner)).toMatchObject({
+      prediction: "unchanged", prelabels: { affected: 1, missedByForecast: 1, extraFlags: 0 } });
+    expect(await (await b.track()).followUp?.(issued.owner)).toMatchObject({
+      prelabels: { affected: 0, unchanged: 0, unlabeled: 1, missedByForecast: 0 } });
+
+    const deny = (id: string) => recordUnavailable(active.reader, id);
+    await deny(grant.requestId);
+    const { forecast, followUp } = await a.track([label]);
+    if (!followUp) throw new Error("Missing cohort");
+    label.requestId = control.requestId;
+    forecast.grants.length = 0;
+    await deny((await active.grant("later")).requestId);
+    expect(await followUp(active.owner)).toMatchObject({ grants: 1, unobserved: 1, otherDenials: 0 });
+    await deny(grant.requestId);
+    await deny(grant.requestId);
+    const report = await followUp(active.owner);
+    expect(report).toEqual({ phase: "follow-up", prediction: "affected", grants: 1, bound: 0,
+      checked: 0, claimed: 0, reapprovalRequired: 0, paused: 0, otherDenials: 1, unobserved: 0,
+      authorizationGranted: false, prelabels: { affected: 0, unchanged: 1, unlabeled: 0,
+        missedByForecast: 0, extraFlags: 1, reapprovalOnUnchanged: 0, unresolvedUnchanged: 1 } });
+    expect(JSON.stringify(report)).not.toMatch(/tracked|T1|active-|google:|sha256/);
+    // Synthetic ledger event, not evidence of a real change or its cause.
+    await pgRun(active.owner.db, `INSERT INTO pg_semantic_decisions(tenant_id,request_id,stage,reason)
+      VALUES('T1',?,'preflight','REAPPROVAL_REQUIRED')`, [grant.requestId]);
+    expect(await followUp(active.owner)).toMatchObject({ reapprovalRequired: 1, otherDenials: 1,
+      prelabels: { extraFlags: 1, reapprovalOnUnchanged: 1, unresolvedUnchanged: 0 } });
+    for (const caller of [active.reader, issued.owner, { ...active.owner, tenantId: "T2" }])
+      await expect(followUp(caller)).rejects.toThrow(PostgresControlDenied);
+    await pgRun(active.owner.db, "UPDATE control_memberships SET active=0 WHERE tenant_id='T1' AND principal_id=?",
+      [active.owner.principalId]);
+    await expect(followUp(active.owner)).rejects.toThrow(PostgresControlDenied);
+  }, true));
+
 it("does not truncate the owner queue at 25, and keeps cache dependencies without grants", () =>
   withStore(async ({ active }) => {
     const a = await context(active, activity);
     expect(await a.report()).toMatchObject({ grants: [], caches: ["active-cache"] });
     for (let i = 0; i < 26; i++) await active.grant("pending-" + (100 + i));
+    const first = await listUnclaimedPostgresGrants(active.owner, pgAgentOrigin, {});
+    expect(first.grants).toHaveLength(25);
+    expect(first.nextAfterRequestId).toBe("pending-124");
+    expect(await listUnclaimedPostgresGrants(active.owner, pgAgentOrigin, { afterRequestId: first.nextAfterRequestId }))
+      .toMatchObject({ grants: [{ requestId: "pending-125" }], nextAfterRequestId: null });
     const report = await a.report();
     if (report.status === "unknown") throw new Error(report.reason);
     expect(report.grants.map(g => g.requestId)).toEqual(Array.from({ length: 26 }, (_, i) => "pending-" + (100 + i)));
+  }));
+
+// Interleave a real control change after compilation, without a timing-dependent sleep.
+async function duringPreview<T>(change: () => Promise<void>, run: () => Promise<T>) {
+  const preview = control.previewPostgresRead;
+  const spy = vi.spyOn(control, "previewPostgresRead").mockImplementationOnce(async (...args) => {
+    const result = await preview(...args);
+    await change();
+    return result;
+  });
+  try { return await run(); }
+  finally { spy.mockRestore(); }
+}
+
+it("captures grants after mapping validation, not the page seen before a stop and replacement", () =>
+  withStore(async ({ active }) => {
+    const a = await context(active, activity);
+    await active.grant("before");
+    const report = await duringPreview(async () => {
+      await stopPostgresRead(active.reader, "before");
+      await active.grant("after");
+    }, a.report);
+    expect(report).toMatchObject({ status: "affected", grants: [{ requestId: "after" }] });
+  }));
+
+it("does not disclose a cohort to an owner disabled during analysis", () =>
+  withStore(async ({ active }) => {
+    const a = await context(active, activity);
+    await active.grant("private");
+    await expect(duringPreview(async () => {
+      await pgRun(active.owner.db, "UPDATE control_memberships SET active=0 WHERE tenant_id='T1' AND principal_id=?",
+        [active.owner.principalId]);
+    }, a.report)).rejects.toThrow(PostgresControlDenied);
+  }));
+
+it("does not report an empty cohort if the reviewed release retires during analysis", () =>
+  withStore(async ({ active }) => {
+    const a = await context(active, activity);
+    await expect(duringPreview(async () => {
+      await retireSemanticRelease(active.owner, active.releaseId, "synthetic retirement");
+    }, a.report)).rejects.toThrow(PostgresControlDenied);
+    expect((await a.report()).reason).toBe("RELEASE_UNVERIFIED");
+  }));
+
+it("pins the host inventory and review before the first async check", () =>
+  withStore(async ({ active }) => {
+    const field = structuredClone(activity), a = await context(active, field);
+    const pending = a.report();
+    field.inputColumn = "different";
+    a.inventory.tasks.push("extra-task");
+    a.binding.inventoryPin.digest = "different";
+    a.binding.reviewDigest = "different";
+    expect(await pending).toMatchObject({ status: "affected", tasks: ["active-task"] });
+  }));
+
+it("does not count a substituted task, dropped cache or renamed inventory on the same release", () =>
+  withStore(async ({ active }) => {
+    await active.grant("private-grant");
+    const { binding, inventory } = await context(active, activity);
+    for (const change of [{ tasks: ["replacement"] }, { caches: [] }, { snapshotRef: "other" },
+      { tasks: new Array<string>(1) }]) {
+      const report = await forecastPostgresImpact(active.owner, binding, activity,
+        { ...inventory, ...change }, before, proposed);
+      expect(summarizeImpact(report)).toMatchObject({
+        status: "unknown", reason: "INVENTORY_UNVERIFIED", owner: "application-owner", counts: null });
+      expect(report).not.toHaveProperty("grants");
+    }
+  }));
+
+it("distinguishes an explicitly reviewed empty inventory from an unpinned or expired one", () =>
+  withStore(async ({ active }) => {
+    const { binding, inventory } = await context(active, activity);
+    const empty = { ...inventory, tasks: [], caches: [] };
+    const { inventoryPin, ...scope } = binding;
+    const digest = await sha256Text(canonicalControlJson(empty));
+    const now = Date.now();
+    const valid = { ...inventoryPin, digest, observedAtMs: now };
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const report = (pin?: typeof valid) => forecastPostgresImpact(active.owner,
+        { ...scope, inventoryPin: pin }, activity, empty, before, proposed);
+      expect(summarizeImpact(await report(valid)).counts).toEqual({ unclaimed: 0, tasks: 0, caches: 0 });
+      for (const pin of [undefined, { ...valid, observedAtMs: now + 1 },
+        { ...valid, observedAtMs: now - 1, expiresAtMs: now }, { ...valid, expiresAtMs: Infinity }]) {
+        expect(summarizeImpact(await report(pin))).toMatchObject({
+          status: "unknown", reason: "INVENTORY_UNVERIFIED", counts: null });
+      }
+      const partial = { ...empty, partial: true };
+      const partialPin = { ...valid, digest: await sha256Text(canonicalControlJson(partial)) };
+      expect((await forecastPostgresImpact(active.owner, { ...scope, inventoryPin: partialPin },
+        activity, partial, before, proposed)).reason).toBe("INVENTORY_UNVERIFIED");
+    } finally { clock.mockRestore(); }
+  }));
+
+it("withholds the cohort and follow-up when the inventory expires during the grant read", () =>
+  withStore(async ({ active }) => {
+    await active.grant("private-grant");
+    const a = await context(active, activity);
+    const { observedAtMs, expiresAtMs } = a.binding.inventoryPin;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(observedAtMs);
+    const read = control.snapshotPostgresGrants;
+    const spy = vi.spyOn(control, "snapshotPostgresGrants").mockImplementationOnce(async (...args) => {
+      const grants = await read(...args);
+      clock.mockReturnValue(expiresAtMs);
+      return grants;
+    });
+    try {
+      const { forecast, followUp } = await a.track();
+      expect(spy).toHaveBeenCalledOnce();
+      expect(summarizeImpact(forecast)).toMatchObject({
+        status: "unknown", reason: "INVENTORY_UNVERIFIED", counts: null });
+      expect(forecast).not.toHaveProperty("grants");
+      expect(followUp).toBeNull();
+    } finally {
+      spy.mockRestore();
+      clock.mockRestore();
+    }
+  }, true));
+
+it("reports unknown instead of sampling or counting a partial cohort beyond the tracking limit", () =>
+  withStore(async ({ active }) => {
+    const { db, principalId } = active.owner, a = await context(active, activity);
+    await active.grant("seed");
+    await pgRun(db, `INSERT INTO postgresql_read_requests
+      (tenant_id,id,requester_id,release_id,source_id,action_json,action_digest,statement_digest)
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<999)
+      SELECT tenant_id,'batch-'||i,requester_id,release_id,source_id,action_json,action_digest,statement_digest
+      FROM postgresql_read_requests CROSS JOIN n WHERE tenant_id='T1' AND id='seed'`, []);
+    await pgRun(db, `INSERT INTO postgresql_read_approvals(tenant_id,request_id,contract_id,approved_by)
+      SELECT tenant_id,id,'contract-'||id,? FROM postgresql_read_requests WHERE tenant_id='T1' AND id LIKE 'batch-%'`,
+      [principalId]);
+    expect(summarizeImpact(await a.report()).counts?.unclaimed).toBe(1000);
+    await active.grant("overflow");
+    const { forecast, followUp } = await a.track();
+    expect(summarizeImpact(forecast)).toMatchObject({
+      status: "unknown", reason: "GRANT_LIMIT_EXCEEDED", owner: "metric-owner", counts: null });
+    expect(forecast).not.toHaveProperty("grants");
+    expect(followUp).toBeNull();
   }));
 
 it("requires an active owner, trusted mapping and scoped inventories even for an apparently empty impact", () =>

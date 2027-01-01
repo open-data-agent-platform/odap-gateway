@@ -3,11 +3,12 @@ import { join, resolve } from "node:path";
 import type { FieldReview } from "../../integrations/dbt/field-impact";
 import type { PostgresFieldMapping } from "../../integrations/dbt/postgres-candidate";
 import { forecastPostgresImpact } from "../../integrations/dbt/postgres-impact";
-import { openPostgresSqliteControl } from "../../integrations/postgresql/sqlite-control";
+import { trackPostgresImpact, type ImpactExpectation } from "../../integrations/dbt/postgres-follow-up";
+import { openPostgresSqliteControl, openSemanticPostgresControl } from "../../integrations/postgresql/sqlite-control";
 import { canonicalControlJson, sha256Text } from "../../lib/control-objects";
 import { cardMetric, cardWorkspace } from "../fixtures/monthly-cards";
 import { pgAgentOrigin } from "../fixtures/postgresql-agent";
-import { initializePostgresLocalFixture } from "../fixtures/postgresql-local-store";
+import { initializePostgresLocalFixture, initializeSemanticFixture } from "../fixtures/postgresql-local-store";
 
 // The PR reporter supplies its own verified pair. The integration suites must
 // select the output of a local parse, never an artifact from another checkout.
@@ -62,20 +63,26 @@ type Lines = Awaited<ReturnType<typeof cardWorkspace>>;
 export async function impactContext(line: Lines["active"], review: FieldReview, before: string, proposed: string) {
   const definitionDigest = await sha256Text(canonicalControlJson(line.definition));
   const scope = { tenantId: "T1", releaseId: line.releaseId, definitionDigest };
-  const binding = { ...scope, ownerId: line.owner.principalId, sourceRevision: line.sourceId, audience: pgAgentOrigin,
-    reviewDigest: await sha256Text(canonicalControlJson(review)) };
   const inventory = { ...scope, snapshotRef: line.line + "-inventory", tasks: [line.line + "-task"],
     caches: [line.line + "-cache"] };
-  return { binding, inventory, report: () =>
-    forecastPostgresImpact(line.owner, binding, review, inventory, before, proposed) };
+  const observedAtMs = Date.now();
+  const binding = { ...scope, ownerId: line.owner.principalId, sourceRevision: line.sourceId, audience: pgAgentOrigin,
+    reviewDigest: await sha256Text(canonicalControlJson(review)),
+    inventoryPin: { digest: await sha256Text(canonicalControlJson(inventory)), observedAtMs,
+      expiresAtMs: observedAtMs + 300_000 } };
+  return { binding, inventory,
+    report: () => forecastPostgresImpact(line.owner, binding, review, inventory, before, proposed),
+    track: (labels?: ImpactExpectation[]) =>
+      trackPostgresImpact(line.owner, binding, review, inventory, before, proposed, labels) };
 }
 
-export async function withStore(check: (lines: Lines) => Promise<void>) {
+export async function withStore(check: (lines: Lines) => Promise<void>, semantic = false) {
   const directory = await mkdtemp(resolve(".tmp", "cards-impact-"));
   try {
     const file = join(directory, "control.db");
-    initializePostgresLocalFixture(file);
-    const store = openPostgresSqliteControl(file);
+    if (semantic) initializeSemanticFixture(file);
+    else initializePostgresLocalFixture(file);
+    const store = semantic ? openSemanticPostgresControl(file) : openPostgresSqliteControl(file);
     try { await check(await cardWorkspace(store.db, 40)); }
     finally { store.close(); }
   } finally { await rm(directory, { recursive: true, force: true }); }
