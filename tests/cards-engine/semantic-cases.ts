@@ -78,6 +78,59 @@ export async function prepareRead(line: Line, id: string, config: PostgresHostCo
   return { request, verified, grant, run, deliver, graph, resolutions: () => resolutions };
 }
 
+export async function budgetCases(admin: Client, config: PostgresHostConfig, counts: () => Promise<number>, directory: string) {
+  const path = join(directory, "attempts.db");
+  initializeSemanticFixture(path);
+  const store = openSemanticPostgresControl(path);
+  const { db } = store;
+  try {
+    const { active, issued } = await cardWorkspace(db, 1, await postgresConnectionDigest("T1", config));
+    const a = await observeDeployment(active.owner, active.sourceId, admin);
+    const b = await observeDeployment(issued.owner, issued.sourceId, admin);
+    if (!a.deployment || !b.deployment) throw new Error("Missing deployment");
+    const terms = await review(active, a.deployment);
+    const prepare = (id: string) => prepareRead(active, id, config, terms);
+    const waiting = await prepare("waiting"), last = await prepare("last"), later = await prepare("later");
+    async function check(step: string, expected: number) {
+      const claims = await db.prepare("SELECT count(*) AS n FROM postgresql_read_claims").first<number>("n");
+      expect(claims).toBe(expected);
+      await expect.poll(counts, { timeout: 3000 }).toBe(expected);
+      const aggregates = await counts();
+      expect(aggregates).toBe(expected);
+      console.info(JSON.stringify({ step, claims, aggregates }));
+    }
+    async function refusal(id: string, stage: "preflight" | "claim") {
+      expect(await inspectPostgresRead(active.reader, id)).toMatchObject({
+        contractState: "authorized", intent_id: null, used_attempts: 1, limit_attempts: 1,
+      });
+      const packet = await exportSemanticRefusalPacket(active.owner, id);
+      expect(await verifySemanticRefusalPacket(packet.json, packet.digest)).toMatchObject({
+        consistent: true, stage, reason: "ATTEMPT_BUDGET_EXHAUSTED", claim: "absent-at-snapshot",
+        dispatch: "unknown", monetaryCost: "unpriced", providerVerified: false,
+      });
+    }
+    await check("before", 0);
+    // Spend the one attempt after the graph and host checks, before the waiting claim.
+    const result = await waiting.graph(async () => {
+      const winner = await last.run();
+      expect(winner).toMatchObject({ outcome: "succeeded", claim: "confirmed" });
+      expect(await last.deliver(winner)).toMatchObject({ delivery: "authorized", value: "4" });
+      await check("last-attempt", 1);
+    });
+    expect(result).toMatchObject({ outcome: "not-submitted", claim: "denied" });
+    expect(JSON.stringify(result)).not.toContain("ATTEMPT_BUDGET_EXHAUSTED");
+    await refusal("waiting", "claim");
+    await check("exhausted-claim", 1);
+    expect(await later.graph()).toBeUndefined();
+    expect(later.resolutions()).toBe(0);
+    await refusal("later", "preflight");
+    await check("exhausted-preflight", 1);
+    const other = await prepareRead(issued, "independent", config, await review(issued, b.deployment));
+    expect(await other.graph()).toMatchObject({ outcome: "succeeded", claim: "confirmed", value: "5" });
+    await check("separate-issuance-budget", 2);
+  } finally { store.close(); }
+}
+
 export async function semanticCases(admin: Client, config: PostgresHostConfig, counts: () => Promise<number>, directory: string) {
   const path = join(directory, "semantic.db");
   initializeSemanticFixture(path);

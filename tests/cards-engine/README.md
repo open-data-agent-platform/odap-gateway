@@ -135,6 +135,14 @@ Run `npx vitest run tests/postgresql-semantic-refusal.test.ts` with the
 locked dependencies for the local cases. The isolated engine suite above
 checks refusals alongside separate claim counts and PostgreSQL log counts.
 
+The attempt limit counts claims, not money or concurrent connections.
+For already verified requests, the owner can see `ATTEMPT_BUDGET_EXHAUSTED`
+when another grant spends the last attempt before preflight or atomic claim.
+The agent still gets a generic denial. A new execute proof cannot be issued
+after exhaustion; the test obtains each proof before spending the attempt.
+The winning activity read returns 4. The two refusals leave both counters at
+one; the independent issuance budget still allows a read returning 5.
+
 ### Single-file review without a Gateway installation
 
 On the build machine, from a trusted checkout with the locked dependencies

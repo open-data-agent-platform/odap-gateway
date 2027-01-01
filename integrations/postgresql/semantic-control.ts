@@ -42,8 +42,47 @@ export async function registerSemanticReview(access: ControlAccess, releaseId: s
   return bindingDigest;
 }
 
+// Denial diagnostics only. The native claimable view excludes exhausted budgets,
+// so count immutable attempts in the refusal write, never as a path to a claim.
+const exhausted = `EXISTS(
+  SELECT 1 FROM postgresql_agent_scopes s
+  JOIN postgresql_current_requests r ON r.tenant_id=s.tenant_id AND r.id=s.id
+  JOIN contract_lifecycle l ON l.tenant_id=s.tenant_id AND l.contract_id=s.contract_id AND l.state='authorized'
+  JOIN pg_semantic_pins p ON p.tenant_id=s.tenant_id AND p.request_id=s.id
+  JOIN pg_semantic_bindings b ON b.generation=p.generation AND b.tenant_id=r.tenant_id
+    AND b.release_id=r.release_id AND b.owner_id=r.owner_id AND b.target=r.target
+  JOIN pg_semantic_deployment_status d ON d.generation=b.generation AND d.status='CURRENT'
+  JOIN postgresql_read_budgets a ON a.tenant_id=s.tenant_id AND a.id=s.budget_id
+  WHERE s.tenant_id=? AND s.id=? AND s.requester_id=? AND s.delegation_id=? AND s.public_hex=?
+    AND b.binding_digest=? AND json_extract(b.payload,'$.purpose')=? AND json_extract(b.payload,'$.recipient')=?
+    AND NOT EXISTS(SELECT 1 FROM postgresql_read_stops t WHERE t.tenant_id=s.tenant_id AND t.request_id=s.id)
+    AND NOT EXISTS(SELECT 1 FROM pg_semantic_bindings n
+      WHERE n.tenant_id=b.tenant_id AND n.target=b.target AND n.generation>b.generation)
+    AND (SELECT count(*) FROM postgresql_read_claims c
+      WHERE c.tenant_id=a.tenant_id AND c.budget_id=a.id)>=a.limit_attempts)`;
+
+type RequestScope = Pick<PostgresControlRead, "tenant_id" | "requester_id" | "agent_id" | "contract_id" |
+  "release_id" | "action_json" | "delegation_id" | "public_hex">;
+
+function budgetArgs(access: ControlAccess, id: string, scope: RequestScope | null, request?: SemanticRequest) {
+  return [access.tenantId, id, access.principalId, scope?.delegation_id ?? null, scope?.public_hex ?? null,
+    request?.bindingDigest ?? null, request?.purpose ?? null, request?.recipient ?? null];
+}
+
 // Only a trusted request reference selects the audit row; never record the caller's proposed identifiers.
-export async function recordUnavailable(access: ControlAccess, requestId: string) {
+export async function recordUnavailable(access: ControlAccess, requestId: string,
+  attempt?: { proof: PostgresAgentProof; request: SemanticRequest }) {
+  let scope: RequestScope | null = null;
+  if (attempt) {
+    const candidate = await access.db.prepare(`SELECT * FROM postgresql_agent_scopes
+      WHERE tenant_id=? AND id=? AND requester_id=?`).bind(access.tenantId, requestId, access.principalId).first<RequestScope>();
+    if (candidate && !mismatch(candidate, attempt.request)) {
+      try {
+        postgresAgentBinding(access, candidate, attempt.proof);
+        scope = candidate;
+      } catch { /* No budget diagnosis without the original execute proof. */ }
+    }
+  }
   await access.db.prepare(`INSERT INTO pg_semantic_decisions(tenant_id,request_id,stage,reason)
     SELECT q.tenant_id,q.id,'preflight',CASE
       WHEN EXISTS(SELECT 1 FROM postgresql_read_claims c WHERE c.tenant_id=q.tenant_id AND c.request_id=q.id)
@@ -52,12 +91,14 @@ export async function recordUnavailable(access: ControlAccess, requestId: string
         AND d.revoked_at IS NOT NULL) THEN 'DELEGATION_REVOKED'
       WHEN EXISTS(SELECT 1 FROM pg_semantic_pins p JOIN pg_semantic_deployment_status s ON s.generation=p.generation
         WHERE p.tenant_id=q.tenant_id AND p.request_id=q.id AND s.status='REAPPROVAL_REQUIRED') THEN 'REAPPROVAL_REQUIRED'
+      WHEN ${exhausted} THEN 'ATTEMPT_BUDGET_EXHAUSTED'
       ELSE 'AUTHORITY_UNAVAILABLE' END
     FROM postgresql_read_requests q WHERE q.tenant_id=? AND q.id=? AND q.requester_id=?`)
-    .bind(access.tenantId, requestId, access.principalId).run();
+    .bind(...budgetArgs(access, requestId, scope, scope ? attempt?.request : undefined),
+      access.tenantId, requestId, access.principalId).run();
 }
 
-export function mismatch(row: PostgresControlRead, request: SemanticRequest) {
+export function mismatch(row: RequestScope, request: SemanticRequest) {
   if (!exactFields(request, ["tenantId", "principalId", "agentId", "contractId", "releaseId", "bindingDigest",
     "purpose", "recipient", "action"])) return "INVALID_REQUEST";
   if (request.tenantId !== row.tenant_id) return "TENANT_CHANGED";
@@ -97,7 +138,8 @@ export async function decideSemanticRead(access: ControlAccess, row: PostgresCon
           AND q.action_digest=? AND q.statement_digest=? AND q.delegation_id=? AND q.public_hex=?
           AND q.agent_id=? AND q.binding_digest=? AND json_extract(q.binding_json,'$.purpose')=?
           AND json_extract(q.binding_json,'$.recipient')=?
-          AND (? IS NULL OR json_extract(q.binding_json,'$.deploymentRef')=?)) THEN 'BINDING_OR_AUTHORITY_CHANGED'
+          AND (? IS NULL OR json_extract(q.binding_json,'$.deploymentRef')=?))
+        THEN CASE WHEN ${exhausted} THEN 'ATTEMPT_BUDGET_EXHAUSTED' ELSE 'BINDING_OR_AUTHORITY_CHANGED' END
       ELSE ? END AS reason
   ) INSERT INTO pg_semantic_decisions(tenant_id,request_id,stage,reason,intent_id)
     SELECT ?,?,?,reason,CASE WHEN reason='CLAIMED' THEN ? END FROM decision RETURNING reason`)
@@ -106,7 +148,8 @@ export async function decideSemanticRead(access: ControlAccess, row: PostgresCon
       access.tenantId, row.id, access.principalId, row.contract_id, row.release_id, row.source_id,
       row.connection_digest, row.definition_digest, row.action_json, row.action_digest, row.statement_digest,
       agent.delegationId, agent.publicHex, row.agent_id, failure ? null : request.bindingDigest,
-      failure ? null : request.purpose, failure ? null : request.recipient, intentId, deployment, accepted,
+      failure ? null : request.purpose, failure ? null : request.recipient, intentId, deployment,
+      ...budgetArgs(access, row.id, row, failure ? undefined : request), accepted,
       access.tenantId, row.id, intentId === null ? "preflight" : "claim", intentId);
   if (intentId === null || failure) {
     const reason = await decision.first<string>("reason");

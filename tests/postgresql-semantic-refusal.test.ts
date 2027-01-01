@@ -2,12 +2,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
+import { checkSemanticPostgresRead } from "../integrations/postgresql/control";
 import { decideSemanticRead } from "../integrations/postgresql/semantic-control";
 import { exportSemanticRefusalPacket as snapshot, exportSemanticReviewPacket,
   verifySemanticRefusalPacket as verify, verifySemanticReviewPacket } from "../integrations/postgresql/semantic-review-packet";
 import { openSemanticPostgresControl } from "../integrations/postgresql/sqlite-control";
 import { canonicalControlJson, sha256Text } from "../lib/control-objects";
-import { preparePostgresDispatch } from "../lib/postgresql-control";
+import { preparePostgresDispatch, stopPostgresRead } from "../lib/postgresql-control";
 import { review } from "./cards-engine/semantic-cases";
 import { cardWorkspace } from "./fixtures/monthly-cards";
 import { pgRun } from "./fixtures/postgresql-control";
@@ -17,7 +18,7 @@ async function fixture(file: string, early: boolean) {
   initializeSemanticFixture(file);
   const store = openSemanticPostgresControl(file), { db } = store;
   try {
-    const { active, issued } = await cardWorkspace(db);
+    const { active, issued } = await cardWorkspace(db, 1);
     const id = "unclaimed-private-request";
     const before = early ? await active.grant(id) : undefined;
     const deployment = await sha256Text("synthetic:active");
@@ -32,7 +33,7 @@ async function fixture(file: string, early: boolean) {
       releaseId: active.releaseId, action: active.action, contractId: grant.contractId };
     const decide = (tenantId: string, intent: string | null = null) =>
       decideSemanticRead(access, row, proof, { ...request, tenantId }, intent, deployment);
-    return { store, id, db, active, issued, terms, grant, deployment, observe, decide,
+    return { store, id, db, active, issued, terms, grant, request, deployment, observe, decide,
       exportPacket: () => snapshot(active.owner, id) };
   } catch (error) { store.close(); throw error; }
 }
@@ -119,6 +120,33 @@ it("locates missing evidence and rejects unsupported or contradictory states eve
     await pgRun(db, `INSERT INTO pg_semantic_decisions(tenant_id,request_id,stage,reason)
       VALUES('T1',?,'claim','private future reason')`, [id]);
     await expect(exportPacket()).rejects.toThrow("Semantic refusal evidence unavailable");
+  }));
+
+it("reports exhausted attempts only for a matching live request, never for an unrelated proof or stopped read", () =>
+  isolated(async ({ active, id, grant, request, deployment, decide, exportPacket }) => {
+    const winner = await active.grant("last-attempt");
+    const valid = await grant.verify();
+    const { access, proof } = await winner.verify();
+    const { row } = await preparePostgresDispatch(access, winner.requestId, proof);
+    expect(await decideSemanticRead(access, row, proof, { ...request, contractId: winner.contractId },
+      crypto.randomUUID(), deployment)).toBe("CLAIMED");
+    await expect(grant.verify()).rejects.toThrow();
+    const check = async (candidate: typeof request, expected: string, presented = valid.proof) => {
+      expect(await checkSemanticPostgresRead(valid.access, id, presented, candidate)).toBe("denied");
+      const packet = await exportPacket();
+      expect(await verify(packet.json, packet.digest)).toMatchObject({
+        consistent: true, stage: "preflight", reason: expected, providerVerified: false, monetaryCost: "unpriced",
+      });
+    };
+    await check(request, "ATTEMPT_BUDGET_EXHAUSTED");
+    await check(request, "AUTHORITY_UNAVAILABLE", proof);
+    await check({ ...request, recipient: "other" }, "AUTHORITY_UNAVAILABLE");
+    await check({ ...request, tenantId: "T2" }, "AUTHORITY_UNAVAILABLE");
+    expect(await decide("T2", crypto.randomUUID())).toBe("TENANT_CHANGED");
+    expect(await decide("T1", crypto.randomUUID())).toBe("ATTEMPT_BUDGET_EXHAUSTED");
+    await stopPostgresRead(active.owner, id);
+    await check(request, "AUTHORITY_UNAVAILABLE");
+    expect(await decide("T1", crypto.randomUUID())).toBe("BINDING_OR_AUTHORITY_CHANGED");
   }));
 
 it("never fills a missing pin from a later review", () =>

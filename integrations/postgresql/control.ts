@@ -38,7 +38,7 @@ export async function executeGovernedPostgresRead(access: ControlAccess, request
 
 async function prepareSemantic(access: ControlAccess, requestId: string, proof: PostgresAgentProof, request: SemanticRequest) {
   const prepared = await bounded(preparePostgresDispatch(access, requestId, proof)).catch(async () => {
-    await bounded(recordUnavailable(access, requestId));
+    await bounded(recordUnavailable(access, requestId, { proof, request }));
     return null;
   });
   if (!prepared) return { prepared: null };
