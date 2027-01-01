@@ -214,9 +214,29 @@ remains available. Neither file proves the issuer, event chronology,
 completeness of external logs or what a recipient actually saw. Do not
 derive trusted pins from the files under review.
 
+For two exports of the same claim, pass the earlier review and channel
+history first, then the later pair. Supply a separate trusted digest for
+each of the four files.
+
+```sh
+node verify-semantic-packet.cjs disclosures-pair \
+  before.json before.sha256 before-events.json before-events.sha256 \
+  after.json after.sha256 after-events.json after-events.sha256
+```
+
+This runs the single-snapshot checks and the claimed-pair comparison.
+Every earlier channel, decision and event reference must still be present
+in its original position. For example, removing an intermediate denial
+can leave the latest decision unchanged, but fails this comparison.
+`history.events[2]` means the third event is missing or differs. On
+success, compare the before and after channel counts and `appendedEvents`.
+A later denial does not settle an earlier unconfirmed delivery.
+Compatibility cannot prove that both exports are complete, establish
+their order or authorize a resend.
+
 Exit 0 reports consistency with the supplied pin, not a successful query.
 Exit 1 reports gaps or an input failure on stderr. Exit 2 indicates invalid
 arguments. The tool does not infer a type or retry on error. Record the
-version, both trusted digests, exit status, gaps and separate observations.
+version, all trusted digests, exit status, gaps and separate observations.
 Test the isolated handoff with
 `npx vitest run tests/postgresql-semantic-packet-cli.test.ts`.

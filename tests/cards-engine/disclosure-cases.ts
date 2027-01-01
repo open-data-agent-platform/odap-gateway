@@ -11,7 +11,7 @@ import { cardWorkspace } from "../fixtures/monthly-cards";
 import { pgAgentOrigin } from "../fixtures/postgresql-agent";
 import { initializeSemanticFixture } from "../fixtures/postgresql-local-store";
 import { prepareRead, review } from "./semantic-cases";
-import { exportSemanticDisclosures, exportSemanticReviewPacket, verifySemanticDisclosures,
+import { compareSemanticDisclosures, exportSemanticDisclosures, exportSemanticReviewPacket, verifySemanticDisclosures,
   verifySemanticReviewPacket } from "../../integrations/postgresql/semantic-review-packet";
 import { runReadGraph } from "./graph";
 
@@ -108,9 +108,20 @@ export async function disclosureCases(admin: Client, config: PostgresHostConfig,
     const race = await Promise.all([allowed.deliver(held, "direct"), allowed.deliver(held, "cache")]);
     expect(race).toContainEqual({ delivery: "authorized", value: "4" });
     expect(race).toContainEqual({ delivery: "unconfirmed" });
+    const reserved = await exportSemanticDisclosures(owner, "approved");
     expect(await allowed.deliver(held, "retry")).toEqual({ delivery: "unconfirmed" });
     await revokeRecipient(owner, "approved");
     expect(await allowed.deliver(held, "cache")).toEqual(denied);
+    const retried = await exportSemanticDisclosures(owner, "approved");
+    const history = await compareSemanticDisclosures(reserved, retried);
+    expect(history).toMatchObject({ consistent: true, comparison: "compatible", appendedEvents: 2,
+      reservationAdded: false, chronologyVerified: false,
+      before: { delivery: "unconfirmed", outcome: "succeeded" },
+      after: { delivery: "unconfirmed", lastDecision: "denied", outcome: "succeeded", monetaryCost: "unpriced" } });
+    if (!history.consistent) throw new Error("Inconsistent delivery history");
+    expect(history.after.channels.retry.unconfirmed - history.before.channels.retry.unconfirmed).toBe(1);
+    expect(history.after.channels.cache.denied - history.before.channels.cache.denied).toBe(1);
+    expect(JSON.stringify(history)).not.toMatch(/sha256|google:|T1|card_|"value"|amount|principal/);
     await check(3);
 
     const revoked = await prepare("revoked");
