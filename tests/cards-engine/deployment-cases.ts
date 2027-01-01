@@ -88,11 +88,21 @@ export async function deploymentCases(admin: Client, config: PostgresHostConfig,
     const held = await prepareRead(active, "held", config, oldTerms);
     const other = await prepareRead(issued, "independent", config, independent);
     const race = await prepareRead(active, "switch", config, oldTerms);
-    const forecast = await (await impactContext(active, activity, before, proposed)).report();
-    const control = await (await impactContext(issued, issuance, before, proposed)).report();
-    if (forecast.status !== "affected" || control.status !== "unchanged") throw new Error("Invalid forecast");
+    const activeLabels = [held, race].map(({ grant }) => ({ tenantId: "T1", releaseId: active.releaseId,
+      requestId: grant.requestId, contractId: grant.contractId, expected: "affected" as const }));
+    const { forecast, followUp } = await (await impactContext(active, activity, before, proposed)).track(activeLabels);
+    const { forecast: control, followUp: issuanceFollowUp } = await (await impactContext(issued, issuance, before, proposed))
+      .track([{ tenantId: "T1", releaseId: issued.releaseId, requestId: other.grant.requestId,
+        contractId: other.grant.contractId, expected: "unchanged" }]);
+    if (forecast.status !== "affected" || control.status !== "unchanged" || !followUp || !issuanceFollowUp)
+      throw new Error("Invalid forecast");
     expect(forecast.grants.map(g => g.contractId).sort()).toEqual([held.grant.contractId, race.grant.contractId].sort());
     expect(control.grants.map(g => g.contractId)).toEqual([other.grant.contractId]);
+    const waiting = { phase: "follow-up", prediction: "affected", grants: 2, bound: 2, checked: 0,
+      claimed: 0, reapprovalRequired: 0, paused: 0, otherDenials: 0, unobserved: 2, authorizationGranted: false,
+      prelabels: { affected: 2, unchanged: 0, unlabeled: 0, missedByForecast: 0, extraFlags: 0,
+        reapprovalOnUnchanged: 0, unresolvedUnchanged: 0 } };
+    expect(await followUp(owner)).toEqual(waiting);
     const impact = () => Promise.all([active, issued].map(line => deploymentImpact(line.owner, line.releaseId)));
     await expect(deploymentImpact(active.reader, active.releaseId)).rejects.toThrow();
     await expect(deploymentImpact({ ...owner, tenantId: "T2" }, active.releaseId)).rejects.toThrow();
@@ -118,6 +128,7 @@ export async function deploymentCases(admin: Client, config: PostgresHostConfig,
     expect(await impact()).toMatchObject([{ status: missing.decision, unspentPins: 2, ...missing }, baseline[1]]);
     expect(held.resolutions()).toBe(0);
     await denied("held", "preflight", "DEPLOYMENT_UNVERIFIED");
+    expect(await followUp(owner)).toEqual({ ...waiting, paused: 1, unobserved: 1 });
     await check("B4-missing", 1);
     await admin.query("ALTER TABLE metrics.unavailable RENAME TO card_month");
     await snapshot(active, 1);
@@ -145,8 +156,15 @@ export async function deploymentCases(admin: Client, config: PostgresHostConfig,
     await denied("held", "preflight", "REAPPROVAL_REQUIRED");
     const after = await impact();
     expect(after).toEqual([{ ...baseline[0], status: changed.decision, ...changed }, baseline[1]]);
+    const affected = await followUp(owner);
+    expect(affected).toEqual({ ...waiting, checked: 2, reapprovalRequired: 2, paused: 1, unobserved: 0 });
+    expect(await issuanceFollowUp(issued.owner)).toMatchObject({ unobserved: 1, claimed: 0, reapprovalRequired: 0,
+      prelabels: { unresolvedUnchanged: 1 } });
     await check("B1", 1);
     expect(await other.graph()).toMatchObject({ outcome: "succeeded", claim: "confirmed", value: "5" });
+    const unaffected = await issuanceFollowUp(issued.owner);
+    expect(unaffected).toEqual({ ...waiting, prediction: "unchanged", grants: 1, bound: 1,
+      checked: 1, claimed: 1, unobserved: 0, prelabels: { ...waiting.prelabels, affected: 0, unchanged: 1 } });
     await check("B2", 2);
 
     // Even an immediate physical rollback, before any new review or head
@@ -238,7 +256,10 @@ export async function deploymentCases(admin: Client, config: PostgresHostConfig,
     expect((await history()).results).toEqual(prior.results);
     expect(await deploymentImpact(owner, next.releaseId)).toMatchObject({ status: changed.decision, unspentPins: 1 });
     expect(await reconcile()).toEqual(restored);
+    expect(await followUp(owner)).toEqual(affected);
+    expect(await issuanceFollowUp(issued.owner)).toEqual(unaffected);
     console.info(JSON.stringify({ prediction: [forecast, control].map(summarizeImpact), baseline, after, checkpoints,
+      followUp: [affected, unaffected],
       reconciliation: [pending.status, matched.status, restored.status], historyUnchanged: true, intentOnDenial: false }));
   } finally { store.close(); }
 }

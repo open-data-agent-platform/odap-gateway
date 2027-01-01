@@ -20,6 +20,7 @@
     "../integrations/postgresql/semantic-review-packet.ts",
     "../integrations/dbt/postgres-candidate.ts",
     "../integrations/dbt/postgres-impact.ts",
+    "../integrations/dbt/postgres-follow-up.ts",
     "../integrations/nvidia/postgres-candidate.ts",
     "../integrations/postgresql/gateway.ts",
     "../integrations/postgresql/agent.ts",

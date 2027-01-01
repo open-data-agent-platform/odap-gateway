@@ -66,3 +66,55 @@ and the approved records respectively. `REAPPROVAL_REQUIRED` survives
 restoration of the previous schema. Access errors are not evidence.
 No status authorizes execution, proves arbitrary ETL or confirms data
 contents. The host still checks deployment and permissions at execution.
+
+### Pin the task and cache snapshot
+
+Before forecasting, have the application owner retain a complete snapshot
+for the release. Include only `tenantId`, `releaseId`, `definitionDigest`,
+`snapshotRef`, `tasks` and `caches`. Use ordered arrays of distinct opaque
+IDs for each list. An empty array asserts that the list was checked and
+is empty. If either list is incomplete, pass no inventory.
+
+In the trusted host, supply `binding.inventoryPin` independently of the PR
+and the inventory being checked. Retain `digest` as
+`await sha256Text(canonicalControlJson(snapshot))` at capture, along with
+`observedAtMs` (inclusive) and `expiresAtMs` (exclusive) in Unix milliseconds
+under the application owner's freshness policy. Do not refresh the pin
+from an incoming file. The snapshot must be current from the start of
+analysis through the grant read. Missing pins, changed lists and stale
+snapshots produce `INVENTORY_UNVERIFIED`, null counts and no follow-up.
+This checks consistency with the retained snapshot, not live discovery
+or independent proof of completeness.
+
+### Compare a forecast with later grant decisions
+
+In the trusted Node host built by `npm run postgresql:build`, use
+`trackPostgresImpact` from `postgres-follow-up.js` instead of
+`forecastPostgresImpact` before the change. Use the same inputs on the
+local semantic ledger. An optional last argument is a list of owner
+prelabels: tenantId, releaseId, requestId, contractId and expected
+(`affected` or `unchanged`). These must refer to distinct outstanding
+grants in the forecast. They are not independent review evidence.
+
+Keep the returned `forecast` and in-memory `followUp` function private.
+After checking the mapping, one control query checks the active owner
+and current release and captures outstanding session grants and grants
+for the specified agent audience. A lost owner or release at this point
+denies the read, even for an empty queue. Above 1,000 grants the forecast
+returns `unknown` with `GRANT_LIMIT_EXCEEDED` and null counts, not a sample.
+An unknown forecast or empty cohort has no callback. The host's task and
+cache inventory is a separate input snapshot, not a live lookup.
+
+The observation window begins at the ledger snapshot after forecasting,
+not at PR creation. Call `await followUp(owner)` with the same active
+owner and database handle. Share only `summarizeImpact(forecast)` and
+the count summary, never the grants or prelabels.
+
+Each original grant counts at most once per kind of later decision.
+Categories overlap: a deployment pause may precede a reapproval demand.
+`bound` counts current pins, not decisions. Claims require matching
+native and semantic records; neither proves execution or delivery.
+An extra forecast flag is not a block. An unchanged prelabel with
+neither a claim nor a reapproval demand stays unresolved, even after
+another denial. Unobserved and unlabeled grants remain separate;
+these counts establish neither causality nor a score.
