@@ -35,7 +35,7 @@ export async function review(line: Line, deploymentRef: string, releaseId = line
 }
 
 // A new internal review of an identical definition tests binding rotation independently of SQL drift.
-async function replaceReview(line: Line, deploymentRef: string) {
+export async function replaceReview(line: Line, deploymentRef: string) {
   const revisionId = "renewed-revision", approvalId = "renewed-approval", releaseId = "renewed-release";
   const { definitionDigest } = await proposePostgresRevision({ ...line.owner, principalId: "google:reviewer" },
     { revisionId, definition: line.definition, provenanceRef: "synthetic:renewal" });

@@ -1,6 +1,8 @@
 import { join } from "node:path";
 import type { Client } from "pg";
 import { expect } from "vitest";
+import { revokePostgresDelegation } from "../../lib/postgresql-agent";
+import { stopPostgresRead } from "../../lib/postgresql-control";
 import type { PostgresHostConfig } from "../../integrations/postgresql";
 import { postgresConnectionDigest } from "../../integrations/postgresql/control";
 import { deploymentImpact, observeDeployment } from "../../integrations/postgresql/deployment";
@@ -47,9 +49,13 @@ export async function difyCases(admin: Client, config: PostgresHostConfig,
     let withdraw: "withdraw" | "session" | null = null;
     let afterReservation: "late-withdraw" | "late-session" | "late-deploy" | null = null;
     let connected = true, expireOnResolve = false;
+    let revokeOnLastRefresh = 0;
     await withMcp({
       origin: pgAgentOrigin, db,
       authenticate: async credential => {
+        if (revokeOnLastRefresh && --revokeOnLastRefresh === 0) {
+          await revokePostgresDelegation(service.reader, pgAgentOrigin, reads.get("bound")!.grant.delegationId);
+        }
         // Change consent only once the actual successful observation has committed.
         if (withdraw && await db.prepare("SELECT 1 FROM postgresql_read_observations WHERE request_id=? AND outcome='succeeded'")
           .bind(withdraw).first()) {
@@ -102,6 +108,18 @@ export async function difyCases(admin: Client, config: PostgresHostConfig,
         status: "succeeded", delivery: "unconfirmed", monetaryCost: "unpriced",
       })).toEqual({ decision: "succeeded", delivery: "unconfirmed", cost: "unpriced", next: "do-not-resend", review: "" });
       await check("separate-grants-and-retry", 2);
+
+      // Stopping future execution does not erase a committed observation. Losing
+      // inspection consent during the final session refresh must hide it.
+      await stopPostgresRead(service.reader, "bound");
+      expect(await reason("bound")).toEqual({ status: "succeeded", delivery: "unconfirmed", monetaryCost: "unpriced" });
+      revokeOnLastRefresh = 3; // HTTP authentication, verified holder, final status check
+      expect(await runDifyWorkflow(call, "reason", "bound", refused)).toEqual({
+        decision: "unavailable", delivery: "unknown", cost: "unknown", next: "contact-owner", review: "",
+      });
+      expect(revokeOnLastRefresh).toBe(0);
+      expect(await reason("bound")).toEqual(refused);
+      await check("inspection-revoked", 2);
 
       withdraw = "withdraw";
       expect(await runDifyWorkflow(call, "query", "withdraw", refused)).toEqual(withheld);
