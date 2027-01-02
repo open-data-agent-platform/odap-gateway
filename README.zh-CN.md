@@ -14,6 +14,8 @@
 
 **预览版本 0.3.0-preview.1。** 该版本涵盖 BigQuery 工作流和在独立 Node.js 主机上运行的受限 PostgreSQL 连接器。预览不代表网关已经完成验收，也不表示已接入生产数据仓库。接口仍可能调整。[版本说明](docs/RELEASE_0_3_0_PREVIEW_1.md)列出了测试范围和限制。
 
+[协议快照实测记录](https://github.com/open-data-agent-platform/odap-protocol/blob/2b22581d33a31486d138638053b46101421a2a36/COMPATIBILITY.zh-CN.md)：网关 `5972158` 的合成已付款订单演练通过自身核验，但协议 `0a94df1` 的 JSON 文件读取器不能直接解析未转换的多场景导出包，返回 `INVALID_MESSAGE`。本次未验证策略执行、反向交换或独立互操作。
+
 ![使用演示数据展示从自然语言到受控查询、执行前费用估算和审批的过程](assets/demo.gif)
 
 图示使用演示数据，并非生产执行录像。
@@ -74,4 +76,4 @@ npm run dev
 
 ## 许可
 
-网关采用 Apache-2.0。[生态名录仓库](https://github.com/open-data-agent-platform/awesome-odap)独立维护的原有标准材料采用 CC0。新协议草案的许可应以其自身声明为准。
+网关采用 [Apache-2.0](LICENSE)。[协议草案](https://github.com/open-data-agent-platform/odap-protocol/blob/main/README.zh-CN.md)单独规定[材料许可范围](https://github.com/open-data-agent-platform/odap-protocol/blob/main/LICENSE-SPEC)。[生态名录](https://github.com/open-data-agent-platform/awesome-odap/blob/main/README.zh-CN.md)独立维护。

@@ -23,6 +23,12 @@ bounded PostgreSQL connector on a separate Node host. It is not a completed Gate
 or a configured production warehouse integration. APIs remain subject to change.
 [Release notes](docs/RELEASE_0_3_0_PREVIEW_1.md) describe the tested scope and limitations.
 
+[Tested protocol snapshot](https://github.com/open-data-agent-platform/odap-protocol/blob/2b22581d33a31486d138638053b46101421a2a36/COMPATIBILITY.md):
+the synthetic paid-orders replay at Gateway `5972158` passed its own reviewer.
+The unmodified multi-scenario export failed direct parsing by the `0a94df1`
+JSON file reader (`INVALID_MESSAGE`). This is not a test of enforcement,
+reverse exchange or independent interoperability.
+
 <p align="center">
   <img src="assets/demo.gif" alt="ODAP Gateway workflow overview: natural language to governed BigQuery SQL with pre-execution cost estimate and approval flow" width="820">
 </p>
@@ -126,5 +132,7 @@ standard's public challenge process applies to its reference implementation too.
 
 ## License
 
-Apache-2.0. The ODAP standard itself is CC0 and maintained separately at
-[awesome-odap](https://github.com/open-data-agent-platform/awesome-odap).
+Gateway is distributed under [Apache-2.0](LICENSE).
+The [Protocol draft](https://github.com/open-data-agent-platform/odap-protocol) has its own
+[license scope](https://github.com/open-data-agent-platform/odap-protocol/blob/main/LICENSE-SPEC).
+The [ecosystem directory](https://github.com/open-data-agent-platform/awesome-odap) is maintained separately.
