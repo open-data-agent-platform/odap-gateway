@@ -59,6 +59,16 @@ the paid-order task. The pending receipt records a claim, not execution or
 delivery. No PostgreSQL server is contacted. The file is neither a Protocol
 trace nor proof of issuer identity or zero queries.
 
+The separate `refusal.json` file is a **test observation**, not a native
+receipt. Save its printed `refusalSha256` independently as well. It records
+only selected inspection fields before revocation, just after the refused
+claim and after the other request succeeds at claim. The delegated grant
+is revoked, not the principal. The pool's used-attempt count moves from
+0 to 0 to 1 while the original request has no intent, claim time or receipt.
+The claim API returns false without attributing a specific cause. The file
+pins the exact bytes of the other request's `count.json`; do not combine
+runs or infer a Protocol event, backend inactivity or zero cost.
+
 ## Regression
 
 Only use a known synthetic a-to-b round. This test uses temporary copies,
