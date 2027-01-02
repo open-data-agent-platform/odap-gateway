@@ -36,6 +36,29 @@ both replies in that order using the linked instructions. Check each side
 against expectations, not just against the other side. Even a match is only
 maintainer evidence. Neither reader demonstrates external interoperability.
 
+## Capture a single native count claim
+
+This separate test exercises the Gateway control store. From the Gateway root
+with the dependencies above, choose a **new** local output directory:
+
+```sh
+ODAP_COUNT_CAPTURE=count-run npm test -- --dir tests tests/protocol-count-export.test.ts --reporter=verbose --silent=false
+```
+
+With no variable the test writes no export. Keep the printed SHA-256 separately
+from `count-run/count.json`. Do not reformat the file. Each run creates new
+approvals and timestamps; compare findings, not hashes across runs. An existing
+directory is rejected. Discard partial output if the process fails.
+
+The test uses a disposable SQLite control store and a synthetic agent. It
+revokes one delegation between preparation and claim, then claims a different
+approved request once. Only the latter has a native read export. The test
+checks source ownership and rejects the same bytes for a different tenant,
+request or intent. This is a November 2026 active-card row count, **not**
+the paid-order task. The pending receipt records a claim, not execution or
+delivery. No PostgreSQL server is contacted. The file is neither a Protocol
+trace nor proof of issuer identity or zero queries.
+
 ## Regression
 
 Only use a known synthetic a-to-b round. This test uses temporary copies,
