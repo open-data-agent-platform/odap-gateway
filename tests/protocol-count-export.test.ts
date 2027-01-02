@@ -23,11 +23,27 @@ it("captures one native count claim without promoting it to a provider outcome",
       const revoked = await active.grant("revoked-count");
       const before = await revoked.verify();
       const prepared = await preparePostgresDispatch(before.access, before.requestId, before.proof);
-      await revokePostgresDelegation(before.access, pgAgentOrigin, revoked.delegationId);
-      expect(await claimPostgresRead(before.access, prepared.row, "late-count", before.proof)).toBe(false);
-      expect(await inspectPostgresRead(before.access, before.requestId)).toMatchObject({
-        intent_id: null, used_attempts: 0,
+      // Keep only synthetic control facts, never the proof, challenge or signing material.
+      const inspectBlocked = async () => {
+        const { id, requester_id, release_id, source_id, contract_id, delegation_id, delegation_revoked_at,
+          intent_id, claimed_at, used_attempts, budgetUnit, state, receiptIds } =
+          await inspectPostgresRead(before.access, before.requestId);
+        return { id, requester_id, release_id, source_id, contract_id, delegation_id, delegation_revoked_at,
+          intent_id, claimed_at, used_attempts, budgetUnit, state, receiptIds };
+      };
+      const ready = await inspectBlocked();
+      expect(ready).toEqual({
+        id: before.requestId, requester_id: before.access.principalId, release_id: active.releaseId,
+        source_id: active.sourceId, contract_id: revoked.contractId, delegation_id: revoked.delegationId,
+        delegation_revoked_at: null, intent_id: null, claimed_at: null, used_attempts: 0,
+        budgetUnit: "read-attempt", state: "not-submitted", receiptIds: [],
       });
+      const { revokedAt } = await revokePostgresDelegation(before.access, pgAgentOrigin, revoked.delegationId);
+      expect(revokedAt).toEqual(expect.any(String));
+      const accepted = await claimPostgresRead(before.access, prepared.row, "late-count", before.proof);
+      expect(accepted).toBe(false);
+      const refused = await inspectBlocked();
+      expect(refused).toEqual({ ...ready, delegation_revoked_at: revokedAt });
       await expect(exportPostgresEvidence(active.owner, before.requestId)).rejects.toThrow("evidence unavailable");
 
       const grant = await active.grant("monthly-count");
@@ -38,6 +54,11 @@ it("captures one native count claim without promoting it to a provider outcome",
       expect(await claimPostgresRead(access, row, "duplicate", proof)).toBe(false);
       await expect(exportPostgresEvidence(issued.owner, requestId)).rejects.toThrow("evidence unavailable");
 
+      // Pool usage is shared. Its increase is not evidence of a claim on the revoked request.
+      const afterOtherClaim = await inspectBlocked();
+      expect(afterOtherClaim).toEqual({ ...refused, used_attempts: 1 });
+      expect(revoked.contractId).not.toBe(grant.contractId);
+      await expect(exportPostgresEvidence(active.owner, before.requestId)).rejects.toThrow("evidence unavailable");
       const { json, digest } = await exportPostgresEvidence(active.owner, requestId);
       const sha256 = createHash("sha256").update(json).digest("hex");
       expect(digest).toBe("sha256:" + sha256);
@@ -59,7 +80,13 @@ it("captures one native count claim without promoting it to a provider outcome",
         const out = resolve(process.env.ODAP_COUNT_CAPTURE);
         await mkdir(out);
         await writeFile(join(out, "count.json"), json, { flag: "wx" });
-        console.log(JSON.stringify({ synthetic: true, sha256, state: "observation-required" }));
+        const control = JSON.stringify({
+          version: "monthly-refusal:0.1-draft.1", synthetic: true, tenantId: before.access.tenantId,
+          countSha256: sha256, ready, revokedAt, accepted, refused, afterOtherClaim,
+        });
+        await writeFile(join(out, "refusal.json"), control, { flag: "wx" });
+        const refusalSha256 = createHash("sha256").update(control).digest("hex");
+        console.log(JSON.stringify({ synthetic: true, sha256, refusalSha256, state: "observation-required" }));
       }
     } finally {
       store.close();
